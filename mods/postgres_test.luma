@@ -1,0 +1,168 @@
+// The tests need a server: POSTGRES_TEST is the address of a database
+// they may fill (they make and drop tables named luma_*), e.g.
+//   POSTGRES_TEST="luma:secret@127.0.0.1:5432/luma_test" luma test postgres.luma
+
+fn open(): db {
+    address: str = env.get("POSTGRES_TEST")
+    assert address != "", "set POSTGRES_TEST to user:password@host:port/database"
+    return db.open(connect(address))
+}
+
+fn same(a: json, b: json): bool {
+    x: str = convert(a)
+    y: str = convert(b)
+    return x == y
+}
+
+fn test_types() {
+    c: db = open()
+    c.exec("DROP TABLE IF EXISTS luma_types")
+    c.exec("CREATE TABLE luma_types (id SERIAL PRIMARY KEY, s SMALLINT, i INT, b BIGINT, f REAL, d DOUBLE PRECISION, n NUMERIC(20,4), ok BOOLEAN, dt DATE, ts TIMESTAMP(3), tm TIME, iv INTERVAL, v VARCHAR(50), x TEXT, raw BYTEA, j JSON, jb JSONB, u UUID, arr INT[], z INT)")
+    c.exec("INSERT INTO luma_types (s, i, b, f, d, n, ok, dt, ts, tm, iv, v, x, raw, j, jb, u, arr, z) VALUES (-300, -2000000000, -9000000000000, 1.5, 2.25, 12345678901234.5678, true, '2024-12-25', '2024-12-25 14:30:05.120', '23:59:59', '1 day 2 hours', 'tööd 😀', 'long', '\\x00ff41', '{\"a\": 1}', '{\"b\": [true, null]}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{1,2,3}', NULL)")
+    want: json = convert("{\"s\":-300,\"i\":-2000000000,\"b\":-9000000000000,\"f\":1.5,\"d\":2.25,\"n\":\"12345678901234.5678\",\"ok\":true,\"dt\":\"2024-12-25\",\"ts\":\"2024-12-25 14:30:05.12\",\"tm\":\"23:59:59\",\"iv\":\"1 day 02:00:00\",\"v\":\"tööd 😀\",\"x\":\"long\",\"j\":{\"a\":1},\"jb\":{\"b\":[true,null]},\"u\":\"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\",\"arr\":\"{1,2,3}\",\"z\":null}")
+    sql: str = "SELECT s, i, b, f, d, n, ok, dt, ts, tm, iv, v, x, j, jb, u, arr, z FROM luma_types"
+    plain: json = c.query(sql)
+    bound: json = c.query("${sql} WHERE id > :id", {"id": 0})
+    assert same(plain[0], want)
+    assert same(bound[0], want)
+    raw: json = c.query("SELECT raw FROM luma_types")
+    text: str = convert(raw[0]["raw"])
+    assert text.hex() == "00ff41"
+    special: json = c.query("SELECT 'NaN'::float8 AS a, 'Infinity'::float8 AS b")
+    assert same(special[0], convert("{\"a\":\"NaN\",\"b\":\"Infinity\"}"))
+    c.exec("DROP TABLE luma_types")
+    c.close()
+}
+
+fn test_values() {
+    c: db = open()
+    rows: json = c.query("SELECT :a::int AS a, :b::text AS b, :c::text AS c, :d::float8 AS d, :e::boolean AS e, :f::jsonb AS f, :b || '!' AS g", {"a": 42, "b": "it's \"quoted\" \\ \n", "c": null, "d": 0.5, "e": true, "f": {"k": [1, "x"]}})
+    assert same(rows[0], convert("{\"a\":42,\"b\":\"it's \\\"quoted\\\" \\\\ \\n\",\"c\":null,\"d\":0.5,\"e\":true,\"f\":{\"k\":[1,\"x\"]},\"g\":\"it's \\\"quoted\\\" \\\\ \\n!\"}"))
+    long: str = "x".rpad(100000, "y")
+    back: json = c.query("SELECT length(:s) AS n, :s AS s", {"s": long})
+    n: int = convert(back[0]["n"])
+    s: str = convert(back[0]["s"])
+    assert n == 100000 && s == long
+    c.close()
+}
+
+fn test_changes() {
+    c: db = open()
+    c.exec("DROP TABLE IF EXISTS luma_users")
+    c.exec("CREATE TABLE luma_users (id SERIAL PRIMARY KEY, name TEXT, age INT)")
+    c.exec("INSERT INTO luma_users (name, age) VALUES (:name, :age) RETURNING id", {"name": "Ann", "age": 30})
+    assert c.inserted() == 1
+    assert c.exec("INSERT INTO luma_users (name, age) VALUES ('Bo', 20), ('Cid', 41)") == 2
+    assert c.inserted() == 0 // no RETURNING
+    assert c.exec("UPDATE luma_users SET age = age + 1 WHERE age < :age", {"age": 40}) == 2
+    rows: json = c.query("SELECT name FROM luma_users WHERE id IN (:ids) ORDER BY id", {"ids": [1, 3]})
+    assert same(rows, convert("[{\"name\":\"Ann\"},{\"name\":\"Cid\"}]"))
+
+    c.begin()
+    c.exec("DELETE FROM luma_users")
+    c.rollback()
+    left: json = c.query("SELECT COUNT(*) AS n FROM luma_users")
+    assert same(left[0]["n"], 3)
+    c.begin()
+    c.exec("DELETE FROM luma_users WHERE name = :name", {"name": "Bo"})
+    c.commit()
+    left = c.query("SELECT COUNT(*) AS n FROM luma_users")
+    assert same(left[0]["n"], 2)
+    assert len(c.query("SELECT * FROM luma_users WHERE id = :id", {"id": 99})) == 0
+
+    // an error in a transaction: rolled back, and the connection goes on
+    err: error = nil
+    c.begin()
+    try err {
+        c.exec("INSERT INTO luma_users (id, name) VALUES (1, 'again')")
+    }
+    c.rollback()
+    assert err != nil && err.message.starts("postgres: 23505 ")
+    left = c.query("SELECT COUNT(*) AS n FROM luma_users")
+    assert same(left[0]["n"], 2)
+    c.exec("DROP TABLE luma_users")
+    c.close()
+}
+
+fn test_errors() {
+    c: db = open()
+    err: error = nil
+    try err {
+        c.query("SELEC 1")
+    }
+    assert err != nil && err.code == 15 && err.message.starts("postgres: 42601 ")
+    try err {
+        c.query("SELECT * FROM luma_nope WHERE id = :id", {"id": 1})
+    }
+    assert err != nil && err.code == 15 && err.message == "postgres: 42P01 relation \"luma_nope\" does not exist"
+    try err {
+        c.query("SELECT 1; SELECT 2") // one statement at a time
+    }
+    assert err != nil && err.message.starts("postgres: 42601 ")
+    rows: json = c.query("SELECT 1 AS one")
+    assert same(rows[0]["one"], 1)
+    c.close()
+
+    try err {
+        connect("nobody:wrong@127.0.0.1:1/x")
+    }
+    assert err != nil && err.code == 14
+    try err {
+        connect("x@h?colour=red")
+    }
+    assert err != nil && err.message == "postgres: no option colour (there are tls, ca and timeout)"
+}
+
+fn test_password() {
+    address: str = env.get("POSTGRES_TEST")
+    at: int = last(address, "@")
+    refused: error = nil
+    try refused {
+        connect("luma_nobody:wrong${address.part(at, len(address))}")
+    }
+    assert refused != nil && refused.code == 15 && refused.message.starts("postgres: 28P01 ")
+}
+
+fn test_many_statements() {
+    c: db = open()
+    // more statements than a connection keeps prepared
+    i: int = 0
+    while i < 150 {
+        rows: json = c.query("SELECT :n::int + ${i} AS n", {"n": 1})
+        assert same(rows[0]["n"], i + 1)
+        i = i + 1
+    }
+    c.close()
+}
+
+fn test_changed_table() {
+    c: db = open()
+    c.exec("DROP TABLE IF EXISTS luma_shape")
+    c.exec("CREATE TABLE luma_shape (a INT)")
+    c.exec("INSERT INTO luma_shape VALUES (1)")
+    assert same(c.query("SELECT * FROM luma_shape"), convert("[{\"a\":1}]"))
+    c.exec("ALTER TABLE luma_shape ADD COLUMN b INT DEFAULT 2")
+    // the prepared statement no longer fits: it is prepared again
+    rows: json = c.query("SELECT * FROM luma_shape")
+    assert same(rows, convert("[{\"a\":1,\"b\":2}]"))
+    // in a transaction, the error ends it
+    c.exec("ALTER TABLE luma_shape ADD COLUMN cc INT DEFAULT 3")
+    err: error = nil
+    c.begin()
+    try err {
+        c.query("SELECT * FROM luma_shape")
+    }
+    c.rollback()
+    assert err != nil && err.message.starts("postgres: 0A000 ")
+    rows = c.query("SELECT * FROM luma_shape")
+    assert same(rows, convert("[{\"a\":1,\"b\":2,\"cc\":3}]"))
+    c.exec("DROP TABLE luma_shape")
+    c.close()
+}
+
+fn test_address() {
+    assert last("a:b@c@host", "@") == 5
+    assert unescape("p%40ss%3Aword") == "p@ss:word"
+    assert unescape("100%") == "100%"
+    assert unescape("tööd") == "tööd"
+}

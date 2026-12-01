@@ -1,0 +1,65 @@
+name: Bug in an official mod
+description: sqlite, postgres, mysql, claude, openai, llama, mcp, embed, vectors, table or zip does something wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting! A short program that shows the problem helps most.
+        A community mod? Please report it in that mod's own repository. A problem with Luma itself? Report it in [lumalang/luma](https://github.com/lumalang/luma/issues/new/choose).
+  - type: dropdown
+    id: mod
+    attributes:
+      label: Mod
+      options:
+        - sqlite
+        - postgres
+        - mysql
+        - claude
+        - openai
+        - llama
+        - mcp
+        - embed
+        - vectors
+        - table
+        - zip
+        - llm or gguf
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Luma version
+      description: The first line of `luma help`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System, and what the mod talks to
+      description: Your system, and the database's or service's version if the mod uses one.
+      placeholder: Linux (Ubuntu 24.04), PostgreSQL 16
+    validations:
+      required: true
+  - type: textarea
+    id: program
+    attributes:
+      label: The program
+      description: The smallest program that shows the problem. Please leave out passwords and API keys.
+      render: luma
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: The output and error messages, copied exactly.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true

@@ -1,0 +1,2161 @@
+// llama: runs a GGUF model file itself, in Luma, with nothing else
+// installed: the models of llama.cpp, Ollama and LM Studio of the llama
+// architecture (SmolLM, TinyLlama, Llama 3, Mistral) and of Qwen 2 and 3,
+// with weights of the types qmat takes (F32, F16, BF16, Q8_0, Q4_0, Q5_0,
+// Q4_K, Q6_K: Q8_0 and Q4_K_M files).
+//
+//   import "llama"
+//   ai: llama.model = llama.open(file("SmolLM2-135M-Instruct-Q8_0.gguf"))
+//   print(ai.ask("What is the capital of France?"))
+//   ai.stream("Tell me a story", fn(part: str) { write(part) })
+//   c: llm.talk = ai.chat()
+//   print(c.say("Hello, I am Ann"))
+//   print(c.say("What is my name?"))
+//
+// A model is an llm.model (llm.luma and gguf.luma go next to this file),
+// so code written for the claude and openai mods works with it. On the
+// processor: the large products on half its threads; built programs
+// multiply with AVX2 (SSE2 without).
+//
+// How a question is put to the model is the chat template in its file:
+// ChatML (SmolLM, Qwen), Llama 3's or Mistral's ([INST]), told apart by
+// their text; another template is an error, and raw(text) still runs the
+// model on text as it is. Sampling: temperature 0.8, top 40, top-p 0.95,
+// as llama.cpp's defaults; sample(0.0, 1, 1.0) always takes the likeliest
+// token. Errors: llama.CUT (the answer reached tokens(n) or the context),
+// llama.FAILED (a file this mod can't run, a prompt longer than the
+// context, a schema extract or tool can't read, a tool for a model
+// without tools, too many rounds of calls). The codes of claude.luma's.
+//
+// extract(text, schema) answers in JSON that fits the schema: each token
+// the model may write is one the JSON can go on with (see "answers in
+// JSON" below). tool(name, about, schema, run) gives the model tools,
+// described and called as its template does (Hermes: Qwen 2.5 and 3;
+// Llama 3.1 on): a call is written as extract writes JSON, its tool run
+// (approve asks first), its result given back, until the model answers.
+
+import "gguf"
+import "llm"
+
+pub lock CUT: int = 103
+pub lock FAILED: int = 104
+
+// the weights of one layer
+obj layer {
+    norm: vec
+    q: qmat
+    k: qmat
+    v: qmat
+    o: qmat
+    biased: bool = false   // Qwen 2: q, k and v have biases
+    qb: vec
+    kb: vec
+    vb: vec
+    normed: bool = false   // Qwen 3: q and k are normalized, a head at a time
+    qn: vec
+    kn: vec
+    fnorm: vec
+    gate: qmat
+    up: qmat
+    down: qmat
+}
+
+// What the model has read: the keys and values of each layer and key
+// head, a row a token.
+obj state {
+    keys: [qmat] = []
+    vals: [qmat] = []
+    n: int = 0
+    seen: [int] = []     // the tokens read, for text()
+}
+
+// A tool the model may call.
+obj tool {
+    name: str = ""
+    about: str = ""
+    input: json
+    run: fn(json): str
+}
+
+// A call the model wrote: a tool's name and its input.
+obj call {
+    name: str = ""
+    input: json
+}
+
+// A piece of a prompt: text, and whether special tokens written in it
+// (<|im_start|>) count as such: the template's yes, the user's no.
+obj piece {
+    text: str = ""
+    special: bool = false
+}
+
+// A model file, read into memory, with the settings for its answers.
+pub obj model: llm.model {
+    path: str = ""
+    arch: str = ""
+    dims: int = 0            // the embedding's numbers
+    heads: int = 0
+    kvheads: int = 0
+    hd: int = 0              // a head's numbers
+    eps: float = 0.00001
+    neox: bool = false       // RoPE turns pairs (i, i + hd/2), not (2i, 2i + 1)
+    freqs: [float] = []      // RoPE's angle a position, for each pair
+    posscale: float = 1.0    // positions divided by this (linear RoPE scaling)
+    embd: qmat
+    out: qmat
+    onorm: vec
+    blocks: [layer] = []
+    tok: gguf.tokenizer
+    template: str = ""       // chatml, llama3, mistral, or "" if not known
+    defsys: str = ""         // the template's system prompt when none is given
+    dated: bool = false      // Llama 3.1 on: the date in the system prompt
+    addbos: bool = false     // raw text starts with the begin token
+    longest: int = 0         // the model's context
+    ctx: int = 0
+    temp: float = 0.8
+    topk: int = 40
+    topp: float = 0.95
+    rng: int = 1
+    thinks: bool = false     // the template has <think> (Qwen 3)
+    toolform: str = ""       // how the template writes tools: hermes (Qwen), llama3 (3.1 on), "" none
+    toolhead: str = ""       // hermes: the template's text before the tools, and after
+    tooltail: str = ""
+    tools: [tool] = []
+    rounds: int = 20
+    firsts: [int] = []       // each token's first byte (-1: none), when asked for
+    sys: str = ""
+    max: int = 0
+    gate: fn(str, json): bool = allow
+
+    // context sets the most tokens a conversation may have, question and
+    // answers (the model's own length if not set)
+    fn context(n: int) {
+        if n < 1 {
+            throw error(FAILED, "llama: a context of ${n} tokens")
+        }
+        self.ctx = n
+    }
+
+    // sample sets how the next token is picked: temperature (0: always
+    // the likeliest), from the k likeliest, and from the fewest whose
+    // chances add up to p
+    fn sample(temp: float, topk: int, topp: float) {
+        self.temp = temp
+        self.topk = topk
+        self.topp = topp
+    }
+
+    // seed makes the answers the same every time, for the same n
+    fn seed(n: int) {
+        self.rng = n % 2147483646 + 1
+        if self.rng < 1 {
+            self.rng = self.rng + 2147483646
+        }
+    }
+
+    // system sets the system prompt: who the model is and how to answer
+    fn system(text: str) {
+        self.sys = text
+    }
+
+    // tokens sets the most tokens an answer may have (error CUT past it)
+    fn tokens(n: int) {
+        self.max = n
+    }
+
+    // ask asks one question and gives the answer
+    fn ask(text: str, files: [file] = []): str {
+        c: chat = self.begin()
+        return c.flow(text, quiet, files)
+    }
+
+    // stream asks one question; each piece of the answer goes to part as
+    // it comes, and the whole answer is given at the end
+    fn stream(text: str, part: fn(str), files: [file] = []): str {
+        c: chat = self.begin()
+        return c.flow(text, part, files)
+    }
+
+    // extract asks for an answer as JSON that fits a schema: each token
+    // the model may write is one the JSON can go on with
+    fn extract(text: str, shape: json, files: [file] = []): json {
+        g: grammar = grammarof(shape)
+        c: chat = self.begin()
+        full: str = text
+        files.walk(f) {
+            full = "${full}\n\n${attached(f)}"
+        }
+        full = "${full}\n\nAnswer with JSON that fits this JSON Schema:\n${shape}"
+        if "${shape}".contains("\"format\":\"date") || "${shape}".contains("\"format\":\"time") {
+            full = "${full}\nWrite a date as YYYY-MM-DD, a time as HH:MM:SS, a date and time as YYYY-MM-DDTHH:MM:SS."
+        }
+        answer: str = fitted(c, full, g)
+        data: json = convert(answer)
+        return llm.local(data, shape, shape)
+    }
+
+    // tool adds a tool the model may call: its name, what it does, its
+    // input's schema, and the function that runs it (its result goes back
+    // to the model). The model must be one trained to call tools: its
+    // template writes them (Qwen 2.5 and 3, Llama 3.1 on).
+    fn tool(name: str, about: str, input: json, run: fn(json): str) {
+        if self.toolform == "" {
+            throw error(FAILED, "llama: ${self.path}'s chat template has no tools: the model wasn't trained to call them")
+        }
+        grammarof(input) // FAILED if extract couldn't read it
+        self.tools[] = tool { name: name, about: about, input: input, run: run }
+    }
+
+    // turns sets the most rounds of tool calls in one question (20 if not set)
+    fn turns(n: int) {
+        self.rounds = n
+    }
+
+    // approve sets a function asked before each tool call
+    fn approve(check: fn(str, json): bool) {
+        self.gate = check
+    }
+
+    // chat starts a conversation that remembers what was said: the model
+    // keeps what it read, so each say reads only the new turn
+    fn chat(): llm.talk {
+        return self.begin()
+    }
+
+    // raw runs the model on text as it is, no template: it gives what
+    // the model writes after it
+    fn raw(text: str): str {
+        st: state = fresh(self)
+        pieces: [piece] = [piece { text: text }]
+        return generate(self, st, tokenize(self, pieces, self.addbos), quiet, [], false)
+    }
+
+    // logits gives the model's scores for the token after each of these
+    // (one a token of the vocabulary): how likely it finds each next one
+    fn logits(tokens: [int]): [vec] {
+        st: state = fresh(self)
+        if len(tokens) > self.ctx {
+            throw error(FAILED, "llama: ${len(tokens)} tokens; the context has ${self.ctx}")
+        }
+        out: [vec] = []
+        tokens.walk(t) {
+            if t < 0 || t >= self.embd.rows() {
+                throw error(FAILED, "llama: there is no token ${t}")
+            }
+            out[] = forward(self, st, t, true)
+        }
+        return out
+    }
+
+    // tokenizer gives the model's tokenizer: text to tokens and back
+    fn tokenizer(): gguf.tokenizer {
+        return self.tok
+    }
+
+    // begin starts a conversation with the system prompt
+    fn begin(): chat {
+        if self.template == "" {
+            throw error(FAILED, "llama: ${self.path}'s chat template isn't one this mod knows (ChatML, Llama 3, Mistral): raw(text) runs the model on text as it is")
+        }
+        return chat { ai: self, st: fresh(self), sys: self.sys }
+    }
+}
+
+// A conversation: each say adds to what the model has read.
+pub obj chat: llm.talk {
+    ai: model
+    st: state
+    sys: str = ""
+    turns: int = 0
+
+    // say says text and gives the answer
+    fn say(text: str, files: [file] = []): str {
+        return self.flow(text, quiet, files)
+    }
+
+    // flow is say, with the answer going to part as it comes. With
+    // tools, the model's calls are run and their results given to it,
+    // until it answers.
+    fn flow(text: str, part: fn(str), files: [file] = []): str {
+        m: model = self.ai
+        full: str = text
+        files.walk(f) {
+            full = "${full}\n\n${attached(f)}"
+        }
+        tooled: bool = len(m.tools) > 0
+        pieces: [piece] = turn(m, self.sys, full, self.turns, tooled)
+        self.turns = self.turns + 1
+        tokens: [int] = tokenize(m, pieces, false)
+        round: int = 0
+        while true {
+            calls: [call] = []
+            answer: str = generate(m, self.st, tokens, part, calls, tooled)
+            after: [piece] = [piece { text: ending(m.template), special: true }]
+            feed(m, self.st, tokenize(m, after, false)) // ready for the next turn
+            if len(calls) == 0 {
+                return answer
+            }
+            round = round + 1
+            if round > m.rounds {
+                throw error(FAILED, "llama: more than ${m.rounds} rounds of tool calls; allow more with turns(n)")
+            }
+            results: [str] = []
+            calls.walk(c) {
+                results[] = runcall(m, c)
+            }
+            tokens = tokenize(m, resultturn(m, results), false)
+        }
+        return ""
+    }
+
+    // text is all the model has read in the conversation, as the model
+    // reads it: the prompts, in its template, and its answers
+    fn text(): str {
+        return self.ai.tok.decode(self.st.seen)
+    }
+}
+
+// open reads a model file into memory
+pub fn open(f: file): model {
+    g: gguf.model = gguf.model {}
+    err: error = nil
+    try err {
+        g = gguf.open(f)
+    }
+    if err != nil {
+        throw error(FAILED, "llama: ${err.message}")
+    }
+    arch: str = g.arch
+    if !["llama", "qwen2", "qwen3"].has(arch) {
+        throw error(FAILED, "llama: ${g.path} is a model of the ${arch} architecture; this mod runs llama, qwen2 and qwen3")
+    }
+    tensors: {str: gguf.tensor} = {}
+    g.tensors.walk(t) {
+        tensors[t.name] = t
+    }
+    dims: int = whole(g, "${arch}.embedding_length", 0)
+    heads: int = whole(g, "${arch}.attention.head_count", 0)
+    kvheads: int = whole(g, "${arch}.attention.head_count_kv", heads)
+    hd: int = 0
+    if heads > 0 {
+        hd = whole(g, "${arch}.attention.key_length", dims / heads)
+    }
+    nlayers: int = whole(g, "${arch}.block_count", 0)
+    if dims == 0 || heads == 0 || nlayers == 0 || kvheads == 0 || heads % kvheads != 0 || hd % 2 != 0 {
+        throw error(FAILED, "llama: ${g.path} doesn't say the model's size")
+    }
+    ropedim: int = whole(g, "${arch}.rope.dimension_count", hd)
+    if ropedim != hd {
+        throw error(FAILED, "llama: RoPE on ${ropedim} of a head's ${hd} numbers isn't supported")
+    }
+    eps: float = real(g, "${arch}.attention.layer_norm_rms_epsilon", 0.00001)
+    base: float = real(g, "${arch}.rope.freq_base", 10000.0)
+    tok: gguf.tokenizer = gguf.tokenizer {}
+    try err {
+        tok = g.tokenizer()
+    }
+    if err != nil {
+        throw error(FAILED, "llama: ${err.message}")
+    }
+    embd: qmat = weight(g, tensors, "token_embd.weight")
+    out: qmat = embd
+    if has(tensors, "output.weight") {
+        out = weight(g, tensors, "output.weight")
+    }
+    m: model = model { path: g.path, arch: arch, dims: dims, heads: heads, kvheads: kvheads, hd: hd, eps: eps, embd: embd, out: out, onorm: numbers(g, tensors, "output_norm.weight", dims), tok: tok }
+    m.neox = arch != "llama"
+    factors: [float] = []
+    if has(tensors, "rope_freqs.weight") { // Llama 3.1 on: each pair's angle divided by its factor
+        factors = convert(numbers(g, tensors, "rope_freqs.weight", hd / 2))
+    }
+    (0..hd / 2 - 1).walk(i) {
+        fi: float = convert(i)
+        fd: float = convert(hd)
+        w: float = base.pow(-2.0 * fi / fd)
+        if len(factors) > 0 {
+            w = w / factors[i]
+        }
+        m.freqs[] = w
+    }
+    if words(g, "${arch}.rope.scaling.type") == "linear" {
+        m.posscale = real(g, "${arch}.rope.scaling.factor", 1.0)
+    }
+    (0..nlayers - 1).walk(l) {
+        p: str = "blk.${l}."
+        kvd: int = kvheads * hd
+        b: layer = layer { norm: numbers(g, tensors, "${p}attn_norm.weight", dims), q: weight(g, tensors, "${p}attn_q.weight"), k: weight(g, tensors, "${p}attn_k.weight"), v: weight(g, tensors, "${p}attn_v.weight"), o: weight(g, tensors, "${p}attn_output.weight"), qb: vec(buffer()), kb: vec(buffer()), vb: vec(buffer()), qn: vec(buffer()), kn: vec(buffer()), fnorm: numbers(g, tensors, "${p}ffn_norm.weight", dims), gate: weight(g, tensors, "${p}ffn_gate.weight"), up: weight(g, tensors, "${p}ffn_up.weight"), down: weight(g, tensors, "${p}ffn_down.weight") }
+        if has(tensors, "${p}attn_q.bias") {
+            b.biased = true
+            b.qb = numbers(g, tensors, "${p}attn_q.bias", heads * hd)
+            b.kb = numbers(g, tensors, "${p}attn_k.bias", kvd)
+            b.vb = numbers(g, tensors, "${p}attn_v.bias", kvd)
+        }
+        if has(tensors, "${p}attn_q_norm.weight") {
+            b.normed = true
+            b.qn = numbers(g, tensors, "${p}attn_q_norm.weight", hd)
+            b.kn = numbers(g, tensors, "${p}attn_k_norm.weight", hd)
+        }
+        if b.q.rows() != heads * hd || b.k.rows() != kvd || b.v.rows() != kvd || b.q.cols() != dims || b.o.cols() != heads * hd || b.o.rows() != dims || b.down.rows() != dims || b.gate.cols() != dims {
+            throw error(FAILED, "llama: the weights of layer ${l} don't fit the model's size")
+        }
+        m.blocks[] = b
+    }
+    if embd.cols() != dims || out.cols() != dims {
+        throw error(FAILED, "llama: the embeddings don't fit the model's size")
+    }
+    m.longest = whole(g, "${arch}.context_length", 4096)
+    m.ctx = m.longest
+    m.addbos = tok.kind == "llama"
+    if has(g.meta, "tokenizer.ggml.add_bos_token") && g.meta["tokenizer.ggml.add_bos_token"] is bool {
+        m.addbos = convert(g.meta["tokenizer.ggml.add_bos_token"])
+    }
+    templ: str = words(g, "tokenizer.chat_template")
+    if templ.contains("<|im_start|>") {
+        m.template = "chatml"
+        m.defsys = chatmlsystem(templ)
+    } else if templ.contains("<|start_header_id|>") {
+        m.template = "llama3"
+        m.dated = templ.contains("Cutting Knowledge Date")
+    } else if templ.contains("[INST]") {
+        m.template = "mistral"
+    }
+    m.thinks = templ.contains("<think>")
+    if m.template == "chatml" && templ.contains("<tool_call>") {
+        m.toolform = "hermes"
+        m.toolhead = literal(templ, "# Tools")
+        m.tooltail = literal(templ, "</tools>\\n\\nFor each") // (the template has \n written out)
+        if m.toolhead == "" || m.tooltail == "" {
+            m.toolform = ""
+        }
+    } else if m.template == "llama3" && templ.contains("Environment: ipython") {
+        m.toolform = "llama3"
+    }
+    m.seed(random.int(0, 2147483000))
+    return m
+}
+
+// ---- reading the file ----
+
+fn whole(g: gguf.model, key: str, otherwise: int): int {
+    if has(g.meta, key) && g.meta[key] is int {
+        n: int = convert(g.meta[key])
+        return n
+    }
+    return otherwise
+}
+
+fn real(g: gguf.model, key: str, otherwise: float): float {
+    if has(g.meta, key) && g.meta[key] is float {
+        f: float = convert(g.meta[key])
+        return f
+    }
+    if has(g.meta, key) && g.meta[key] is int {
+        n: int = convert(g.meta[key])
+        f: float = convert(n)
+        return f
+    }
+    return otherwise
+}
+
+fn words(g: gguf.model, key: str): str {
+    if has(g.meta, key) && g.meta[key] is str {
+        s: str = convert(g.meta[key])
+        return s
+    }
+    return ""
+}
+
+fn tensor(g: gguf.model, tensors: {str: gguf.tensor}, name: str): gguf.tensor {
+    if !has(tensors, name) {
+        throw error(FAILED, "llama: ${g.path} has no tensor ${name}")
+    }
+    return tensors[name]
+}
+
+// weight reads a matrix: its shape is [cols, rows]
+fn weight(g: gguf.model, tensors: {str: gguf.tensor}, name: str): qmat {
+    t: gguf.tensor = tensor(g, tensors, name)
+    if ![0, 1, 2, 6, 8, 12, 14, 30].has(t.code) {
+        throw error(FAILED, "llama: ${name} is of type ${t.kind}; this mod reads F32, F16, BF16, Q8_0, Q4_0, Q5_0, Q4_K and Q6_K")
+    }
+    if len(t.shape) != 2 {
+        throw error(FAILED, "llama: ${name} isn't a matrix")
+    }
+    return qmat(g.map(t), t.code, t.shape[1], t.shape[0])
+}
+
+// numbers reads a vector of n numbers (F32, or another type qmat reads)
+fn numbers(g: gguf.model, tensors: {str: gguf.tensor}, name: str, n: int): vec {
+    t: gguf.tensor = tensor(g, tensors, name)
+    size: int = 1
+    t.shape.walk(d) {
+        size = size * d
+    }
+    if size != n {
+        throw error(FAILED, "llama: ${name} has ${size} numbers, not ${n}")
+    }
+    if t.code == 0 {
+        return vec(g.read(t))
+    }
+    m: qmat = qmat(g.read(t), t.code, 1, n)
+    return m.row(0)
+}
+
+// chatmlsystem finds the system prompt a ChatML template gives when there
+// is none: the fixed text after <|im_start|>system and a new line
+fn chatmlsystem(templ: str): str {
+    found: str = ""
+    templ.split("<|im_start|>system").walk(after) {
+        if found == "" {
+            rest: str = after
+            if rest.starts("\\n") {
+                rest = rest.part(2, len(rest))
+            } else if rest.starts("\n") {
+                rest = rest.part(1, len(rest))
+            } else {
+                rest = ""
+            }
+            end: int = rest.index("<|im_end|>")
+            if end > 0 {
+                said: str = rest.part(0, end)
+                if !said.contains("'") && !said.contains("{") && !said.contains("\"") {
+                    found = said
+                }
+            }
+        }
+    }
+    return found
+}
+
+// ---- prompts ----
+
+// turn is a turn of a conversation in the model's template: the system
+// prompt first (with the turn count 0), then the question, then the
+// start of the answer
+fn turn(m: model, sys: str, question: str, count: int, tooled: bool): [piece] {
+    out: [piece] = []
+    said: str = sys
+    if said == "" {
+        said = m.defsys
+    }
+    if m.template == "chatml" {
+        if count == 0 && tooled { // Hermes: the tools in the system prompt, as the template writes them
+            out[] = piece { text: "<|im_start|>system\n", special: true }
+            if m.toolhead.starts("\n") {
+                out[] = piece { text: said }
+            } else if said != "" {
+                out[] = piece { text: "${said}\n\n" }
+            }
+            out[] = piece { text: m.toolhead, special: true }
+            m.tools.walk(t) {
+                out[] = piece { text: "\n${dumps(tooldef(t), 0, 0)}" }
+            }
+            out[] = piece { text: m.tooltail, special: true }
+        } else if count == 0 && said != "" {
+            out[] = piece { text: "<|im_start|>system\n", special: true }
+            out[] = piece { text: said }
+            out[] = piece { text: "<|im_end|>\n", special: true }
+        }
+        out[] = piece { text: "<|im_start|>user\n", special: true }
+        out[] = piece { text: question }
+        out[] = piece { text: "<|im_end|>\n<|im_start|>assistant\n", special: true }
+        return out
+    }
+    if m.template == "llama3" {
+        if count == 0 {
+            out[] = piece { text: "<|begin_of_text|>", special: true }
+            if m.dated {
+                today: date = date.now()
+                months: [str] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+                day: str = "${today.day()}"
+                if len(day) == 1 {
+                    day = "0${day}"
+                }
+                said = "Cutting Knowledge Date: December 2023\nToday Date: ${day} ${months[today.month() - 1]} ${today.year()}\n\n${said.trim()}"
+                if tooled {
+                    said = "Environment: ipython\n${said}"
+                }
+            }
+            if said != "" {
+                out[] = piece { text: "<|start_header_id|>system<|end_header_id|>\n\n", special: true }
+                out[] = piece { text: said }
+                out[] = piece { text: "<|eot_id|>", special: true }
+            }
+        }
+        out[] = piece { text: "<|start_header_id|>user<|end_header_id|>\n\n", special: true }
+        if count == 0 && tooled { // Llama 3.1: the tools in the first question
+            out[] = piece { text: "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n", special: true }
+            m.tools.walk(t) {
+                out[] = piece { text: "${dumps(tooldef(t), 4, 0)}\n\n" }
+            }
+        }
+        out[] = piece { text: question.trim() }
+        out[] = piece { text: "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", special: true }
+        return out
+    }
+    // mistral: the system prompt goes before the first question
+    if count == 0 {
+        out[] = piece { text: "<s>", special: true }
+    }
+    out[] = piece { text: "[INST] ", special: true }
+    if count == 0 && said != "" {
+        out[] = piece { text: "${said}\n\n" }
+    }
+    out[] = piece { text: question }
+    out[] = piece { text: " [/INST]", special: true }
+    return out
+}
+
+// ending is what closes an answer in the template
+fn ending(template: str): str {
+    if template == "chatml" {
+        return "<|im_end|>\n"
+    }
+    if template == "llama3" {
+        return "<|eot_id|>"
+    }
+    return "</s>"
+}
+
+fn tokenize(m: model, pieces: [piece], bos: bool): [int] {
+    out: [int] = []
+    if bos && m.tok.bos >= 0 {
+        out[] = m.tok.bos
+    }
+    pieces.walk(p) {
+        m.tok.encode(p.text, p.special).walk(t) {
+            out[] = t
+        }
+    }
+    return out
+}
+
+// attached is a text file's name and text, for the question
+fn attached(f: file): str {
+    texts: [str] = ["txt", "md", "csv", "json", "html", "xml", "log", "luma"]
+    if !texts.has(f.ext().lower()) {
+        throw error(FAILED, "llama: can't read ${f.name()}: only text files can go with a question")
+    }
+    content: str = f.read()
+    return "${f.name()}:\n${content}"
+}
+
+fn quiet(part: str) {
+}
+
+fn allow(name: str, input: json): bool {
+    return true
+}
+
+// ---- running the model ----
+
+fn fresh(m: model): state {
+    st: state = state {}
+    (1..len(m.blocks) * m.kvheads).walk(i) {
+        st.keys[] = qmat(m.hd)
+        st.vals[] = qmat(m.hd)
+    }
+    return st
+}
+
+// rms normalizes x (its root mean square made 1) and multiplies it by w
+fn rms(x: vec, w: vec, eps: float): vec {
+    n: float = convert(len(x))
+    scale: float = 1.0 / (x.dot(x) / n + eps).sqrt()
+    return x.scale(scale).mul(w)
+}
+
+// headnorm is rms of each head of x, by w
+fn headnorm(x: vec, w: vec, hd: int, eps: float): vec {
+    out: vec = vec(buffer())
+    (0..len(x) / hd - 1).walk(h) {
+        out = out.join(rms(x.part(h * hd, h * hd + hd), w, eps))
+    }
+    return out
+}
+
+// forward reads one token; the scores of the next one if want
+fn forward(m: model, st: state, token: int, want: bool): vec {
+    st.seen[] = token
+    x: vec = m.embd.row(token)
+    pos: float = convert(st.n)
+    pos = pos / m.posscale
+    cs: [float] = []
+    sn: [float] = []
+    m.freqs.walk(f) {
+        a: float = pos * f
+        cs[] = a.cos()
+        sn[] = a.sin()
+    }
+    c: vec = vec(cs)
+    s: vec = vec(sn)
+    hd: int = m.hd
+    group: int = m.heads / m.kvheads
+    fhd: float = convert(hd)
+    scale: float = 1.0 / fhd.sqrt()
+    l: int = 0
+    m.blocks.walk(b) {
+        h: vec = rms(x, b.norm, m.eps)
+        q: vec = b.q.mul(h)
+        k: vec = b.k.mul(h)
+        v: vec = b.v.mul(h)
+        if b.biased {
+            q = q.add(b.qb)
+            k = k.add(b.kb)
+            v = v.add(b.vb)
+        }
+        if b.normed {
+            q = headnorm(q, b.qn, hd, m.eps)
+            k = headnorm(k, b.kn, hd, m.eps)
+        }
+        q = q.rotate(c, s, m.neox)
+        k = k.rotate(c, s, m.neox)
+        base: int = l * m.kvheads
+        (0..m.kvheads - 1).walk(g) {
+            st.keys[base + g].add(k.part(g * hd, g * hd + hd))
+            st.vals[base + g].add(v.part(g * hd, g * hd + hd))
+        }
+        att: vec = vec(buffer())
+        (0..m.heads - 1).walk(i) {
+            g: int = base + i / group
+            scores: vec = st.keys[g].mul(q.part(i * hd, i * hd + hd)).scale(scale)
+            e: vec = scores.plus(-scores.max()).exp()
+            att = att.join(st.vals[g].tmul(e.scale(1.0 / e.sum())))
+        }
+        x = x.add(b.o.mul(att))
+        h = rms(x, b.fnorm, m.eps)
+        x = x.add(b.down.mul(b.gate.mul(h).silu().mul(b.up.mul(h))))
+        l = l + 1
+    }
+    st.n = st.n + 1
+    if !want {
+        return vec(buffer())
+    }
+    return m.out.mul(rms(x, m.onorm, m.eps))
+}
+
+// feed reads tokens, and gives the scores of the token after them
+fn feed(m: model, st: state, tokens: [int]): vec {
+    if st.n + len(tokens) > m.ctx {
+        throw error(FAILED, "llama: the prompt takes ${st.n + len(tokens)} tokens; the context has ${m.ctx}")
+    }
+    scores: vec = vec(buffer())
+    k: int = 0
+    tokens.walk(t) {
+        k = k + 1
+        scores = forward(m, st, t, k == len(tokens))
+    }
+    return scores
+}
+
+// generate reads the prompt's tokens and writes the answer, to part as
+// it comes
+fn generate(m: model, st: state, tokens: [int], part: fn(str), calls: [call], tooled: bool): str {
+    scores: vec = feed(m, st, tokens)
+    said: [int] = []
+    sent: int = 0           // bytes of the answer given to part
+    count: tally = tally {} // tokens written, for tokens(n)
+    opens: int = -1          // Hermes: <tool_call>
+    if tooled && m.toolform == "hermes" && has(m.tok.ids, "<tool_call>") {
+        opens = m.tok.ids["<tool_call>"]
+    }
+    while true {
+        t: int = choose(m, scores)
+        if tooled && m.toolform == "llama3" && len(said) == 0 && len(calls) == 0 {
+            // Llama 3.1 calls a tool by answering with JSON alone
+            first: str = m.tok.piece(t).trim()
+            if first.starts("{") {
+                invoke(m, st, scores, calls, count, "", "parameters", "")
+                stop
+            }
+        }
+        if t == opens {
+            count.n = count.n + 1
+            room(m, st, count.n, 1)
+            scores = forward(m, st, t, false)
+            scores = invoke(m, st, scores, calls, count, "\n", "arguments", "\n</tool_call>")
+            skip
+        }
+        if t == m.tok.eos || m.tok.types[t] == 3 {
+            stop
+        }
+        count.n = count.n + 1
+        said[] = t
+        out: buffer = buffer(m.tok.decode(said))
+        ready: int = complete(out)
+        if ready > sent {
+            out.reset()
+            out.skip(sent)
+            bit: str = out.read(ready - sent)
+            part(bit)
+            sent = ready
+        }
+        if m.max > 0 && count.n >= m.max {
+            throw error(CUT, "llama: the answer reached ${m.max} tokens")
+        }
+        if st.n >= m.ctx {
+            throw error(CUT, "llama: the conversation reached the context's ${m.ctx} tokens")
+        }
+        scores = forward(m, st, t, true)
+    }
+    return m.tok.decode(said)
+}
+
+// How many tokens an answer has, its calls too.
+obj tally {
+    n: int = 0
+}
+
+// invoke writes a tool call (the model has begun it): before, then
+// {"name": "...", "<key>": {...}} with the name one of the tools' and the
+// input that tool's schema, then after; the mod writes what can only be
+// one way. It gives the scores after it.
+fn invoke(m: model, st: state, scores: vec, calls: [call], count: tally, before: str, key: str, after: str): vec {
+    scores = write(m, st, "${before}{\"name\": ", false, count)
+    names: json = []
+    m.tools.walk(t) {
+        names[] = t.name
+    }
+    named: [byte] = []
+    scores = jsonpart(m, st, scores, grammarof({"enum": names}), false, named, count)
+    text: str = convert(named)
+    nj: json = convert(text)
+    name: str = convert(nj)
+    found: tool = m.tools[0]
+    m.tools.walk(t) {
+        if t.name == name {
+            found = t
+        }
+    }
+    scores = write(m, st, ", \"${key}\": ", false, count)
+    input: [byte] = []
+    scores = jsonpart(m, st, scores, grammarof(found.input), false, input, count)
+    scores = write(m, st, "}${after}", true, count)
+    itext: str = convert(input)
+    data: json = convert(itext)
+    calls[] = call { name: name, input: llm.local(data, found.input, found.input) }
+    return scores
+}
+
+// write feeds text the mod writes in an answer; the scores after it
+fn write(m: model, st: state, text: str, special: bool, count: tally): vec {
+    toks: [int] = m.tok.encode(text, special)
+    count.n = count.n + len(toks)
+    room(m, st, count.n, len(toks))
+    return feed(m, st, toks)
+}
+
+// runcall runs a call's tool (if approve allows it): its result, or the
+// error, for the model
+fn runcall(m: model, c: call): str {
+    out: str = ""
+    err: error = nil
+    try err {
+        found: ?tool = nil
+        m.tools.walk(t) {
+            if t.name == c.name {
+                found = t
+            }
+        }
+        if found == nil {
+            throw error(FAILED, "no tool is named ${c.name}")
+        }
+        if !m.gate(c.name, c.input) {
+            throw error(FAILED, "the user declined this call")
+        }
+        out = found.run(c.input)
+    }
+    if err != nil {
+        return "error: ${err.message}"
+    }
+    return out
+}
+
+// resultturn gives the tools' results to the model, as its template does,
+// and starts its answer
+fn resultturn(m: model, results: [str]): [piece] {
+    out: [piece] = []
+    if m.toolform == "hermes" {
+        out[] = piece { text: "<|im_start|>user", special: true }
+        results.walk(r) {
+            out[] = piece { text: "\n<tool_response>\n", special: true }
+            out[] = piece { text: r }
+            out[] = piece { text: "\n</tool_response>", special: true }
+        }
+        out[] = piece { text: "<|im_end|>\n<|im_start|>assistant\n", special: true }
+        return out
+    }
+    results.walk(r) { // Llama 3.1: as JSON, as its template writes it (tojson: a str too)
+        out[] = piece { text: "<|start_header_id|>ipython<|end_header_id|>\n\n", special: true }
+        out[] = piece { text: quoted(r) }
+        out[] = piece { text: "<|eot_id|>", special: true }
+    }
+    out[] = piece { text: "<|start_header_id|>assistant<|end_header_id|>\n\n", special: true }
+    return out
+}
+
+// tooldef is a tool as templates are given it (OpenAI's form)
+fn tooldef(t: tool): json {
+    return {"type": "function", "function": {"name": t.name, "description": t.about, "parameters": t.input}}
+}
+
+// dumps writes JSON as Python's json.dumps does (a template's tojson):
+// ", " and ": " between, or indent spaces a level
+fn dumps(v: json, indent: int, level: int): str {
+    k: str = v.kind()
+    if k == "string" {
+        s: str = convert(v)
+        return quoted(s)
+    }
+    if k != "object" && k != "array" {
+        return "${v}"
+    }
+    parts: [str] = []
+    if k == "object" {
+        v.walk(key, x) {
+            parts[] = "${quoted(key)}: ${dumps(x, indent, level + 1)}"
+        }
+    } else {
+        v.walk(x) {
+            parts[] = dumps(x, indent, level + 1)
+        }
+    }
+    lead: str = "["
+    shut: str = "]"
+    if k == "object" {
+        lead = "{"
+        shut = "}"
+    }
+    if len(parts) == 0 {
+        return "${lead}${shut}"
+    }
+    if indent == 0 {
+        return "${lead}${parts.join(", ")}${shut}"
+    }
+    pad: str = spaces(indent * (level + 1))
+    return "${lead}\n${pad}${parts.join(",\n${pad}")}\n${spaces(indent * level)}${shut}"
+}
+
+fn spaces(n: int): str {
+    out: [str] = []
+    (1..n).walk(i) {
+        out[] = " "
+    }
+    return out.join("")
+}
+
+// literal is the template's string literal that holds mark, unescaped
+// (\n, \", \\)
+fn literal(templ: str, mark: str): str {
+    at: int = templ.index(mark)
+    if at < 0 {
+        return ""
+    }
+    bs: [byte] = convert(templ)
+    start: int = at
+    while start > 0 && !(bs[start - 1] == 34 && (start < 2 || bs[start - 2] != 92)) {
+        start = start - 1 // back to its opening quote
+    }
+    out: [byte] = []
+    i: int = start
+    while i < len(bs) && bs[i] != 34 {
+        if bs[i] == 92 && i + 1 < len(bs) {
+            i = i + 1
+            if bs[i] == 110 {
+                out[] = 10
+            } else {
+                out[] = bs[i]
+            }
+        } else {
+            out[] = bs[i]
+        }
+        i = i + 1
+    }
+    text: str = convert(out)
+    return text
+}
+
+// complete is how many of the bytes make whole UTF-8 characters: a
+// character a token begins waits for the next
+fn complete(b: buffer): int {
+    n: int = len(b)
+    data: [byte] = convert(b)
+    back: int = 1
+    while back <= 3 && back <= n {
+        c: int = convert(data[n - back])
+        if c < 128 {
+            return n
+        }
+        if c >= 192 { // a character starts here: is it whole?
+            need: int = 2
+            if c >= 240 {
+                need = 4
+            } else if c >= 224 {
+                need = 3
+            }
+            if back >= need {
+                return n
+            }
+            return n - back
+        }
+        back = back + 1
+    }
+    return n
+}
+
+// choose picks the next token: the likeliest, or by chance among the
+// likeliest (top k, then top p), their scores divided by the temperature
+fn choose(m: model, scores: vec): int {
+    if m.temp <= 0.0 || m.topk == 1 {
+        return scores.index(scores.max())
+    }
+    return draw(m, likeliest(scores, m.topk))
+}
+
+// The likeliest tokens, the likeliest first.
+obj ranked {
+    ids: [int] = []
+    vals: [float] = []
+}
+
+// likeliest gives the k likeliest tokens (all of them if k is 0)
+fn likeliest(scores: vec, k: int): ranked {
+    xs: [float] = convert(scores)
+    if k <= 0 || k > len(xs) {
+        k = len(xs)
+    }
+    best: [int] = []
+    bestv: [float] = []
+    i: int = 0
+    xs.walk(v) {
+        if len(best) < k || v > bestv[len(best) - 1] {
+            best[] = i
+            bestv[] = v
+            at: int = len(best) - 1
+            while at > 0 && bestv[at - 1] < v {
+                best[at] = best[at - 1]
+                bestv[at] = bestv[at - 1]
+                at = at - 1
+            }
+            best[at] = i
+            bestv[at] = v
+            if len(best) > k {
+                remove(best, k)
+                remove(bestv, k)
+            }
+        }
+        i = i + 1
+    }
+    return ranked { ids: best, vals: bestv }
+}
+
+// draw picks one of the ranked tokens by chance: their scores divided by
+// the temperature made chances, then top p: the fewest whose chances add
+// up to p
+fn draw(m: model, rk: ranked): int {
+    best: [int] = rk.ids
+    bestv: [float] = rk.vals
+    top: float = bestv[0]
+    chances: [float] = []
+    total: float = 0.0
+    bestv.walk(v) {
+        p: float = ((v - top) / m.temp).exp()
+        chances[] = p
+        total = total + p
+    }
+    keep: int = 0
+    kept: float = 0.0
+    while keep < len(chances) && kept < m.topp * total {
+        kept = kept + chances[keep]
+        keep = keep + 1
+    }
+    m.rng = (m.rng * 48271) % 2147483647
+    r: float = convert(m.rng)
+    target: float = r / 2147483647.0 * kept
+    acc: float = 0.0
+    j: int = 0
+    while j < keep - 1 {
+        acc = acc + chances[j]
+        if acc > target {
+            return best[j]
+        }
+        j = j + 1
+    }
+    return best[keep - 1]
+}
+
+// ---- answers in JSON ----
+//
+// extract's answer is JSON that fits the schema because each token is
+// checked first: a schema is made rules (grammarof), and a stack of
+// frames follows the JSON written so far, a byte at a time (fits). A
+// token fits if all its bytes do. What can only be written one way (an
+// object's keys, in order, with their quotes and colons; a date's dashes)
+// the mod writes itself instead of sampling it. Every key of an object is
+// written, so its fields come in the schema's order. No white space
+// outside strings but a space after a colon or comma, and before the
+// answer. Numbers: up to 18 digits, 17 after the point, 2 in an exponent
+// (what an int and a float hold).
+
+// A rule: what a value may be.
+obj rule {
+    kind: str = ""         // any, object, map, array, string, integer, number, boolean, null, enum, choice
+    keys: [str] = []       // object: its keys, in order
+    subs: [int] = []       // object: each key's rule; map, array: their items'; choice: its options
+    format: str = ""       // string: date, time or date-time
+    texts: [[int]] = []    // enum: each value, as JSON
+}
+
+// The rules of a schema; the first are any JSON's.
+obj grammar {
+    rules: [rule] = []
+    defs: {str: int} = {}
+    top: int = 0
+    gen: int = 0           // the trial going on: its frames are its own
+}
+
+lock ANY: int = 0
+lock ANYMAP: int = 1
+lock ANYLIST: int = 2
+lock TEXT: int = 3
+lock NUMBER: int = 4
+lock TRUTH: int = 5
+lock NOTHING: int = 6
+
+// grammarof makes a schema rules; one this mod can't read is FAILED
+fn grammarof(shape: json): grammar {
+    g: grammar = grammar {}
+    g.rules[] = rule { kind: "any" }
+    g.rules[] = rule { kind: "map", subs: [ANY] }
+    g.rules[] = rule { kind: "array", subs: [ANY] }
+    g.rules[] = rule { kind: "string" }
+    g.rules[] = rule { kind: "number" }
+    g.rules[] = rule { kind: "boolean" }
+    g.rules[] = rule { kind: "null" }
+    g.top = len(g.rules)
+    g.top = compile(g, shape, shape)
+    return g
+}
+
+// compile adds the rule of schema s (root: the full schema, for $ref)
+fn compile(g: grammar, s: json, root: json): int {
+    if s.kind() == "bool" {
+        return ANY
+    }
+    if s.kind() != "object" {
+        throw error(FAILED, "llama: extract can't read the schema ${s}")
+    }
+    if has(s, "$ref") {
+        ref: str = convert(s["$ref"])
+        if ref == "#" {
+            return g.top
+        }
+        if !ref.starts("#/$defs/") || !has(root, "$defs") || !has(root["$defs"], ref.part(8, len(ref))) {
+            throw error(FAILED, "llama: extract can't find ${ref} in the schema")
+        }
+        name: str = ref.part(8, len(ref))
+        if has(g.defs, name) {
+            return g.defs[name]
+        }
+        g.defs[name] = len(g.rules) // the rule it will be, for a type that contains itself
+        return compile(g, root["$defs"][name], root)
+    }
+    i: int = len(g.rules)
+    r: rule = rule {}
+    g.rules[] = r
+    if has(s, "enum") || has(s, "const") {
+        r.kind = "enum"
+        values: json = []
+        if has(s, "enum") {
+            values = s["enum"]
+        } else {
+            values[] = s["const"]
+        }
+        values.walk(v) {
+            r.texts[] = codes(jsontext(v))
+        }
+        return i
+    }
+    if has(s, "anyOf") || has(s, "oneOf") {
+        r.kind = "choice"
+        opts: json = null
+        if has(s, "anyOf") {
+            opts = s["anyOf"]
+        } else {
+            opts = s["oneOf"]
+        }
+        opts.walk(o) {
+            r.subs[] = compile(g, o, root)
+        }
+        return i
+    }
+    if !has(s, "type") {
+        r.kind = "any"
+        return i
+    }
+    if s["type"].kind() == "array" {
+        r.kind = "choice"
+        s["type"].walk(t) {
+            one: json = {}
+            s.walk(k, v) {
+                one[k] = v
+            }
+            one["type"] = t
+            r.subs[] = compile(g, one, root)
+        }
+        return i
+    }
+    t: str = convert(s["type"])
+    if t == "object" {
+        if has(s, "properties") && len(s["properties"]) > 0 {
+            r.kind = "object"
+            s["properties"].walk(k, v) {
+                r.keys[] = k
+            }
+            r.keys.walk(k) {
+                r.subs[] = compile(g, s["properties"][k], root)
+            }
+            return i
+        }
+        r.kind = "map"
+        if has(s, "additionalProperties") && s["additionalProperties"].kind() == "object" {
+            r.subs[] = compile(g, s["additionalProperties"], root)
+        } else if has(s, "additionalProperties") && s["additionalProperties"].kind() == "bool" && !truth(s["additionalProperties"]) {
+            r.kind = "object" // {}: no keys
+        } else {
+            r.subs[] = ANY
+        }
+        return i
+    }
+    if t == "array" {
+        r.kind = "array"
+        if has(s, "items") {
+            r.subs[] = compile(g, s["items"], root)
+        } else {
+            r.subs[] = ANY
+        }
+        return i
+    }
+    if t == "string" {
+        r.kind = "string"
+        if has(s, "format") {
+            f: str = convert(s["format"])
+            if ["date", "time", "date-time"].has(f) {
+                r.format = f
+            }
+        }
+        return i
+    }
+    if ["integer", "number", "boolean", "null"].has(t) {
+        r.kind = t
+        return i
+    }
+    throw error(FAILED, "llama: extract doesn't know the type ${t}")
+}
+
+fn truth(v: json): bool {
+    b: bool = convert(v)
+    return b
+}
+
+// jsontext is a value as JSON
+fn jsontext(v: json): str {
+    if v.kind() == "string" {
+        s: str = convert(v)
+        return quoted(s)
+    }
+    return "${v}"
+}
+
+// quoted is a string as JSON: in quotes, with \ before quotes and \
+fn quoted(s: str): str {
+    out: [byte] = [34]
+    bs: [byte] = convert(s)
+    bs.walk(b) {
+        if b == 34 || b == 92 {
+            out[] = 92
+            out[] = b
+        } else if b == 10 || b == 13 || b == 9 || b == 8 || b == 12 { // as json.dumps: \n \r \t \b \f
+            short: [byte] = convert("nrtbf")
+            n: int = convert(b)
+            out[] = 92
+            out[] = short[[10, 13, 9, 8, 12].index(n)]
+        } else if b < 32 {
+            hex: [byte] = convert("0123456789abcdef")
+            n: int = convert(b)
+            esc: [byte] = convert("\\u00")
+            esc.walk(e) {
+                out[] = e
+            }
+            out[] = hex[n / 16]
+            out[] = hex[n % 16]
+        } else {
+            out[] = b
+        }
+    }
+    out[] = 34
+    text: str = convert(out)
+    return text
+}
+
+fn codes(s: str): [int] {
+    out: [int] = []
+    bs: [byte] = convert(s)
+    bs.walk(b) {
+        n: int = convert(b)
+        out[] = n
+    }
+    return out
+}
+
+// A frame: a value being written. kind: value (not begun), object, map,
+// array, string, number, word (true, false, null: the rest of it), enum.
+obj frame {
+    rule: int = 0
+    kind: str = "value"
+    step: int = 0
+    at: int = 0          // object, map, array: its items so far; string: where in its format, or the bytes a UTF-8 character still has; number: digits
+    lit: [int] = []      // object: what comes next (a key, or the end); word: the rest
+    pos: int = 0         // how much of lit is written; string: the range of a UTF-8 character's next byte
+    text: [int] = []     // enum: what is written
+    space: bool = false  // a space may come first
+    gen: int = 0         // the trial that made it (a stack shares the others')
+}
+
+fn copyframe(f: frame): frame {
+    text: [int] = []
+    f.text.walk(c) {
+        text[] = c
+    }
+    return frame { rule: f.rule, kind: f.kind, step: f.step, at: f.at, lit: f.lit, pos: f.pos, text: text, space: f.space }
+}
+
+// clone starts a trial on a stack: it shares its frames, and copies one
+// before it changes it (own)
+fn clone(g: grammar, st: [frame]): [frame] {
+    g.gen = g.gen + 1
+    out: [frame] = []
+    st.walk(f) {
+        out[] = f
+    }
+    return out
+}
+
+// own gives the frame on top, the trial's own
+fn own(g: grammar, st: [frame]): frame {
+    f: frame = st[len(st) - 1]
+    if f.gen != g.gen {
+        f = copyframe(f)
+        f.gen = g.gen
+        st[len(st) - 1] = f
+    }
+    return f
+}
+
+// fits takes byte c in the JSON: false if it can't go on with it
+fn fits(g: grammar, st: [frame], c: int): bool {
+    while len(st) > 0 {
+        r: int = advance(g, st, c)
+        if r == 0 {
+            return false
+        }
+        if r == 1 {
+            return true
+        }
+    }
+    return false // after the end
+}
+
+// advance gives c to the frame on top: 0 it doesn't fit, 1 taken, 2 the
+// frame changed (or ended) without taking it: again
+fn advance(g: grammar, st: [frame], c: int): int {
+    f: frame = own(g, st)
+    r: rule = g.rules[f.rule]
+    if f.kind == "value" {
+        return begin(g, st, f, r, c)
+    }
+    if f.kind == "object" || f.kind == "word" {
+        if f.pos >= len(f.lit) || c != f.lit[f.pos] {
+            return 0
+        }
+        f.pos = f.pos + 1
+        if f.pos == len(f.lit) {
+            if f.kind == "word" || f.at >= len(r.keys) {
+                done(g, st)
+            } else {
+                st[] = frame { gen: g.gen, rule: r.subs[f.at], space: true }
+            }
+        }
+        return 1
+    }
+    if f.kind == "map" {
+        if f.step == 0 {
+            if c == 32 && f.space {
+                f.space = false
+                return 1
+            }
+            if c == 34 {
+                st[] = frame { gen: g.gen, rule: TEXT, kind: "string" }
+                return 1
+            }
+            if c == 125 && f.at == 0 {
+                done(g, st)
+                return 1
+            }
+            return 0
+        }
+        if f.step == 1 {
+            if c != 58 {
+                return 0
+            }
+            f.step = 3
+            st[] = frame { gen: g.gen, rule: r.subs[0], space: true }
+            return 1
+        }
+        if c == 44 {
+            f.step = 0
+            f.at = f.at + 1
+            f.space = true
+            return 1
+        }
+        if c == 125 {
+            done(g, st)
+            return 1
+        }
+        return 0
+    }
+    if f.kind == "array" {
+        if f.step == 0 {
+            if c == 32 && f.space {
+                f.space = false
+                return 1
+            }
+            if c == 93 && f.at == 0 {
+                done(g, st)
+                return 1
+            }
+            f.step = 3
+            st[] = frame { gen: g.gen, rule: r.subs[0] }
+            return 2
+        }
+        if c == 44 {
+            f.step = 0
+            f.at = f.at + 1
+            f.space = true
+            return 1
+        }
+        if c == 93 {
+            done(g, st)
+            return 1
+        }
+        return 0
+    }
+    if f.kind == "string" {
+        return letter(g, st, f, r, c)
+    }
+    if f.kind == "number" {
+        return digit(g, st, f, r.kind == "integer", c)
+    }
+    // enum
+    t: [int] = []
+    f.text.walk(x) {
+        t[] = x
+    }
+    t[] = c
+    longer: bool = false
+    full: bool = false
+    r.texts.walk(e) {
+        if starts(e, t) {
+            longer = true
+        }
+        if same(e, f.text) {
+            full = true
+        }
+    }
+    if longer {
+        f.text = t
+        finished: bool = false
+        further: bool = false
+        r.texts.walk(e) {
+            if same(e, t) {
+                finished = true
+            } else if starts(e, t) {
+                further = true
+            }
+        }
+        if finished && !further {
+            done(g, st)
+        }
+        return 1
+    }
+    if full {
+        done(g, st)
+        return 2
+    }
+    return 0
+}
+
+fn starts(e: [int], t: [int]): bool {
+    if len(e) < len(t) {
+        return false
+    }
+    i: int = 0
+    while i < len(t) {
+        if e[i] != t[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn same(e: [int], t: [int]): bool {
+    return len(e) == len(t) && starts(e, t)
+}
+
+// begin starts a value with c: which kind of value it is
+fn begin(g: grammar, st: [frame], f: frame, r: rule, c: int): int {
+    if c == 32 && f.space {
+        f.space = false
+        return 1
+    }
+    k: str = r.kind
+    if k == "any" {
+        if c == 123 {
+            f.rule = ANYMAP
+        } else if c == 91 {
+            f.rule = ANYLIST
+        } else if c == 34 {
+            f.rule = TEXT
+        } else if c == 45 || (c >= 48 && c <= 57) {
+            f.rule = NUMBER
+        } else if c == 116 || c == 102 {
+            f.rule = TRUTH
+        } else if c == 110 {
+            f.rule = NOTHING
+        } else {
+            return 0
+        }
+        f.space = false
+        return 2
+    }
+    if k == "choice" {
+        found: int = -1
+        r.subs.walk(o) {
+            if found < 0 {
+                trial: [frame] = clone(g, st)
+                top: frame = own(g, trial)
+                top.rule = o
+                top.space = false
+                if fits(g, trial, c) {
+                    found = o
+                }
+            }
+        }
+        if found < 0 {
+            return 0
+        }
+        f.rule = found
+        f.space = false
+        return 2
+    }
+    if k == "object" {
+        if c != 123 {
+            return 0
+        }
+        f.kind = "object"
+        f.at = 0
+        f.lit = keylit(r, 0)
+        f.pos = 0
+        return 1
+    }
+    if k == "map" || k == "array" {
+        if (k == "map" && c != 123) || (k == "array" && c != 91) {
+            return 0
+        }
+        f.kind = k
+        f.step = 0
+        f.at = 0
+        f.space = false
+        return 1
+    }
+    if k == "string" {
+        if c != 34 {
+            return 0
+        }
+        f.kind = "string"
+        f.step = 0
+        f.at = 0
+        return 1
+    }
+    if k == "integer" || k == "number" {
+        f.kind = "number"
+        f.step = 0
+        f.at = 0
+        return 2
+    }
+    if k == "boolean" || k == "null" {
+        word: str = ""
+        if k == "boolean" && c == 116 {
+            word = "rue"
+        } else if k == "boolean" && c == 102 {
+            word = "alse"
+        } else if k == "null" && c == 110 {
+            word = "ull"
+        } else {
+            return 0
+        }
+        f.kind = "word"
+        f.lit = codes(word)
+        f.pos = 0
+        return 1
+    }
+    // enum
+    f.kind = "enum"
+    f.text = []
+    return 2
+}
+
+// keylit is what an object writes before its key at (its end after the last)
+fn keylit(r: rule, at: int): [int] {
+    if at >= len(r.keys) {
+        return [125]
+    }
+    sep: str = ""
+    if at > 0 {
+        sep = ", "
+    }
+    return codes("${sep}${quoted(r.keys[at])}:")
+}
+
+// done ends the frame on top: its parent goes on
+fn done(g: grammar, st: [frame]) {
+    remove(st, len(st) - 1)
+    if len(st) == 0 {
+        return
+    }
+    p: frame = own(g, st)
+    if p.kind == "object" {
+        p.at = p.at + 1
+        p.lit = keylit(g.rules[p.rule], p.at)
+        p.pos = 0
+    } else if p.kind == "map" {
+        if p.step == 0 {
+            p.step = 1 // the key: then a colon
+        } else {
+            p.step = 2 // the value: then a comma or the end
+        }
+    } else if p.kind == "array" {
+        p.step = 1
+    }
+}
+
+// the formats' fixed parts: D a digit
+fn pattern(format: str): str {
+    if format == "date" {
+        return "DDDD-DD-DD"
+    }
+    if format == "time" {
+        return "DD:DD:DD"
+    }
+    return "DDDD-DD-DDTDD:DD:DD"
+}
+
+fn isdigit(c: int): bool {
+    return c >= 48 && c <= 57
+}
+
+// letter takes c in a string. With a format: its fixed part (step 0),
+// then for a time 10: fraction or zone or end, 11-12: fraction, 13: zone
+// (+HH:MM), 14: end; for a date 14: end
+fn letter(g: grammar, st: [frame], f: frame, r: rule, c: int): int {
+    if r.format == "" {
+        if f.at > 0 { // the rest of a UTF-8 character: f.pos says its range
+            lo: int = [128, 160, 128, 144, 128][f.pos]
+            hi: int = [191, 191, 159, 191, 143][f.pos]
+            if c < lo || c > hi {
+                return 0
+            }
+            f.at = f.at - 1
+            f.pos = 0
+            return 1
+        }
+        if f.step == 0 {
+            if c == 34 {
+                done(g, st)
+                return 1
+            }
+            if c == 92 {
+                f.step = 1
+                return 1
+            }
+            if c < 32 {
+                return 0
+            }
+            if c >= 128 { // well-formed UTF-8 only
+                if c >= 194 && c <= 223 {
+                    f.at = 1
+                } else if c >= 224 && c <= 239 {
+                    f.at = 2
+                    if c == 224 {
+                        f.pos = 1
+                    } else if c == 237 {
+                        f.pos = 2
+                    }
+                } else if c >= 240 && c <= 244 {
+                    f.at = 3
+                    if c == 240 {
+                        f.pos = 3
+                    } else if c == 244 {
+                        f.pos = 4
+                    }
+                } else {
+                    return 0
+                }
+            }
+            return 1
+        }
+        if f.step == 1 {
+            if [34, 92, 47, 98, 102, 110, 114, 116].has(c) {
+                f.step = 0
+                return 1
+            }
+            if c == 117 {
+                f.step = 2
+                return 1
+            }
+            return 0
+        }
+        if isdigit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) { // \u's 4 hex digits
+            f.step = f.step + 1
+            if f.step == 6 {
+                f.step = 0
+            }
+            return 1
+        }
+        return 0
+    }
+    if f.step == 0 || f.step == 13 {
+        p: [int] = codes(pattern(r.format))
+        if f.step == 13 {
+            p = codes("DD:DD")
+        }
+        want: int = p[f.at]
+        if want == 68 {
+            if !isdigit(c) {
+                return 0
+            }
+        } else if c != want {
+            return 0
+        }
+        f.at = f.at + 1
+        if f.at == len(p) {
+            if f.step == 13 || r.format == "date" {
+                f.step = 14
+            } else {
+                f.step = 10
+            }
+        }
+        return 1
+    }
+    if f.step == 11 {
+        if !isdigit(c) {
+            return 0
+        }
+        f.step = 12
+        f.at = 1
+        return 1
+    }
+    if f.step == 12 && isdigit(c) {
+        if f.at >= 9 {
+            return 0
+        }
+        f.at = f.at + 1
+        return 1
+    }
+    if f.step == 10 && c == 46 {
+        f.step = 11
+        return 1
+    }
+    if f.step == 10 || f.step == 12 {
+        if c == 90 {
+            f.step = 14
+            return 1
+        }
+        if c == 43 || c == 45 {
+            f.step = 13
+            f.at = 0
+            return 1
+        }
+    }
+    if c == 34 {
+        done(g, st)
+        return 1
+    }
+    return 0
+}
+
+// digit takes c in a number: 0 a sign may come, 1 a digit must, 2 full
+// digits, 3 after a leading 0, 4-5 after the point, 6-8 the exponent
+fn digit(g: grammar, st: [frame], f: frame, integer: bool, c: int): int {
+    if f.step == 0 && c == 45 {
+        f.step = 1
+        return 1
+    }
+    if f.step <= 1 {
+        if c == 48 {
+            f.step = 3
+            return 1
+        }
+        if isdigit(c) {
+            f.step = 2
+            f.at = 1
+            return 1
+        }
+        return 0
+    }
+    if (f.step == 2 || f.step == 3) && isdigit(c) {
+        if f.step == 3 || f.at >= 18 {
+            return 0
+        }
+        f.at = f.at + 1
+        return 1
+    }
+    if f.step == 4 || f.step == 7 {
+        if !isdigit(c) {
+            return 0
+        }
+        f.step = f.step + 1
+        f.at = 1
+        return 1
+    }
+    if f.step == 5 && isdigit(c) {
+        if f.at >= 17 {
+            return 0
+        }
+        f.at = f.at + 1
+        return 1
+    }
+    if f.step == 8 && isdigit(c) {
+        if f.at >= 2 { // e99 at most: a float64 holds it
+            return 0
+        }
+        f.at = f.at + 1
+        return 1
+    }
+    if f.step == 6 {
+        if c == 43 || c == 45 {
+            f.step = 7
+            return 1
+        }
+        if isdigit(c) {
+            f.step = 8
+            f.at = 1
+            return 1
+        }
+        return 0
+    }
+    if !integer && (f.step == 2 || f.step == 3) && c == 46 {
+        f.step = 4
+        return 1
+    }
+    if !integer && (f.step == 2 || f.step == 3 || f.step == 5) && (c == 101 || c == 69) {
+        f.step = 6
+        return 1
+    }
+    // the number has ended: c is the next thing's
+    done(g, st)
+    return 2
+}
+
+// ended says whether the JSON may end here: it has, or it is one
+// number (or enum value) that may
+fn ended(g: grammar, st: [frame]): bool {
+    if len(st) == 0 {
+        return true
+    }
+    if len(st) > 1 {
+        return false
+    }
+    f: frame = st[0]
+    if f.kind == "number" {
+        return [2, 3, 5, 8].has(f.step)
+    }
+    if f.kind == "enum" {
+        full: bool = false
+        g.rules[f.rule].texts.walk(e) {
+            if same(e, f.text) {
+                full = true
+            }
+        }
+        return full
+    }
+    return false
+}
+
+// forced is the byte that must come next, or -1 if there is a choice
+fn forced(g: grammar, st: [frame]): int {
+    if len(st) == 0 {
+        return -1
+    }
+    f: frame = st[len(st) - 1]
+    r: rule = g.rules[f.rule]
+    if f.kind == "value" {
+        if f.space {
+            return -1
+        }
+        if r.kind == "object" || r.kind == "map" {
+            return 123
+        }
+        if r.kind == "array" {
+            return 91
+        }
+        if r.kind == "string" {
+            return 34
+        }
+        if r.kind == "null" {
+            return 110
+        }
+        if r.kind == "enum" {
+            return nextof(r.texts, [])
+        }
+        return -1
+    }
+    if f.kind == "object" || f.kind == "word" {
+        return f.lit[f.pos]
+    }
+    if f.kind == "map" && f.step == 1 {
+        return 58
+    }
+    if f.kind == "string" && r.format != "" {
+        if f.step == 14 {
+            return 34
+        }
+        if f.step == 0 || f.step == 13 {
+            p: [int] = codes(pattern(r.format))
+            if f.step == 13 {
+                p = codes("DD:DD")
+            }
+            if p[f.at] != 68 {
+                return p[f.at]
+            }
+        }
+        return -1
+    }
+    if f.kind == "enum" {
+        return nextof(r.texts, f.text)
+    }
+    return -1
+}
+
+// nextof is the one byte the enum values that start with t go on with,
+// or -1 (none, several, or one of them ends at t)
+fn nextof(texts: [[int]], t: [int]): int {
+    next: int = -2
+    texts.walk(e) {
+        if starts(e, t) {
+            if len(e) == len(t) {
+                next = -1
+            } else if next == -2 {
+                next = e[len(t)]
+            } else if next >= 0 && next != e[len(t)] {
+                next = -1
+            }
+        }
+    }
+    if next < 0 {
+        return -1
+    }
+    return next
+}
+
+// fitted asks a question in a conversation, the answer JSON of grammar g
+fn fitted(c: chat, text: str, g: grammar): str {
+    m: model = c.ai
+    pieces: [piece] = turn(m, c.sys, text, c.turns, false)
+    if m.thinks { // Qwen 3: no thinking first, as its template's enable_thinking false
+        pieces[] = piece { text: "<think>\n\n</think>\n\n", special: true }
+    }
+    c.turns = c.turns + 1
+    answer: str = structured(m, c.st, tokenize(m, pieces, false), g)
+    after: [piece] = [piece { text: ending(m.template), special: true }]
+    feed(m, c.st, tokenize(m, after, false))
+    return answer
+}
+
+// structured reads the prompt's tokens and writes JSON of grammar g
+fn structured(m: model, st: state, tokens: [int], g: grammar): str {
+    scores: vec = feed(m, st, tokens)
+    out: [byte] = []
+    jsonpart(m, st, scores, g, true, out, tally {})
+    answer: str = convert(out)
+    return answer
+}
+
+// jsonpart writes JSON of grammar g (a space before it if space), its
+// bytes to out; the scores after it (the last token's, if it ended the
+// answer: none)
+fn jsonpart(m: model, st: state, scores: vec, g: grammar, space: bool, out: [byte], count: tally): vec {
+    stack: [frame] = [frame { rule: g.top, space: space }]
+    while true {
+        // what can only be one way is written, not sampled
+        must: [byte] = []
+        c: int = forced(g, stack)
+        while c >= 0 && len(must) < 1000 {
+            fits(g, stack, c)
+            b: byte = convert(c)
+            must[] = b
+            c = forced(g, stack)
+        }
+        if len(must) > 0 {
+            text: str = convert(must)
+            scores = write(m, st, text, false, count)
+            must.walk(b) {
+                out[] = b
+            }
+        }
+        if len(stack) == 0 {
+            stop
+        }
+        t: int = pickfit(m, scores, g, stack)
+        if t == m.tok.eos {
+            stop
+        }
+        bs: [byte] = convert(m.tok.piece(t))
+        bs.walk(b) {
+            k: int = convert(b)
+            fits(g, stack, k)
+            out[] = b
+        }
+        count.n = count.n + 1
+        room(m, st, count.n, 1)
+        scores = forward(m, st, t, true)
+        if len(stack) == 0 {
+            stop
+        }
+    }
+    return scores
+}
+
+// room raises CUT if an answer of n tokens is too long, or k more don't
+// fit in the context
+fn room(m: model, st: state, n: int, k: int) {
+    if m.max > 0 && n > m.max {
+        throw error(CUT, "llama: the answer reached ${m.max} tokens")
+    }
+    if st.n + k > m.ctx {
+        throw error(CUT, "llama: the conversation reached the context's ${m.ctx} tokens")
+    }
+}
+
+// pickfit picks the next token as choose does, among the tokens the JSON
+// can go on with
+fn pickfit(m: model, scores: vec, g: grammar, stack: [frame]): int {
+    if m.temp <= 0.0 || m.topk == 1 {
+        best: int = scores.index(scores.max())
+        if allowed(m, g, stack, best) { // most often it is
+            return best
+        }
+        r: ranked = likeliest(scores, 64)
+        found: int = -1
+        r.ids.walk(t) {
+            if found < 0 && allowed(m, g, stack, t) {
+                found = t
+            }
+        }
+        if found >= 0 {
+            return found
+        }
+        return scan(m, scores, g, stack)
+    }
+    k: int = m.topk
+    if k <= 0 || k > 256 {
+        k = 256
+    }
+    r: ranked = likeliest(scores, k)
+    ok: ranked = ranked {}
+    i: int = 0
+    while i < len(r.ids) {
+        if allowed(m, g, stack, r.ids[i]) {
+            ok.ids[] = r.ids[i]
+            ok.vals[] = r.vals[i]
+        }
+        i = i + 1
+    }
+    if len(ok.ids) == 0 {
+        return scan(m, scores, g, stack)
+    }
+    return draw(m, ok)
+}
+
+// allowed says whether token t may come next
+fn allowed(m: model, g: grammar, stack: [frame], t: int): bool {
+    if t == m.tok.eos {
+        return ended(g, stack)
+    }
+    kind: int = m.tok.types[t]
+    if kind != 1 && kind != 6 {
+        return false
+    }
+    bs: [byte] = convert(m.tok.piece(t))
+    if len(bs) == 0 {
+        return false
+    }
+    trial: [frame] = clone(g, stack)
+    i: int = 0
+    while i < len(bs) {
+        c: int = convert(bs[i])
+        if !fits(g, trial, c) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// scan looks through the full vocabulary for the likeliest token that
+// fits: those whose first byte may come next
+fn scan(m: model, scores: vec, g: grammar, stack: [frame]): int {
+    if len(m.firsts) == 0 {
+        i: int = 0
+        while i < len(m.tok.texts) {
+            first: int = -1
+            kind: int = m.tok.types[i]
+            if kind == 1 || kind == 6 {
+                bs: [byte] = convert(m.tok.piece(i))
+                if len(bs) > 0 {
+                    first = convert(bs[0])
+                }
+            }
+            m.firsts[] = first
+            i = i + 1
+        }
+    }
+    may: [bool] = []
+    b: int = 0
+    while b < 256 {
+        trial: [frame] = clone(g, stack)
+        may[] = fits(g, trial, b)
+        b = b + 1
+    }
+    xs: [float] = convert(scores)
+    best: int = -1
+    bestv: float = 0.0
+    t: int = 0
+    while t < len(xs) && t < len(m.firsts) {
+        f: int = m.firsts[t]
+        if f >= 0 && may[f] && (best < 0 || xs[t] > bestv) && allowed(m, g, stack, t) {
+            best = t
+            bestv = xs[t]
+        }
+        t = t + 1
+    }
+    if best < 0 {
+        if ended(g, stack) && m.tok.eos >= 0 {
+            return m.tok.eos
+        }
+        throw error(FAILED, "llama: no token of the model fits the JSON here")
+    }
+    return best
+}

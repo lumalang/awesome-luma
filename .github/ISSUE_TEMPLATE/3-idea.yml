@@ -1,0 +1,22 @@
+name: Idea for a mod
+description: A mod you wish existed, or something an official mod could do.
+labels: ["idea"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: The problem you're solving. What are you writing?
+    validations:
+      required: true
+  - type: input
+    id: mod
+    attributes:
+      label: Which mod
+      description: An official mod it belongs in, or "a new mod".
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could look
+      description: A few lines of how you'd like to write it.
+      render: luma

@@ -1,0 +1,1041 @@
+// claude: Claude, Anthropic's AI models, through the Messages API.
+//
+//   import "claude"
+//   ai: claude.client = claude.connect()            // the key from ANTHROPIC_API_KEY
+//   print(ai.ask("Summarize: ${text}"))
+//   answer: str = ai.stream("Write a poem", fn(part: str) { ... })
+//   inv: Invoice = convert(ai.extract("Read this invoice", schema(Invoice), [file("inv.pdf")]))
+//   ai.tool("weather", "Call this for the weather in a city", schema(Weather), fn(input: json): str { ... })
+//   c: llm.talk = ai.chat()
+//   print(c.say("My name is Ann"))
+//
+// Every request streams (server-sent events), so a long answer or a long
+// time thinking never runs into a timeout; the mod puts the message back
+// together from the events: text, thinking (with its signature, sent back
+// as it came) and tool calls. Tools run when Claude calls them, and their
+// results go back, until Claude is done (at most turns(n) rounds, 20 if
+// not set). Rate limits and overloads (429, 500, 529) are tried again up
+// to 3 times, after the time the API asks for.
+//
+// A model that declines for safety reasons can have another one answer
+// in the same call: fallback(true), on by default for the models that
+// support it (Anthropic's server-side fallback).
+//
+// extract asks for JSON that fits a schema (structured outputs). The API
+// takes a part of JSON Schema: no limits on numbers or lengths (they are
+// left out; convert checks a byte's range anyway), no maps and no types
+// that contain themselves. A date-time or time with a zone (2025-03-01T10:00:00Z,
+// +02:00) is turned into the local clock, the text convert reads. Tool
+// inputs too.
+//
+// Errors: claude.AUTH (the key is wrong or has no access), claude.LIMIT
+// (rate limit or spending cap, after the retries), claude.REFUSED (the
+// model declined; the message says why), claude.CUT (the answer reached
+// tokens(n)), claude.FAILED (any other error the API gives, a schema the
+// API can't take, too many tool rounds).
+//
+// cache(true) puts cache breakpoints after the tools and system prompt,
+// after a question's files, and after the whole prompt; hour(true)
+// keeps the cache an hour.
+//
+// ai.upload(f) sends a file to the Files API once: questions that give
+// it then send its id (forget(f) deletes it).
+//
+// ai.batch() makes a batch: questions sent together (Message Batches),
+// at half the price, answered within 24 hours; send, wait, then answer
+// and data by each question's id; ai.batch(id) finds a batch again.
+//
+// A client is an llm.model and a chat an llm.talk (llm.luma, which goes
+// next to this file): code written for llm.model works with Claude and
+// with the models of openai.luma.
+
+import "llm"
+
+pub lock AUTH: int = 100
+pub lock LIMIT: int = 101
+pub lock REFUSED: int = 102
+pub lock CUT: int = 103
+pub lock FAILED: int = 104
+
+lock VERSION: str = "2026-10-21"
+lock FALLBACK_BETA: str = "server-side-fallback-2026-07-01"
+lock RETRIES: int = 3
+
+// The tokens used, added up over every request of a client.
+pub obj usage {
+    input: int = 0     // input tokens, not counting the cache
+    output: int = 0
+    written: int = 0   // written to the cache
+    read: int = 0      // read from the cache
+}
+
+// a tool Claude may call
+obj tool {
+    name: str = ""
+    about: str = ""
+    input: json              // its schema, as given
+    strict: json             // the schema the API checks strictly, if checked
+    checked: bool = false    // strict is there
+    run: fn(json): str
+}
+
+// A connection to the API, with the settings for its requests.
+pub obj client: llm.model {
+    key: str = ""
+    base: str = "https://api.anthropic.com"
+    id: str = "claude-opus-5-5"
+    sys: str = ""
+    level: str = ""          // effort; the model's own if ""
+    max: int = 64000
+    caching: bool = false
+    hourly: bool = false     // the cache kept an hour, not 5 minutes
+    rounds: int = 20
+    fallbacks: bool = true
+    tools: [tool] = []
+    gate: fn(str, json): bool = allow
+    used: usage = usage {}
+    uploads: {str: str} = {}  // a file's path -> its id in the Files API
+
+    // model sets the model: "claude-opus-5-5" if not set
+    fn model(id: str) {
+        self.id = id
+    }
+
+    // system sets the system prompt: who Claude is and how to answer
+    fn system(text: str) {
+        self.sys = text
+    }
+
+    // effort sets how hard the model thinks: low, medium, high, xhigh or max
+    fn effort(level: str) {
+        self.level = level
+    }
+
+    // tokens sets the most tokens an answer may have (max_tokens)
+    fn tokens(n: int) {
+        self.max = n
+    }
+
+    // cache turns on prompt caching: what stays the same between requests
+    // is read from the cache, faster and cheaper. The system prompt and
+    // tools, the files of a question, and the conversation so far are
+    // each cached, so that another question about the same files reads
+    // them from the cache too.
+    fn cache(on: bool) {
+        self.caching = on
+    }
+
+    // hour keeps what is cached an hour instead of 5 minutes (writing to
+    // the cache then costs twice the input's price instead of 1.25 times):
+    // for questions further apart, and batches
+    fn hour(on: bool) {
+        self.hourly = on
+    }
+
+    // turns sets the most rounds of tool calls in one question
+    fn turns(n: int) {
+        self.rounds = n
+    }
+
+    // url sets the API's address (a proxy, or a test server)
+    fn url(base: str) {
+        self.base = base.trim().replace("/v1/messages", "")
+        while self.base.ends("/") {
+            self.base = self.base.part(0, len(self.base) - 1)
+        }
+    }
+
+    // fallback turns the server-side refusal fallback on or off
+    fn fallback(on: bool) {
+        self.fallbacks = on
+    }
+
+    // tool adds a tool: its name, when to call it, its input's schema,
+    // and the function that runs it (an error it throws goes back to
+    // Claude as a failed call)
+    fn tool(name: str, about: str, input: json, run: fn(json): str) {
+        t: tool = tool { name: name, about: about, input: input, strict: null, run: run }
+        err: error = nil
+        try err {
+            t.strict = llm.strict(input, false, "claude")
+            t.checked = t.strict.kind() != "null"
+        }
+        self.tools[] = t
+    }
+
+    // approve sets a function that is asked before each tool call, with
+    // the tool's name and input: false declines the call, and Claude is
+    // told so
+    fn approve(check: fn(str, json): bool) {
+        self.gate = check
+    }
+
+    // ask asks one question and gives the answer
+    fn ask(text: str, files: [file] = []): str {
+        messages: json = [user(self, text, files)]
+        return words(loop(self, messages, null, false, quiet))
+    }
+
+    // stream asks one question; each piece of the answer goes to part as
+    // it comes, and the whole answer is given at the end
+    fn stream(text: str, part: fn(str), files: [file] = []): str {
+        messages: json = [user(self, text, files)]
+        return words(loop(self, messages, null, true, part))
+    }
+
+    // extract asks for an answer as JSON that fits a schema
+    fn extract(text: str, shape: json, files: [file] = []): json {
+        messages: json = [user(self, text, files)]
+        format: json = {"type": "json_schema", "schema": llm.strict(shape, true, "claude")}
+        answer: str = words(loop(self, messages, format, false, quiet))
+        data: json = null
+        err: error = nil
+        try err {
+            data = convert(answer)
+        }
+        if err != nil {
+            throw error(FAILED, "claude: the answer isn't JSON: ${answer}")
+        }
+        return llm.local(data, shape, shape)
+    }
+
+    // chat starts a conversation that remembers what was said
+    fn chat(): llm.talk {
+        return chat { ai: self, history: [] }
+    }
+
+    // count gives how many tokens a text is as a question
+    fn count(text: str): int {
+        body: json = {"model": self.id, "messages": [user(self, text, [])]}
+        if self.sys != "" {
+            body["system"] = self.sys
+        }
+        if len(self.tools) > 0 {
+            body["tools"] = tooldefs(self)
+        }
+        res: http.response = post(self, "/v1/messages/count_tokens", body)
+        n: int = convert(res.json()["input_tokens"])
+        return n
+    }
+
+    // usage gives the tokens used so far
+    fn usage(): usage {
+        return self.used
+    }
+
+    // upload sends a file to the Files API once: the questions that
+    // give it from then on (ask, extract, chats, batches) send its id, not
+    // its bytes. hours: when the API deletes it (1 to 2160), 0 never. It
+    // gives the file's id.
+    fn upload(f: file, hours: int = 0): str {
+        if hours < 0 || hours > 2160 {
+            throw error(FAILED, "claude: a file is kept 1 to 2160 hours (90 days), or 0: until it is deleted; not ${hours}")
+        }
+        mediatype(f) // FAILED for a kind the API can't take
+        id: str = sendfile(self, f, hours * 3600)
+        self.uploads["${f}"] = id
+        return id
+    }
+
+    // forget deletes an uploaded file from the Files API: questions send
+    // its bytes again
+    fn forget(f: file) {
+        if !has(self.uploads, "${f}") {
+            throw error(FAILED, "claude: ${f.name()} isn't uploaded")
+        }
+        fetch(self, "DELETE", "/v1/files/${self.uploads["${f}"]}", null)
+        remove(self.uploads, "${f}")
+    }
+
+    // batch starts a batch of questions, answered together at half the
+    // price, within 24 hours; with a batch's id, the one sent before
+    fn batch(id: str = ""): batch {
+        b: batch = batch { ai: self, id: id }
+        b.sent = id != ""
+        return b
+    }
+}
+
+// A batch: questions sent together (the Message Batches API), answered
+// at half the price, most within an hour, all within 24. Each has an id
+// of the program's (1 to 64 letters, digits, - and _). The client's model,
+// system prompt, effort, tokens and caching go with each; its tools don't
+// (a batch can't run them), nor streaming or the fallback.
+pub obj batch {
+    ai: client
+    id: str = ""               // the API's, once sent
+    sent: bool = false
+    requests: [json] = []      // the questions, until sent
+    shapes: {str: json} = {}   // the schemas of extract's, by id
+    state: str = ""            // in_progress, canceling or ended, when asked
+    counts: {str: int} = {}    // processing, succeeded, errored, canceled, expired
+    results: {str: json} = {}  // each question's result, once it has ended
+    fetched: bool = false
+
+    // ask adds a question
+    fn ask(id: str, text: str, files: [file] = []) {
+        add(self, id, user(self.ai, text, files), null)
+    }
+
+    // extract adds a question whose answer is JSON that fits a schema
+    fn extract(id: str, text: str, shape: json, files: [file] = []) {
+        add(self, id, user(self.ai, text, files), {"type": "json_schema", "schema": llm.strict(shape, true, "claude")})
+        self.shapes[id] = shape
+    }
+
+    // send sends the batch, and gives its id (b.id): ai.batch(id) finds
+    // it again, in another run of the program
+    fn send(): str {
+        if self.sent {
+            throw error(FAILED, "claude: the batch ${self.id} is sent already")
+        }
+        if len(self.requests) == 0 {
+            throw error(FAILED, "claude: the batch has no questions")
+        }
+        body: json = {"requests": []}
+        self.requests.walk(r) {
+            body["requests"][] = r
+        }
+        res: http.response = post(self.ai, "/v1/messages/batches", body)
+        known(self, res.json())
+        self.sent = true
+        self.requests = []
+        return self.id
+    }
+
+    // status asks how the batch is: in_progress, canceling or ended (the
+    // counts of its questions in counts: processing, succeeded, errored,
+    // canceled, expired)
+    fn status(): str {
+        if !self.sent {
+            throw error(FAILED, "claude: the batch isn't sent: send() first")
+        }
+        res: http.response = fetch(self.ai, "GET", "/v1/messages/batches/${self.id}", null)
+        known(self, res.json())
+        return self.state
+    }
+
+    // wait waits until the batch has ended, asking every so many seconds
+    fn wait(every: int = 30) {
+        while self.status() != "ended" {
+            secs: float = convert(every)
+            wait(secs)
+        }
+    }
+
+    // cancel stops the batch: questions not yet answered are canceled
+    fn cancel() {
+        if !self.sent {
+            throw error(FAILED, "claude: the batch isn't sent: send() first")
+        }
+        res: http.response = post(self.ai, "/v1/messages/batches/${self.id}/cancel", {})
+        known(self, res.json())
+    }
+
+    // answer gives the answer to question id (CUT, REFUSED or FAILED as
+    // ask's, FAILED if it errored, was canceled or expired)
+    fn answer(id: str): str {
+        msg: json = outcome(self, id)
+        return words(msg)
+    }
+
+    // data gives extract's answer to question id, as JSON (with zoned
+    // date-times on the local clock when the batch was made in this run)
+    fn data(id: str): json {
+        text: str = self.answer(id)
+        d: json = null
+        err: error = nil
+        try err {
+            d = convert(text)
+        }
+        if err != nil {
+            throw error(FAILED, "claude: the answer to ${id} isn't JSON: ${text}")
+        }
+        if has(self.shapes, id) {
+            return llm.local(d, self.shapes[id], self.shapes[id])
+        }
+        return d
+    }
+}
+
+// A conversation: each say adds to its history.
+pub obj chat: llm.talk {
+    ai: client
+    history: json
+
+    // say says text (with files) and gives Claude's answer
+    fn say(text: str, files: [file] = []): str {
+        self.history[] = user(self.ai, text, files)
+        return words(loop(self.ai, self.history, null, false, quiet))
+    }
+
+    // flow is say, with the answer going to part as it comes
+    fn flow(text: str, part: fn(str), files: [file] = []): str {
+        self.history[] = user(self.ai, text, files)
+        return words(loop(self.ai, self.history, null, true, part))
+    }
+}
+
+pub fn connect(key: str = ""): client {
+    k: str = key
+    if k == "" {
+        k = env.get("ANTHROPIC_API_KEY")
+    }
+    if k == "" {
+        throw error(AUTH, "claude: no API key: give one to connect, or set ANTHROPIC_API_KEY")
+    }
+    return client { key: k }
+}
+
+fn quiet(part: str) {
+}
+
+fn allow(name: str, input: json): bool {
+    return true
+}
+
+// ---- messages ----
+
+// user is a user message: the files first, then the text
+fn user(ai: client, text: str, files: [file]): json {
+    content: json = []
+    files.walk(f) {
+        content[] = block(ai, f)
+    }
+    content[] = {"type": "text", "text": text}
+    return {"role": "user", "content": content}
+}
+
+// block is a file as a content block: a PDF or text as a document, a
+// picture as an image; one uploaded by its id
+fn block(ai: client, f: file): json {
+    kind: str = f.ext().lower()
+    if has(ai.uploads, "${f}") {
+        source: json = {"type": "file", "file_id": ai.uploads["${f}"]}
+        if has(pictures(), kind) {
+            return {"type": "image", "source": source}
+        }
+        if kind == "pdf" {
+            return {"type": "document", "source": source}
+        }
+        return {"type": "document", "title": f.name(), "source": source}
+    }
+    if kind == "pdf" {
+        data: buffer = f.read()
+        return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data.base64()}}
+    }
+    media: {str: str} = pictures()
+    if has(media, kind) {
+        data: buffer = f.read()
+        return {"type": "image", "source": {"type": "base64", "media_type": media[kind], "data": data.base64()}}
+    }
+    if textkinds().has(kind) {
+        text: str = f.read()
+        return {"type": "document", "title": f.name(), "source": {"type": "text", "media_type": "text/plain", "data": text}}
+    }
+    throw error(FAILED, "claude: can't send ${f.name()}: PDFs, pictures (png, jpg, gif, webp) and text files can be sent")
+}
+
+fn pictures(): {str: str} {
+    return {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+}
+
+fn textkinds(): [str] {
+    return ["txt", "md", "csv", "json", "html", "xml", "log", "luma"]
+}
+
+// ---- files ----
+
+// mediatype is the type a file is uploaded as (FAILED for one the API can't take)
+fn mediatype(f: file): str {
+    kind: str = f.ext().lower()
+    if kind == "pdf" {
+        return "application/pdf"
+    }
+    if has(pictures(), kind) {
+        return pictures()[kind]
+    }
+    if textkinds().has(kind) {
+        return "text/plain"
+    }
+    throw error(FAILED, "claude: can't upload ${f.name()}: PDFs, pictures (png, jpg, gif, webp) and text files can be uploaded")
+}
+
+// filename is a file's name as the Files API takes it: 1 to 255
+// characters, none of < > : " | ? * \\ / or a control character
+fn filename(f: file): str {
+    out: [byte] = []
+    bs: [byte] = convert(f.name())
+    bs.walk(b) {
+        if b < 32 || [60, 62, 58, 34, 124, 63, 42, 92, 47].has(convert(b)) {
+            out[] = 95
+        } else if len(out) < 255 {
+            out[] = b
+        }
+    }
+    if len(out) == 0 {
+        out[] = 95
+    }
+    name: str = convert(out)
+    return name
+}
+
+// upload sends a file to the Files API (multipart/form-data), with its
+// expiry in seconds (0: none); the file's id
+fn sendfile(ai: client, f: file, seconds: int): str {
+    boundary: str = "luma-${random.int(100000000, 999999999)}${random.int(100000000, 999999999)}"
+    data: buffer = f.read()
+    content: str = convert(data)
+    parts: [str] = []
+    if seconds > 0 {
+        parts[] = "--${boundary}\r\nContent-Disposition: form-data; name=\"expires_in_seconds\"\r\n\r\n${seconds}\r\n"
+    }
+    parts[] = "--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${filename(f)}\"\r\nContent-Type: ${mediatype(f)}\r\n\r\n${content}\r\n--${boundary}--\r\n"
+    body: str = parts.join("")
+    tries: int = 0
+    while true {
+        req: http = request(ai, "/v1/files")
+        req.header("content-type", "multipart/form-data; boundary=${boundary}")
+        req.body(body)
+        res: http.response = req.post()
+        if res.status == 200 {
+            id: str = convert(res.json()["id"])
+            return id
+        }
+        if !retry(res.status, res.headers, res.body, tries) {
+            fail(res.status, res.body)
+        }
+        tries = tries + 1
+        pause(res.headers, tries)
+    }
+    return ""
+}
+
+// words is the text of a message: its text blocks, joined
+fn words(msg: json): str {
+    parts: [str] = []
+    msg["content"].walk(b) {
+        kind: str = convert(b["type"])
+        if kind == "text" {
+            t: str = convert(b["text"])
+            parts[] = t
+        }
+    }
+    return parts.join("")
+}
+
+// ---- the loop ----
+
+// loop sends the messages, runs the tools Claude calls and sends their
+// results, until Claude has answered; the answers are added to messages
+fn loop(ai: client, messages: json, format: json, live: bool, part: fn(str)): json {
+    round: int = 0
+    while true {
+        msg: json = send(ai, messages, format, live, part)
+        messages[] = {"role": "assistant", "content": msg["content"]}
+        why: str = ""
+        if msg["stop_reason"] is str {
+            why = convert(msg["stop_reason"])
+        }
+        if why == "refusal" {
+            reason: str = "the model declined to answer"
+            if has(msg, "stop_details") && msg["stop_details"] is {str: json} && has(msg["stop_details"], "explanation") && msg["stop_details"]["explanation"] is str {
+                said: str = convert(msg["stop_details"]["explanation"])
+                reason = "${reason}: ${said}"
+            }
+            throw error(REFUSED, "claude: ${reason}")
+        }
+        if why == "max_tokens" {
+            throw error(CUT, "claude: the answer reached ${ai.max} tokens; give more with tokens(n)")
+        }
+        if why == "pause_turn" { // a server tool paused: send it all again
+            remove(messages, len(messages) - 1)
+            messages[] = {"role": "assistant", "content": msg["content"]}
+            skip
+        }
+        if why != "tool_use" {
+            return msg
+        }
+        round = round + 1
+        if round > ai.rounds {
+            throw error(FAILED, "claude: more than ${ai.rounds} rounds of tool calls; allow more with turns(n)")
+        }
+        results: json = []
+        msg["content"].walk(b) {
+            kind: str = convert(b["type"])
+            if kind == "tool_use" {
+                results[] = call(ai, b)
+            }
+        }
+        messages[] = {"role": "user", "content": results}
+    }
+    return null
+}
+
+// call runs the tool a tool_use block names, and gives its tool_result
+fn call(ai: client, b: json): json {
+    id: str = convert(b["id"])
+    name: str = convert(b["name"])
+    found: ?tool = nil
+    ai.tools.walk(t) {
+        if t.name == name {
+            found = t
+        }
+    }
+    if found == nil {
+        return {"type": "tool_result", "tool_use_id": id, "content": "no tool is named ${name}", "is_error": true}
+    }
+    out: str = ""
+    err: error = nil
+    try err {
+        input: json = llm.local(b["input"], found.input, found.input)
+        if !ai.gate(name, input) {
+            throw error(FAILED, "the user declined this call")
+        }
+        out = found.run(input)
+    }
+    if err != nil {
+        return {"type": "tool_result", "tool_use_id": id, "content": err.message, "is_error": true}
+    }
+    return {"type": "tool_result", "tool_use_id": id, "content": out}
+}
+
+fn tooldefs(ai: client): json {
+    defs: json = []
+    ai.tools.walk(t) {
+        d: json = {"name": t.name, "description": t.about}
+        if !t.checked {
+            d["input_schema"] = t.input
+        } else {
+            d["input_schema"] = t.strict
+            d["strict"] = true
+        }
+        defs[] = d
+    }
+    return defs
+}
+
+// fallbackable: the models that have the server-side refusal fallback
+fn fallbackable(id: str): bool {
+    return ["claude-fable-5-2", "claude-fable-5-1", "claude-mythos-5-2", "claude-mythos-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"].has(id)
+}
+
+// ---- batches ----
+
+// add adds a question to a batch
+fn add(b: batch, id: str, message: json, format: json) {
+    if b.sent {
+        throw error(FAILED, "claude: the batch ${b.id} is sent: questions go in before send()")
+    }
+    ok: bool = len(id) >= 1 && len(id) <= 64
+    bs: [byte] = convert(id)
+    bs.walk(c) {
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) {
+            ok = false
+        }
+    }
+    if !ok {
+        throw error(FAILED, "claude: a batch question's id is 1 to 64 letters, digits, - and _, not \"${id}\"")
+    }
+    dup: bool = false
+    b.requests.walk(r) {
+        other: str = convert(r["custom_id"])
+        if other == id {
+            dup = true
+        }
+    }
+    if dup {
+        throw error(FAILED, "claude: the batch has a question ${id} already")
+    }
+    b.requests[] = {"custom_id": id, "params": params(b.ai, [message], format)}
+}
+
+// known takes what the API says of a batch
+fn known(b: batch, j: json) {
+    b.id = convert(j["id"])
+    b.state = convert(j["processing_status"])
+    if has(j, "request_counts") && j["request_counts"].kind() == "object" {
+        j["request_counts"].walk(k, v) {
+            if v is int {
+                n: int = convert(v)
+                b.counts[k] = n
+            }
+        }
+    }
+}
+
+// outcome is the message that answered question id: its results are read
+// once the batch has ended
+fn outcome(b: batch, id: str): json {
+    if !b.fetched {
+        if b.state != "ended" && b.status() != "ended" {
+            throw error(FAILED, "claude: the batch ${b.id} hasn't ended (${b.state}): wait() for it")
+        }
+        res: http.response = fetch(b.ai, "GET", "/v1/messages/batches/${b.id}/results", null)
+        res.body.split("\n").walk(line) {
+            if line.trim() != "" {
+                r: json = convert(line)
+                cid: str = convert(r["custom_id"])
+                b.results[cid] = r["result"]
+                kind: str = convert(r["result"]["type"])
+                if kind == "succeeded" {
+                    u: json = r["result"]["message"]["usage"]
+                    tally(b.ai, u)
+                    b.ai.used.output = b.ai.used.output + num(u, "output_tokens")
+                }
+            }
+        }
+        b.fetched = true
+    }
+    if !has(b.results, id) {
+        throw error(FAILED, "claude: the batch ${b.id} has no question ${id}")
+    }
+    r: json = b.results[id]
+    kind: str = convert(r["type"])
+    if kind == "errored" {
+        why: str = "an error"
+        if has(r, "error") && r["error"].kind() == "object" {
+            e: json = r["error"]
+            if has(e, "error") && e["error"].kind() == "object" { // the error shape: {"type": "error", "error": {...}}
+                e = e["error"]
+            }
+            if has(e, "type") && has(e, "message") {
+                t: str = convert(e["type"])
+                m: str = convert(e["message"])
+                why = "${t}: ${m}"
+            }
+        }
+        throw error(FAILED, "claude: question ${id} of the batch failed: ${why}")
+    }
+    if kind == "canceled" {
+        throw error(FAILED, "claude: question ${id} of the batch was canceled")
+    }
+    if kind == "expired" {
+        throw error(FAILED, "claude: question ${id} of the batch expired: the batch's 24 hours ended first")
+    }
+    msg: json = r["message"]
+    why: str = ""
+    if msg["stop_reason"] is str {
+        why = convert(msg["stop_reason"])
+    }
+    if why == "refusal" {
+        throw error(REFUSED, "claude: the model declined to answer question ${id}")
+    }
+    if why == "max_tokens" {
+        throw error(CUT, "claude: the answer to ${id} reached ${b.ai.max} tokens; give more with tokens(n)")
+    }
+    return msg
+}
+
+// ---- requests ----
+
+// send makes one request, streaming, and gives the message it streamed
+fn send(ai: client, messages: json, format: json, live: bool, part: fn(str)): json {
+    body: json = params(ai, messages, format)
+    body["stream"] = true
+    if len(ai.tools) > 0 {
+        body["tools"] = tooldefs(ai)
+        if ai.caching && ai.sys == "" { // no system prompt: the breakpoint after the tools
+            last: int = len(body["tools"]) - 1
+            body["tools"][last]["cache_control"] = control(ai)
+        }
+    }
+    beta: bool = ai.fallbacks && fallbackable(ai.id)
+    if beta {
+        body["fallbacks"] = "default"
+    }
+    tries: int = 0
+    while true {
+        req: http = request(ai, "/v1/messages")
+        if beta {
+            req.header("anthropic-beta", FALLBACK_BETA)
+        }
+        req.json(body)
+        feed: http.feed = req.events("POST")
+        if feed.status == 200 {
+            msg: json = null
+            again: bool = false
+            err: error = nil
+            try err {
+                msg = gather(ai, feed, live, part)
+            }
+            if err != nil {
+                if err.code == LIMIT && tries < RETRIES && msg.kind() == "null" {
+                    again = true
+                } else {
+                    throw err
+                }
+            }
+            if !again {
+                return msg
+            }
+        } else if !retry(feed.status, feed.headers, feed.body, tries) {
+            fail(feed.status, feed.body)
+        }
+        tries = tries + 1
+        pause(feed.headers, tries)
+    }
+    return null
+}
+
+// params is a request's body: the model, the client's settings, the
+// messages, and the format of an answer in JSON (or null)
+fn params(ai: client, messages: json, format: json): json {
+    body: json = {"model": ai.id, "max_tokens": ai.max, "messages": messages}
+    if ai.sys != "" {
+        body["system"] = ai.sys
+    }
+    if ai.caching {
+        if ai.sys != "" { // a breakpoint after the tools and the system prompt
+            body["system"] = [{"type": "text", "text": ai.sys, "cache_control": control(ai)}]
+        }
+        body["messages"] = marked(ai, messages)
+    }
+    config: json = {}
+    if ai.level != "" {
+        config["effort"] = ai.level
+    }
+    if format.kind() != "null" {
+        config["format"] = format
+    }
+    if len(config) > 0 {
+        body["output_config"] = config
+    }
+    if ai.caching { // and the automatic one, after the whole prompt
+        body["cache_control"] = control(ai)
+    }
+    return body
+}
+
+// control is a cache breakpoint: 5 minutes, or an hour
+fn control(ai: client): json {
+    if ai.hourly {
+        return {"type": "ephemeral", "ttl": "1h"}
+    }
+    return {"type": "ephemeral"}
+}
+
+// marked gives the messages with a cache breakpoint after the files of
+// the last question that has files (a copy: the history keeps none), so
+// that a question about the same files reads them from the cache
+fn marked(ai: client, messages: json): json {
+    at: int = -1
+    i: int = 0
+    messages.walk(m) {
+        role: str = convert(m["role"])
+        if role == "user" && m["content"].kind() == "array" {
+            m["content"].walk(b) {
+                kind: str = convert(b["type"])
+                if kind == "document" || kind == "image" {
+                    at = i
+                }
+            }
+        }
+        i = i + 1
+    }
+    if at < 0 {
+        return messages
+    }
+    copy: json = convert("${messages}")
+    content: json = copy[at]["content"]
+    last: int = -1
+    j: int = 0
+    content.walk(b) {
+        kind: str = convert(b["type"])
+        if kind == "document" || kind == "image" {
+            last = j
+        }
+        j = j + 1
+    }
+    content[last]["cache_control"] = control(ai)
+    copy[at]["content"] = content
+    return copy
+}
+
+// post sends a request that doesn't stream (count_tokens, batches)
+fn post(ai: client, path: str, body: json): http.response {
+    return fetch(ai, "POST", path, body)
+}
+
+// fetch sends a request (with a JSON body, unless it is null), trying
+// again as send does
+fn fetch(ai: client, method: str, path: str, body: json): http.response {
+    tries: int = 0
+    while true {
+        req: http = request(ai, path)
+        if body.kind() != "null" {
+            req.json(body)
+        }
+        res: http.response = req.send(method)
+        if res.status == 200 {
+            return res
+        }
+        if !retry(res.status, res.headers, res.body, tries) {
+            fail(res.status, res.body)
+        }
+        tries = tries + 1
+        pause(res.headers, tries)
+    }
+    return http(ai.base).get()
+}
+
+fn request(ai: client, path: str): http {
+    req: http = http("${ai.base}${path}")
+    req.header("x-api-key", ai.key)
+    req.header("anthropic-version", VERSION)
+    req.timeout(600)
+    return req
+}
+
+// retry says whether a failed request is tried again: a rate limit
+// (unless it is a spending cap: no retry-after) or an overload
+fn retry(status: int, headers: {str: str}, body: str, tries: int): bool {
+    if tries >= RETRIES {
+        return false
+    }
+    if status == 429 {
+        return has(headers, "retry-after") || !body.contains("enforced_spend_limit_reached")
+    }
+    return status == 500 || status == 529 || status == 503 || status == 502
+}
+
+// pause waits before trying again: what retry-after says, else 1, 2, 4
+// seconds (at most 60)
+fn pause(headers: {str: str}, tries: int) {
+    secs: float = 1.0
+    (2..tries).walk(i) {
+        secs = secs * 2.0
+    }
+    if has(headers, "retry-after") {
+        err: error = nil
+        try err {
+            s: float = convert(headers["retry-after"])
+            secs = s
+        }
+    }
+    if secs > 60.0 {
+        secs = 60.0
+    }
+    wait(secs)
+}
+
+// fail raises the error an answer that isn't 200 means
+fn fail(status: int, body: str) {
+    message: str = body
+    err: error = nil
+    try err {
+        j: json = convert(body)
+        said: str = convert(j["error"]["message"])
+        message = said
+    }
+    if status == 401 || status == 403 {
+        throw error(AUTH, "claude: ${status}: ${message}")
+    }
+    if status == 429 || status == 529 {
+        throw error(LIMIT, "claude: ${status}: ${message}")
+    }
+    throw error(FAILED, "claude: ${status}: ${message}")
+}
+
+// gather reads the events of a streamed message and puts it together
+fn gather(ai: client, feed: http.feed, live: bool, part: fn(str)): json {
+    msg: json = null
+    texts: {int: [str]} = {}   // the pieces of each block's text, thinking or input
+    while true {
+        e: ?http.event = feed.next()
+        if e == nil {
+            stop
+        }
+        if e.kind == "ping" {
+            skip
+        }
+        data: json = convert(e.data)
+        kind: str = convert(data["type"])
+        if kind == "error" {
+            why: str = convert(data["error"]["type"])
+            said: str = convert(data["error"]["message"])
+            if why == "overloaded_error" || why == "rate_limit_error" {
+                throw error(LIMIT, "claude: ${why}: ${said}")
+            }
+            throw error(FAILED, "claude: ${why}: ${said}")
+        } else if kind == "message_start" {
+            msg = data["message"]
+            msg["content"] = []
+            tally(ai, msg["usage"])
+        } else if kind == "content_block_start" {
+            i: int = convert(data["index"])
+            msg["content"][] = data["content_block"]
+            texts[i] = []
+        } else if kind == "content_block_delta" {
+            i: int = convert(data["index"])
+            d: json = data["delta"]
+            dk: str = convert(d["type"])
+            if dk == "text_delta" {
+                t: str = convert(d["text"])
+                texts[i][] = t
+                if live {
+                    part(t)
+                }
+            } else if dk == "thinking_delta" {
+                t: str = convert(d["thinking"])
+                texts[i][] = t
+            } else if dk == "input_json_delta" {
+                t: str = convert(d["partial_json"])
+                texts[i][] = t
+            } else if dk == "signature_delta" {
+                msg["content"][i]["signature"] = d["signature"]
+            } else if dk == "citations_delta" {
+                if !has(msg["content"][i], "citations") || msg["content"][i]["citations"].kind() == "null" {
+                    msg["content"][i]["citations"] = []
+                }
+                msg["content"][i]["citations"][] = d["citation"]
+            }
+        } else if kind == "content_block_stop" {
+            i: int = convert(data["index"])
+            b: json = msg["content"][i]
+            bk: str = convert(b["type"])
+            whole: str = texts[i].join("")
+            if bk == "text" {
+                b["text"] = "${b["text"]}${whole}"
+            } else if bk == "thinking" {
+                b["thinking"] = "${b["thinking"]}${whole}"
+            } else if (bk == "tool_use" || bk == "server_tool_use") && whole != "" {
+                b["input"] = convert(whole)
+            }
+            msg["content"][i] = b
+        } else if kind == "message_delta" {
+            d: json = data["delta"]
+            d.walk(k, v) {
+                msg[k] = v
+            }
+            if has(data, "usage") {
+                u: json = data["usage"]
+                if has(u, "output_tokens") {
+                    n: int = convert(u["output_tokens"])
+                    ai.used.output = ai.used.output + n
+                }
+            }
+        } else if kind == "message_stop" {
+            stop
+        }
+    }
+    if msg.kind() == "null" {
+        throw error(FAILED, "claude: the stream ended before a message")
+    }
+    return msg
+}
+
+// tally adds a message's input tokens to the client's usage
+fn tally(ai: client, u: json) {
+    ai.used.input = ai.used.input + num(u, "input_tokens")
+    ai.used.written = ai.used.written + num(u, "cache_creation_input_tokens")
+    ai.used.read = ai.used.read + num(u, "cache_read_input_tokens")
+}
+
+fn num(j: json, key: str): int {
+    if has(j, key) && j[key] is int {
+        n: int = convert(j[key])
+        return n
+    }
+    return 0
+}

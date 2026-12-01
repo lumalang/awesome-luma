@@ -1,0 +1,344 @@
+// vectors: finding the vectors nearest a question's, for search by
+// meaning and RAG; and cutting texts into pieces (chunks) to make vectors
+// of.
+//
+//   import "vectors"
+//   idx: vectors.index = vectors.index()
+//   idx.add("tea.md#1", v, {"text": chunk})     // an id, its vector, anything about it
+//   idx.search(q, 5).walk(h) { print("${h.score} ${h.id}") }
+//   idx.save(file("notes.idx"))
+//   idx = vectors.load(file("notes.idx"))
+//   parts: [str] = vectors.chunks(text, 1000, 150)
+//
+// Search compares the question with every vector, by cosine similarity
+// (1: the same direction, 0: unrelated): exact, and fast enough for a
+// million vectors of 1024 numbers (each vec's norm is kept, so it is one
+// dot product each). All vectors of an index have one length.
+//
+// An index file: "LVX1", the count and the vectors' length (4 bytes
+// each), then each entry: its id and its meta's JSON text (each 4 bytes
+// of length, then the bytes) and its vector (4 bytes a number); all
+// little-endian. Errors: vectors.BROKEN (not an index file), vectors.SIZE
+// (a vector of another length).
+
+pub lock BROKEN: int = 100
+pub lock SIZE: int = 101
+
+// What a search found.
+pub obj hit {
+    id: str = ""
+    score: float = 0.0    // the cosine similarity: -1 to 1, higher is nearer
+    meta: json
+}
+
+// An index of vectors, by id.
+pub obj index {
+    ids: [str] = []
+    vecs: [vec] = []
+    norms: [float] = []
+    metas: [json] = []
+    where: {str: int} = {}    // id -> its place
+    dims: int = 0
+
+    fn init() {
+    }
+
+    // add adds a vector with its id and anything about it (meta); one
+    // with the same id is replaced
+    fn add(id: str, v: vec, meta: json) {
+        if self.dims == 0 {
+            self.dims = len(v)
+        }
+        if len(v) != self.dims {
+            throw error(SIZE, "vectors: ${id} has ${len(v)} numbers, and the index's vectors ${self.dims}")
+        }
+        if has(self.where, id) {
+            i: int = self.where[id]
+            self.vecs[i] = v
+            self.norms[i] = v.norm()
+            self.metas[i] = meta
+            return
+        }
+        self.where[id] = len(self.ids)
+        self.ids[] = id
+        self.vecs[] = v
+        self.norms[] = v.norm()
+        self.metas[] = meta
+    }
+
+    // remove takes the vector of an id out (nothing if it isn't there)
+    fn remove(id: str) {
+        if !has(self.where, id) {
+            return
+        }
+        i: int = self.where[id]
+        last: int = len(self.ids) - 1
+        if i != last { // the last one takes its place
+            self.ids[i] = self.ids[last]
+            self.vecs[i] = self.vecs[last]
+            self.norms[i] = self.norms[last]
+            self.metas[i] = self.metas[last]
+            self.where[self.ids[i]] = i
+        }
+        remove(self.ids, last)
+        remove(self.vecs, last)
+        remove(self.norms, last)
+        remove(self.metas, last)
+        remove(self.where, id)
+    }
+
+    // has says whether an id is in the index
+    fn has(id: str): bool {
+        return has(self.where, id)
+    }
+
+    // size gives how many vectors it has
+    fn size(): int {
+        return len(self.ids)
+    }
+
+    // search gives the k vectors nearest q, the nearest first
+    fn search(q: vec, k: int): [hit] {
+        if len(self.ids) > 0 && len(q) != self.dims {
+            throw error(SIZE, "vectors: the question has ${len(q)} numbers, and the index's vectors ${self.dims}")
+        }
+        qn: float = q.norm()
+        best: [int] = []      // places, nearest first
+        scores: [float] = []
+        i: int = 0
+        n: int = len(self.ids)
+        while i < n {
+            d: float = qn * self.norms[i]
+            s: float = 0.0
+            if d != 0.0 {
+                s = q.dot(self.vecs[i]) / d
+            }
+            if len(best) < k || s > scores[len(scores) - 1] {
+                best[] = i
+                scores[] = s
+                at: int = len(scores) - 1
+                while at > 0 && scores[at - 1] < s { // moved up past the farther ones
+                    best[at] = best[at - 1]
+                    scores[at] = scores[at - 1]
+                    at = at - 1
+                }
+                best[at] = i
+                scores[at] = s
+                if len(best) > k {
+                    remove(best, k)
+                    remove(scores, k)
+                }
+            }
+            i = i + 1
+        }
+        out: [hit] = []
+        (0..len(best) - 1).walk(j) {
+            out[] = hit { id: self.ids[best[j]], score: scores[j], meta: self.metas[best[j]] }
+        }
+        return out
+    }
+
+    // save writes the index to a file (written beside it, then moved
+    // into place)
+    fn save(f: file) {
+        b: buffer = buffer()
+        b.write("LVX1")
+        b.write(len(self.ids), 4)
+        b.write(self.dims, 4)
+        (0..len(self.ids) - 1).walk(i) {
+            put(b, self.ids[i])
+            meta: str = convert(self.metas[i])
+            put(b, meta)
+            b.write(self.vecs[i].bytes())
+        }
+        path: str = convert(f)
+        tmp: file = file("${path}.part")
+        tmp.write(b)
+        tmp.move(f)
+    }
+}
+
+// load reads an index that save wrote
+pub fn load(f: file): index {
+    b: buffer = f.read()
+    idx: index = index()
+    err: error = nil
+    try err {
+        magic: str = b.read(4)
+        if magic != "LVX1" {
+            throw error(BROKEN, "not an index file")
+        }
+        n: int = b.read(4)
+        idx.dims = b.read(4)
+        (0..n - 1).walk(i) {
+            id: str = b.read(b.read(4))
+            meta: str = b.read(b.read(4))
+            data: [byte] = b.read(4 * idx.dims)
+            idx.add(id, vec(data), convert(meta))
+        }
+    }
+    if err != nil {
+        throw error(BROKEN, "vectors: ${f} isn't an index file save wrote: ${err.message}")
+    }
+    return idx
+}
+
+fn put(b: buffer, s: str) {
+    data: buffer = buffer(s)
+    b.write(len(data), 4)
+    b.write(data)
+}
+
+// ---- chunks ----
+
+// chunks cuts a text into pieces of about size characters (at most
+// size), each starting with the last overlap characters of the one
+// before (whole words), so a sentence cut in two is whole in one. It
+// cuts between paragraphs (blank lines) where it can, a Markdown heading
+// starting a new piece, else between sentences, else between words.
+pub fn chunks(text: str, size: int = 1000, overlap: int = 150): [str] {
+    if size < 1 {
+        throw error(SIZE, "vectors: a chunk's size must be 1 or more, not ${size}")
+    }
+    pieces: [str] = []    // paragraphs, sentences or words, each at most size
+    text.replace("\r\n", "\n").split("\n\n").walk(p) {
+        para: str = p.trim()
+        if para != "" {
+            split(para, size).walk(x) {
+                pieces[] = x
+            }
+        }
+    }
+    out: [str] = []
+    cur: str = ""
+    pieces.walk(p) {
+        heading: bool = p.starts("#")
+        if cur == "" {
+            cur = p
+        } else if !heading && len(cur) + 2 + len(p) <= size {
+            cur = "${cur}\n\n${p}"
+        } else {
+            out[] = cur
+            tail: str = ending(cur, overlap)
+            if tail != "" && !heading && len(tail) + 1 + len(p) <= size {
+                cur = "${tail} ${p}"
+            } else {
+                cur = p
+            }
+        }
+    }
+    if cur != "" {
+        out[] = cur
+    }
+    return out
+}
+
+// split cuts a paragraph longer than size into sentences, and a sentence
+// longer than it into words (a word longer than it into pieces)
+fn split(para: str, size: int): [str] {
+    if len(para) <= size {
+        return [para]
+    }
+    out: [str] = []
+    cur: str = ""
+    sentences(para).walk(s) {
+        parts: [str] = [s]
+        if len(s) > size {
+            parts = words(s, size)
+        }
+        parts.walk(x) {
+            if cur == "" {
+                cur = x
+            } else if len(cur) + 1 + len(x) <= size {
+                cur = "${cur} ${x}"
+            } else {
+                out[] = cur
+                cur = x
+            }
+        }
+    }
+    if cur != "" {
+        out[] = cur
+    }
+    return out
+}
+
+// sentences cuts a text after . ! ? and line breaks
+fn sentences(t: str): [str] {
+    out: [str] = []
+    start: int = 0
+    n: int = len(t)
+    chars: [str] = t.chars()
+    i: int = 0
+    while i < n {
+        c: str = chars[i]
+        end: bool = c == "\n" || ((c == "." || c == "!" || c == "?") && (i + 1 == n || chars[i + 1] == " " || chars[i + 1] == "\n"))
+        if end {
+            s: str = t.part(start, i + 1).trim()
+            if s != "" {
+                out[] = s
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    rest: str = t.part(start, n).trim()
+    if rest != "" {
+        out[] = rest
+    }
+    return out
+}
+
+// words cuts a sentence into words, joined back up to size
+fn words(s: str, size: int): [str] {
+    out: [str] = []
+    cur: str = ""
+    s.split().walk(w) {
+        word: str = w
+        while len(word) > size {
+            if cur != "" {
+                out[] = cur
+                cur = ""
+            }
+            out[] = word.part(0, size)
+            word = word.part(size, len(word))
+        }
+        if cur == "" {
+            cur = word
+        } else if len(cur) + 1 + len(word) <= size {
+            cur = "${cur} ${word}"
+        } else {
+            out[] = cur
+            cur = word
+        }
+    }
+    if cur != "" {
+        out[] = cur
+    }
+    return out
+}
+
+// ending gives the last words of a text, at most n characters
+fn ending(t: str, n: int): str {
+    if n <= 0 {
+        return ""
+    }
+    ws: [str] = t.split()
+    out: str = ""
+    i: int = len(ws) - 1
+    while i >= 0 {
+        w: str = ws[i]
+        if out == "" {
+            if len(w) > n {
+                stop
+            }
+            out = w
+        } else if len(w) + 1 + len(out) <= n {
+            out = "${w} ${out}"
+        } else {
+            stop
+        }
+        i = i - 1
+    }
+    return out
+}

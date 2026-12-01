@@ -1,0 +1,135 @@
+// The tests need a server: MYSQL_TEST is the address of a database they
+// may fill (they make and drop tables named luma_*), e.g.
+//   MYSQL_TEST="luma:secret@127.0.0.1:3306/luma_test" luma test mysql.luma
+
+fn open(): db {
+    address: str = env.get("MYSQL_TEST")
+    assert address != "", "set MYSQL_TEST to user:password@host:port/database"
+    return db.open(connect(address))
+}
+
+fn same(a: json, b: json): bool {
+    x: str = convert(a)
+    y: str = convert(b)
+    return x == y
+}
+
+fn test_types() {
+    c: db = open()
+    c.exec("DROP TABLE IF EXISTS luma_types")
+    c.exec("CREATE TABLE luma_types (id INT AUTO_INCREMENT PRIMARY KEY, t TINYINT, s SMALLINT, m MEDIUMINT, i INT, b BIGINT, ub BIGINT UNSIGNED, ut TINYINT UNSIGNED, f FLOAT, d DOUBLE, n DECIMAL(20,4), dt DATE, ts DATETIME(3), tm TIME, y YEAR, bt BIT(12), v VARCHAR(50), x TEXT, bl BLOB, e ENUM('a','b'), z INT) CHARACTER SET utf8mb4")
+    c.exec("INSERT INTO luma_types (t, s, m, i, b, ub, ut, f, d, n, dt, ts, tm, y, bt, v, x, bl, e, z) VALUES (-5, -300, 70000, -2000000000, -9000000000000, 18446744073709551615, 255, 1.5, 2.25, 12345678901234.5678, '2024-12-25', '2024-12-25 14:30:05.120', '-838:59:59', 2024, b'101010101010', 'tööd 😀', 'long', 'raw', 'b', NULL)")
+    want: json = convert("{\"t\":-5,\"s\":-300,\"m\":70000,\"i\":-2000000000,\"b\":-9000000000000,\"ub\":\"18446744073709551615\",\"ut\":255,\"f\":1.5,\"d\":2.25,\"n\":\"12345678901234.5678\",\"dt\":\"2024-12-25\",\"ts\":\"2024-12-25 14:30:05.120\",\"tm\":\"-838:59:59\",\"y\":2024,\"bt\":2730,\"v\":\"tööd 😀\",\"x\":\"long\",\"bl\":\"raw\",\"e\":\"b\",\"z\":null}")
+    sql: str = "SELECT t, s, m, i, b, ub, ut, f, d, n, dt, ts, tm, y, bt, v, x, bl, e, z FROM luma_types"
+    text: json = c.query(sql)                              // as text
+    bound: json = c.query("${sql} WHERE id > :id", {"id": 0}) // prepared
+    assert same(text[0], want)
+    assert same(bound[0], want)
+    c.exec("DROP TABLE luma_types")
+    c.close()
+}
+
+fn test_values() {
+    c: db = open()
+    rows: json = c.query("SELECT :a AS a, :b AS b, :c AS c, :d AS d, :e AS e, CONCAT(:b, '!') AS f", {"a": 42, "b": "it's \"quoted\" \\ \n", "c": null, "d": 0.5, "e": true})
+    assert same(rows[0], convert("{\"a\":42,\"b\":\"it's \\\"quoted\\\" \\\\ \\n\",\"c\":null,\"d\":0.5,\"e\":1,\"f\":\"it's \\\"quoted\\\" \\\\ \\n!\"}"))
+    long: str = "x".rpad(100000, "y")
+    back: json = c.query("SELECT LENGTH(:s) AS n, :s AS s", {"s": long})
+    n: int = convert(back[0]["n"])
+    s: str = convert(back[0]["s"])
+    assert n == 100000 && s == long
+    c.close()
+}
+
+fn test_changes() {
+    c: db = open()
+    c.exec("DROP TABLE IF EXISTS luma_users")
+    c.exec("CREATE TABLE luma_users (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20), age INT)")
+    c.exec("INSERT INTO luma_users (name, age) VALUES (:name, :age)", {"name": "Ann", "age": 30})
+    assert c.inserted() == 1
+    c.exec("INSERT INTO luma_users (name, age) VALUES ('Bo', 20), ('Cid', 41)")
+    assert c.inserted() == 2 // the first of the rows
+    assert c.exec("UPDATE luma_users SET age = age + 1 WHERE age < :age", {"age": 40}) == 2
+    rows: json = c.query("SELECT name FROM luma_users WHERE id IN (:ids) ORDER BY id", {"ids": [1, 3]})
+    assert same(rows, convert("[{\"name\":\"Ann\"},{\"name\":\"Cid\"}]"))
+
+    c.begin()
+    c.exec("DELETE FROM luma_users")
+    c.rollback()
+    left: json = c.query("SELECT COUNT(*) AS n FROM luma_users")
+    assert same(left[0]["n"], 3)
+    c.begin()
+    c.exec("DELETE FROM luma_users WHERE name = :name", {"name": "Bo"})
+    c.commit()
+    left = c.query("SELECT COUNT(*) AS n FROM luma_users")
+    assert same(left[0]["n"], 2)
+    assert len(c.query("SELECT * FROM luma_users WHERE id = :id", {"id": 99})) == 0
+    c.exec("DROP TABLE luma_users")
+    c.close()
+}
+
+fn test_errors() {
+    c: db = open()
+    err: error = nil
+    try err {
+        c.query("SELEC 1")
+    }
+    assert err != nil && err.code == 15 && err.message.starts("mysql: 1064 ")
+    try err {
+        c.query("SELECT * FROM luma_nope WHERE id = :id", {"id": 1})
+    }
+    assert err != nil && err.code == 15 && err.message.starts("mysql: 1146 ")
+    // the connection goes on after an error
+    rows: json = c.query("SELECT 1 AS one")
+    assert same(rows[0]["one"], 1)
+    c.close()
+
+    try err {
+        connect("nobody:wrong@127.0.0.1:1/x")
+    }
+    assert err != nil && err.code == 14
+    try err {
+        connect("x@h?colour=red")
+    }
+    assert err != nil && err.message == "mysql: no option colour (there are tls, ca and timeout)"
+}
+
+fn test_password() {
+    address: str = env.get("MYSQL_TEST")
+    at: int = last(address, "@")
+    refused: error = nil
+    try refused {
+        connect("luma_nobody:wrong${address.part(at, len(address))}")
+    }
+    // (MySQL 8 without TLS asks for the password itself before it says no)
+    assert refused != nil && refused.code == 15 && (refused.message.starts("mysql: 1045 ") || refused.message.contains("needs TLS"))
+}
+
+fn test_many_statements() {
+    c: db = open()
+    // more statements than a connection keeps prepared
+    i: int = 0
+    while i < 150 {
+        rows: json = c.query("SELECT :n + ${i} AS n", {"n": 1})
+        assert same(rows[0]["n"], i + 1)
+        i = i + 1
+    }
+    c.close()
+}
+
+fn test_results() {
+    c: db = open()
+    c.exec("DROP PROCEDURE IF EXISTS luma_two")
+    c.exec("CREATE PROCEDURE luma_two() BEGIN SELECT 1 AS a; SELECT 2 AS b; END")
+    rows: json = c.query("CALL luma_two()") // the first result; the rest is read
+    assert same(rows, convert("[{\"a\":1}]"))
+    rows = c.query("SELECT :x AS x", {"x": "after"})
+    assert same(rows[0]["x"], "after")
+    c.exec("DROP PROCEDURE luma_two")
+    c.close()
+}
+
+fn test_address() {
+    assert last("a:b@c@host", "@") == 5
+    assert last("none", "@") == -1
+}

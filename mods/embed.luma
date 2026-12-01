@@ -1,0 +1,188 @@
+// embed: turning text into vectors (embeddings), whose closeness says how
+// close their meanings are: for search by meaning, RAG, grouping.
+//
+//   import "embed"
+//   e: embed.model = embed.voyage()              // Voyage AI (VOYAGE_API_KEY)
+//   e: embed.model = embed.openai()              // OpenAI (OPENAI_API_KEY)
+//   e: embed.model = embed.ollama()              // a local model through Ollama
+//   v: vec = e.one("Tea grows on hills.")        // a text to find
+//   q: vec = e.query("Where does tea grow?")     // a question to find it with
+//   vs: [vec] = e.many(texts)                    // many, in as few requests as the API allows
+//
+// Anthropic has no embeddings of its own; it recommends Voyage AI. A
+// model's vectors can only be compared with the same model's. Voyage
+// treats a question and the texts it looks for differently (input_type);
+// the others the same. Errors: embed.FAILED (the API's error), embed.AUTH
+// (no key, or a wrong one).
+
+pub lock FAILED: int = 100
+pub lock AUTH: int = 101
+
+// A model that makes vectors.
+pub obj model {
+    kind: str = ""        // voyage, openai or ollama
+    name: str = ""        // the model's name
+    key: str = ""
+    endpoint: str = ""
+    batch: int = 100      // texts in one request
+    size: int = 0         // the vectors' length if asked for (0: the model's own)
+
+    // one gives the vector of a text that will be looked for
+    fn one(text: str): vec {
+        return ask(self, [text], "document")[0]
+    }
+
+    // query gives the vector of a question, to look with
+    fn query(text: str): vec {
+        return ask(self, [text], "query")[0]
+    }
+
+    // many gives the vectors of texts that will be looked for, in order
+    fn many(texts: [str]): [vec] {
+        out: [vec] = []
+        i: int = 0
+        while i < len(texts) {
+            end: int = i + self.batch
+            if end > len(texts) {
+                end = len(texts)
+            }
+            ask(self, texts.part(i, end), "document").walk(v) {
+                out[] = v
+            }
+            i = end
+        }
+        return out
+    }
+
+    // url sets the API's address (a proxy, a test server; for Ollama, its base)
+    fn url(address: str) {
+        self.endpoint = address
+        if self.kind == "ollama" {
+            self.endpoint = "${address.trim()}/api/embed".replace("//api", "/api")
+        }
+    }
+
+    // dimensions asks for shorter vectors (Voyage: 2048, 1024, 512, 256;
+    // OpenAI's text-embedding-3: any length up to the model's)
+    fn dimensions(n: int) {
+        self.size = n
+    }
+}
+
+fn need(key: str, name: str, where: str): str {
+    k: str = key
+    if k == "" {
+        k = env.get(name)
+    }
+    if k == "" {
+        throw error(AUTH, "embed: no API key for ${where}: give one, or set ${name}")
+    }
+    return k
+}
+
+// voyage: Voyage AI's models, voyage-4 if none is given
+pub fn voyage(key: str = "", name: str = "voyage-4"): model {
+    return model { kind: "voyage", name: name, key: need(key, "VOYAGE_API_KEY", "Voyage AI"), endpoint: "https://api.voyageai.com/v1/embeddings", batch: 128 }
+}
+
+// openai: OpenAI's models, text-embedding-3-small if none is given
+pub fn openai(key: str = "", name: str = "text-embedding-3-small"): model {
+    return model { kind: "openai", name: name, key: need(key, "OPENAI_API_KEY", "OpenAI"), endpoint: "https://api.openai.com/v1/embeddings", batch: 256 }
+}
+
+// ollama: a model Ollama runs on this computer (ollama pull nomic-embed-text)
+pub fn ollama(name: str = "nomic-embed-text", url: str = "http://localhost:11434"): model {
+    base: str = url
+    while base.ends("/") {
+        base = base.part(0, len(base) - 1)
+    }
+    return model { kind: "ollama", name: name, endpoint: "${base}/api/embed", batch: 64 }
+}
+
+// ask asks the API for the vectors of texts
+fn ask(m: model, texts: [str], purpose: str): [vec] {
+    body: json = {"model": m.name, "input": texts}
+    if m.kind == "voyage" {
+        body["input_type"] = purpose
+        if m.size > 0 {
+            body["output_dimension"] = m.size
+        }
+    } else if m.kind == "openai" && m.size > 0 {
+        body["dimensions"] = m.size
+    } else if m.kind == "ollama" && m.size > 0 {
+        body["dimensions"] = m.size
+    }
+    tries: int = 0
+    while true {
+        req: http = http(m.endpoint)
+        if m.key != "" {
+            req.header("Authorization", "Bearer ${m.key}")
+        }
+        req.timeout(120)
+        req.json(body)
+        res: http.response = req.post()
+        if res.status == 200 {
+            return vectors(m, res.json(), len(texts))
+        }
+        tries = tries + 1
+        if (res.status == 429 || res.status >= 500) && tries <= 3 {
+            secs: float = 1.0
+            if has(res.headers, "retry-after") {
+                err: error = nil
+                try err {
+                    s: float = convert(res.headers["retry-after"])
+                    secs = s
+                }
+            }
+            wait(secs)
+        } else {
+            said: str = res.body
+            err: error = nil
+            try err {
+                j: json = convert(res.body)
+                if j["error"] is str {
+                    s: str = convert(j["error"])
+                    said = s
+                } else if j["error"]["message"] is str {
+                    s: str = convert(j["error"]["message"])
+                    said = s
+                } else if j["detail"] is str {
+                    s: str = convert(j["detail"])
+                    said = s
+                }
+            }
+            if res.status == 401 || res.status == 403 {
+                throw error(AUTH, "embed: ${m.kind}: ${res.status}: ${said}")
+            }
+            throw error(FAILED, "embed: ${m.kind}: ${res.status}: ${said}")
+        }
+    }
+    return []
+}
+
+// vectors reads the answer's vectors, in the texts' order
+fn vectors(m: model, answer: json, n: int): [vec] {
+    out: [vec] = []
+    if m.kind == "ollama" {
+        answer["embeddings"].walk(e) {
+            v: vec = convert(e)
+            out[] = v
+        }
+    } else {
+        slots: {int: vec} = {}
+        answer["data"].walk(d) {
+            i: int = convert(d["index"])
+            v: vec = convert(d["embedding"])
+            slots[i] = v
+        }
+        (0..n - 1).walk(i) {
+            if has(slots, i) {
+                out[] = slots[i]
+            }
+        }
+    }
+    if len(out) != n {
+        throw error(FAILED, "embed: ${m.kind} gave ${len(out)} vectors for ${n} texts")
+    }
+    return out
+}

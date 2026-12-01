@@ -1,0 +1,773 @@
+// mcp: the Model Context Protocol, how AI programs (Claude Code, Claude
+// Desktop, ...) use tools, resources and prompts that other programs
+// give them. JSON-RPC 2.0 messages over stdin and stdout, or HTTP.
+//
+//   import "mcp"
+//   s: mcp.server = mcp.server("notes", "1.0")
+//   s.tool("save", "Call this to save a note", schema(Note), fn(input: json): str { ... })
+//   s.resource("notes://all", "Every note", fn(): str { ... })
+//   s.prompt("review", "Review a note", ["title"], fn(args: {str: str}): str { ... })
+//   s.stdio()             // started by the AI program, talking on stdin and stdout
+//   s.serve(3000)         // or at http://127.0.0.1:3000/mcp
+//
+//   c: mcp.client = mcp.connect("http://127.0.0.1:3000/mcp")
+//   c.tools().walk(t) { print(t.name) }
+//   print(c.call("save", {"title": "tea", "text": "buy green tea"}))
+//
+// The server answers both revisions of the protocol: 2026-07-28 (no
+// handshake: each request says its version; server/discover) and the
+// ones before it (initialize, 2024-11-05 to 2025-11-25). It keeps no
+// sessions. Over HTTP it listens on 127.0.0.1 only (listen can give
+// another address) and refuses requests from web pages of other sites
+// (their Origin). On stdio, stdout carries the protocol: a tool that
+// prints breaks it, so write messages with stderr.write.
+//
+// The client tries 2026-07-28 first, else 2025-11-25 (with its session,
+// if the server gives one); answers may come as JSON or as an event
+// stream.
+//
+// Errors: mcp.FAILED (the server answered with an error, or a tool
+// failed: its message), mcp.BROKEN (not an MCP server, or an answer that
+// isn't one), mcp.AUTH (the server wants a login: OAuth isn't supported).
+
+pub lock FAILED: int = 100
+pub lock BROKEN: int = 101
+pub lock AUTH: int = 102
+
+lock MODERN: str = "2026-07-28"
+lock LEGACY: str = "2025-11-25"
+lock LUMA: str = "0.1"
+
+fn versions(): [str] {
+    return [MODERN, "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+}
+
+// ---- the server ----
+
+obj tool {
+    name: str = ""
+    about: str = ""
+    input: json
+    run: fn(json): str
+}
+
+obj resource {
+    uri: str = ""
+    about: str = ""
+    read: fn(): str
+}
+
+obj recipe {
+    name: str = ""
+    about: str = ""
+    args: [str] = []
+    make: fn({str: str}): str
+}
+
+// A server of tools, resources and prompts.
+pub obj server {
+    name: str = ""
+    version: str = ""
+    guide: str = ""           // instructions for the AI program
+    tools: [tool] = []
+    resources: [resource] = []
+    prompts: [recipe] = []
+
+    fn init(name: str, version: str) {
+        self.name = name
+        self.version = version
+    }
+
+    // tool adds a tool: its name, when to call it, its input's schema,
+    // and the function that runs it (an error it throws is a failed call)
+    fn tool(name: str, about: str, input: json, run: fn(json): str) {
+        self.tools[] = tool { name: name, about: about, input: input, run: run }
+    }
+
+    // resource adds something to read, by its URI
+    fn resource(uri: str, about: str, read: fn(): str) {
+        self.resources[] = resource { uri: uri, about: about, read: read }
+    }
+
+    // prompt adds a ready-made prompt; make gets the arguments by name
+    fn prompt(name: str, about: str, args: [str], make: fn({str: str}): str) {
+        self.prompts[] = recipe { name: name, about: about, args: args, make: make }
+    }
+
+    // instructions sets what the AI program is told about the server
+    fn instructions(text: str) {
+        self.guide = text
+    }
+
+    // stdio serves on stdin and stdout, one message a line, until stdin ends
+    fn stdio() {
+        while true {
+            line: str = ""
+            err: error = nil
+            try err {
+                line = prompt()
+            }
+            if err != nil {
+                stop
+            }
+            if line.trim() != "" {
+                reply: json = respond(self, line)
+                if reply.kind() != "null" {
+                    text: str = convert(reply)
+                    print(text)
+                }
+            }
+        }
+    }
+
+    // serve serves over HTTP at /mcp on port, for this computer only
+    fn serve(port: int) {
+        self.listen("127.0.0.1", port, 0)
+    }
+
+    // listen serves over HTTP at /mcp: host "" for all addresses; limit,
+    // how many requests to answer (0: no end)
+    fn listen(host: str, port: int, limit: int) {
+        me: server = self
+        h: http.handler = fn(req: http.request): http.response {
+            return post(me, req)
+        }
+        s: http.server = http.server { port: port, host: host, limit: limit, routes: [http.post("/mcp", h)] }
+        s.start()
+    }
+}
+
+// respond answers one message's text: the answer, or null (a notification)
+fn respond(s: server, text: str): json {
+    msg: json = null
+    err: error = nil
+    try err {
+        msg = convert(text)
+    }
+    if err != nil {
+        return fault(null, -32700, "parse error: ${err.message}", null)
+    }
+    return answer(s, msg)
+}
+
+// post answers one HTTP request
+fn post(s: server, req: http.request): http.response {
+    if has(req.headers, "origin") && !mine(req.headers["origin"]) {
+        return http.status(403, "Forbidden: requests from ${req.headers["origin"]} are not taken")
+    }
+    msg: json = null
+    err: error = nil
+    try err {
+        msg = convert(req.body)
+    }
+    if err != nil {
+        return bad(fault(null, -32700, "parse error: ${err.message}", null))
+    }
+    if msg.kind() == "object" && has(msg, "method") && msg["method"] is str && has(req.headers, "mcp-method") {
+        method: str = convert(msg["method"])
+        if req.headers["mcp-method"] != method {
+            return bad(fault(ident(msg), -32020, "the Mcp-Method header says ${req.headers["mcp-method"]}, the body ${method}", null))
+        }
+    }
+    if msg.kind() == "object" && has(req.headers, "mcp-protocol-version") {
+        said: str = metaVersion(msg)
+        if said != "" && said != req.headers["mcp-protocol-version"] {
+            return bad(fault(ident(msg), -32020, "the MCP-Protocol-Version header says ${req.headers["mcp-protocol-version"]}, the body ${said}", null))
+        }
+    }
+    reply: json = answer(s, msg)
+    if reply.kind() == "null" {
+        return http.status(202, "")
+    }
+    return http.json(reply)
+}
+
+fn bad(reply: json): http.response {
+    res: http.response = http.json(reply)
+    res.status = 400
+    return res
+}
+
+// mine says whether an Origin is a page of this computer
+fn mine(origin: str): bool {
+    o: str = origin.lower()
+    hosts: [str] = ["http://localhost", "https://localhost", "http://127.0.0.1", "https://127.0.0.1", "http://[::1]", "https://[::1]"]
+    ok: bool = false
+    hosts.walk(h) {
+        if o == h || o.starts("${h}:") {
+            ok = true
+        }
+    }
+    return ok
+}
+
+fn ident(msg: json): json {
+    if msg.kind() == "object" && has(msg, "id") {
+        return msg["id"]
+    }
+    return null
+}
+
+// metaVersion is the protocol version a 2026 request says it speaks, or ""
+fn metaVersion(msg: json): str {
+    if has(msg, "params") && msg["params"].kind() == "object" && has(msg["params"], "_meta") && msg["params"]["_meta"].kind() == "object" {
+        m: json = msg["params"]["_meta"]
+        if has(m, "io.modelcontextprotocol/protocolVersion") && m["io.modelcontextprotocol/protocolVersion"] is str {
+            v: str = convert(m["io.modelcontextprotocol/protocolVersion"])
+            return v
+        }
+    }
+    return ""
+}
+
+fn fault(id: json, code: int, message: str, data: json): json {
+    e: json = {"code": code, "message": message}
+    if data.kind() != "null" {
+        e["data"] = data
+    }
+    return {"jsonrpc": "2.0", "id": id, "error": e}
+}
+
+fn done(id: json, result: json): json {
+    result["resultType"] = "complete"
+    return {"jsonrpc": "2.0", "id": id, "result": result}
+}
+
+// fresh is done for the results a client may cache (lists, reads): with
+// ttlMs and cacheScope, which 2026-07-28 asks for; 0 and private, as
+// they can change at any time
+fn fresh(id: json, result: json): json {
+    result["ttlMs"] = 0
+    result["cacheScope"] = "private"
+    return done(id, result)
+}
+
+// answer answers a message: a request gets its result or an error, a
+// notification (or a response) nothing
+fn answer(s: server, msg: json): json {
+    if msg.kind() != "object" || !has(msg, "method") || !(msg["method"] is str) {
+        if msg.kind() == "object" && (has(msg, "result") || has(msg, "error")) {
+            return null // a response: the server asks nothing
+        }
+        return fault(ident(msg), -32600, "not a JSON-RPC request", null)
+    }
+    method: str = convert(msg["method"])
+    if !has(msg, "id") {
+        return null // notifications/initialized, notifications/cancelled, ...
+    }
+    id: json = msg["id"]
+    params: json = {}
+    if has(msg, "params") && msg["params"].kind() == "object" {
+        params = msg["params"]
+    }
+    said: str = metaVersion(msg)
+    if said != "" && !versions().has(said) {
+        return fault(id, -32022, "protocol version ${said} isn't supported", {"supported": versions(), "requested": said})
+    }
+    err: error = nil
+    reply: json = null
+    try err {
+        reply = dispatch(s, id, method, params)
+    }
+    if err != nil {
+        return fault(id, -32603, err.message, null)
+    }
+    return reply
+}
+
+fn whoami(s: server): json {
+    return {"name": s.name, "version": s.version}
+}
+
+fn abilities(s: server): json {
+    c: json = {}
+    if len(s.tools) > 0 {
+        c["tools"] = {}
+    }
+    if len(s.resources) > 0 {
+        c["resources"] = {}
+    }
+    if len(s.prompts) > 0 {
+        c["prompts"] = {}
+    }
+    return c
+}
+
+fn dispatch(s: server, id: json, method: str, params: json): json {
+    if method == "initialize" {
+        asked: str = LEGACY
+        if has(params, "protocolVersion") && params["protocolVersion"] is str {
+            asked = convert(params["protocolVersion"])
+        }
+        if asked == MODERN || !versions().has(asked) {
+            asked = LEGACY
+        }
+        r: json = {"protocolVersion": asked, "capabilities": abilities(s), "serverInfo": whoami(s)}
+        if s.guide != "" {
+            r["instructions"] = s.guide
+        }
+        return {"jsonrpc": "2.0", "id": id, "result": r}
+    }
+    if method == "ping" {
+        return done(id, {})
+    }
+    if method == "server/discover" {
+        r: json = {"supportedVersions": versions(), "capabilities": abilities(s), "_meta": {"io.modelcontextprotocol/serverInfo": whoami(s)}, "ttlMs": 0, "cacheScope": "private"}
+        if s.guide != "" {
+            r["instructions"] = s.guide
+        }
+        return done(id, r)
+    }
+    if method == "tools/list" {
+        list: json = []
+        s.tools.walk(t) {
+            list[] = {"name": t.name, "description": t.about, "inputSchema": t.input}
+        }
+        return fresh(id, {"tools": list})
+    }
+    if method == "tools/call" {
+        name: str = param(params, "name")
+        found: ?tool = nil
+        s.tools.walk(t) {
+            if t.name == name {
+                found = t
+            }
+        }
+        if found == nil {
+            return fault(id, -32602, "Unknown tool: ${name}", null)
+        }
+        input: json = {}
+        if has(params, "arguments") && params["arguments"].kind() == "object" {
+            input = params["arguments"]
+        }
+        out: str = ""
+        err: error = nil
+        try err {
+            out = found.run(input)
+        }
+        if err != nil {
+            return done(id, {"content": [{"type": "text", "text": err.message}], "isError": true})
+        }
+        return done(id, {"content": [{"type": "text", "text": out}], "isError": false})
+    }
+    if method == "resources/list" {
+        list: json = []
+        s.resources.walk(r) {
+            list[] = {"uri": r.uri, "name": r.uri, "description": r.about, "mimeType": "text/plain"}
+        }
+        return fresh(id, {"resources": list})
+    }
+    if method == "resources/templates/list" {
+        return fresh(id, {"resourceTemplates": []})
+    }
+    if method == "resources/read" {
+        uri: str = param(params, "uri")
+        found: ?resource = nil
+        s.resources.walk(r) {
+            if r.uri == uri {
+                found = r
+            }
+        }
+        if found == nil {
+            return fault(id, -32602, "Resource not found: ${uri}", {"uri": uri})
+        }
+        body: str = found.read()
+        return fresh(id, {"contents": [{"uri": uri, "mimeType": "text/plain", "text": body}]})
+    }
+    if method == "prompts/list" {
+        list: json = []
+        s.prompts.walk(p) {
+            args: json = []
+            p.args.walk(a) {
+                args[] = {"name": a, "required": true}
+            }
+            list[] = {"name": p.name, "description": p.about, "arguments": args}
+        }
+        return fresh(id, {"prompts": list})
+    }
+    if method == "prompts/get" {
+        name: str = param(params, "name")
+        found: ?recipe = nil
+        s.prompts.walk(p) {
+            if p.name == name {
+                found = p
+            }
+        }
+        if found == nil {
+            return fault(id, -32602, "Unknown prompt: ${name}", null)
+        }
+        given: {str: str} = {}
+        if has(params, "arguments") && params["arguments"].kind() == "object" {
+            params["arguments"].walk(k, v) {
+                value: str = convert(v)
+                given[k] = value
+            }
+        }
+        missing: str = ""
+        found.args.walk(a) {
+            if !has(given, a) && missing == "" {
+                missing = a
+            }
+        }
+        if missing != "" {
+            return fault(id, -32602, "prompt ${name} needs the argument ${missing}", null)
+        }
+        made: str = found.make(given)
+        return done(id, {"description": found.about, "messages": [{"role": "user", "content": {"type": "text", "text": made}}]})
+    }
+    return fault(id, -32601, "Method not found: ${method}", null)
+}
+
+// param is a str field of params, or ""
+fn param(params: json, key: str): str {
+    if has(params, key) && params[key] is str {
+        v: str = convert(params[key])
+        return v
+    }
+    return ""
+}
+
+// ---- the client ----
+
+// A tool a server has.
+pub obj info {
+    name: str = ""
+    about: str = ""
+    input: json
+}
+
+// A connection to an MCP server over HTTP.
+pub obj client {
+    url: str = ""             // its MCP endpoint, or "" for a server on stdio
+    proc: ?process = nil      // a server on stdio
+    version: str = "2026-07-28"
+    session: str = ""
+    next: int = 1
+    limit: float = 300.0      // seconds to wait for an answer
+    name: str = ""            // the server's name
+    guide: str = ""           // its instructions
+
+    // close ends the connection: a server on stdio sees the end of its
+    // input, has 2 seconds to end, and is stopped after them
+    fn close() {
+        p: ?process = self.proc
+        if p != nil {
+            p.close()
+            p.timeout(2)
+            err: error = nil
+            try err {
+                rest: str = p.read()
+            }
+            p.kill()
+            p.wait()
+            self.proc = nil
+        }
+    }
+
+    // tools gives the server's tools
+    fn tools(): [info] {
+        out: [info] = []
+        cursor: str = ""
+        while true {
+            params: json = {}
+            if cursor != "" {
+                params["cursor"] = cursor
+            }
+            r: json = ask(self, "tools/list", params, "")
+            r["tools"].walk(t) {
+                i: info = info { name: field(t, "name"), about: field(t, "description"), input: {"type": "object"} }
+                if has(t, "inputSchema") {
+                    i.input = t["inputSchema"]
+                }
+                out[] = i
+            }
+            cursor = field(r, "nextCursor")
+            if cursor == "" {
+                stop
+            }
+        }
+        return out
+    }
+
+    // call runs a tool and gives its text; a failed call raises mcp.FAILED
+    fn call(name: str, input: json): str {
+        r: json = ask(self, "tools/call", {"name": name, "arguments": input}, name)
+        said: str = words(r["content"])
+        if has(r, "isError") && r["isError"] is bool {
+            failed: bool = convert(r["isError"])
+            if failed {
+                throw error(FAILED, "mcp: ${name} failed: ${said}")
+            }
+        }
+        if said == "" && has(r, "structuredContent") {
+            said = convert(r["structuredContent"])
+        }
+        return said
+    }
+
+    // read gives a resource's text
+    fn read(uri: str): str {
+        r: json = ask(self, "resources/read", {"uri": uri}, uri)
+        parts: [str] = []
+        r["contents"].walk(c) {
+            if has(c, "text") {
+                parts[] = field(c, "text")
+            }
+        }
+        return parts.join("\n")
+    }
+
+    // prompt gives a prompt's text, made with the arguments
+    fn prompt(name: str, args: {str: str}): str {
+        a: json = {}
+        args.walk(k, v) {
+            a[k] = v
+        }
+        r: json = ask(self, "prompts/get", {"name": name, "arguments": a}, name)
+        parts: [str] = []
+        r["messages"].walk(m) {
+            one: json = [m["content"]]
+            parts[] = words(one)
+        }
+        return parts.join("\n\n")
+    }
+}
+
+// connect connects to a server's MCP endpoint
+pub fn connect(url: str): client {
+    c: client = client { url: url }
+    handshake(c)
+    return c
+}
+
+// start starts a server on stdio, a program and its arguments, and
+// connects to it
+pub fn start(args: [str]): client {
+    p: process = shell.start(args)
+    c: client = client { proc: p }
+    err: error = nil
+    try err {
+        handshake(c)
+    }
+    if err != nil {
+        c.close()
+        throw err
+    }
+    return c
+}
+
+fn where(c: client): str {
+    p: ?process = c.proc
+    if p != nil {
+        return "${p}"
+    }
+    return c.url
+}
+
+// handshake finds the version the server speaks: 2026-07-28 if it
+// answers server/discover (within 5 seconds on stdio), else initialize
+fn handshake(c: client) {
+    err: error = nil
+    r: json = null
+    if c.proc != nil {
+        c.limit = 5.0
+    }
+    try err {
+        r = ask(c, "server/discover", {}, "")
+    }
+    c.limit = 300.0
+    modern: bool = err == nil && has(r, "supportedVersions") && r["supportedVersions"].kind() == "array"
+    if modern {
+        supported: [str] = convert(r["supportedVersions"])
+        modern = supported.has(MODERN)
+    }
+    if modern {
+        if has(r, "_meta") && has(r["_meta"], "io.modelcontextprotocol/serverInfo") {
+            c.name = field(r["_meta"]["io.modelcontextprotocol/serverInfo"], "name")
+        }
+        c.guide = field(r, "instructions")
+        return
+    }
+    if err != nil && err.code == AUTH {
+        throw err
+    }
+    c.version = LEGACY
+    r = ask(c, "initialize", {"protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "luma", "version": LUMA}}, "")
+    got: str = field(r, "protocolVersion")
+    if !versions().has(got) || got == MODERN {
+        throw error(BROKEN, "mcp: ${where(c)} speaks protocol ${got}, which isn't supported")
+    }
+    c.version = got
+    if has(r, "serverInfo") {
+        c.name = field(r["serverInfo"], "name")
+    }
+    c.guide = field(r, "instructions")
+    tell(c, "notifications/initialized")
+}
+
+fn field(j: json, key: str): str {
+    if j.kind() == "object" && has(j, key) && j[key] is str {
+        v: str = convert(j[key])
+        return v
+    }
+    return ""
+}
+
+// words joins the text of content blocks
+fn words(content: json): str {
+    parts: [str] = []
+    if content.kind() == "array" {
+        content.walk(b) {
+            if field(b, "type") == "text" {
+                parts[] = field(b, "text")
+            }
+        }
+    }
+    return parts.join("\n")
+}
+
+fn request(c: client, method: str, name: str): http {
+    req: http = http(c.url)
+    req.header("Accept", "application/json, text/event-stream")
+    req.header("MCP-Protocol-Version", c.version)
+    if c.version == MODERN {
+        req.header("Mcp-Method", method)
+        if name != "" {
+            req.header("Mcp-Name", name)
+        }
+    }
+    if c.session != "" {
+        req.header("Mcp-Session-Id", c.session)
+    }
+    req.timeout(300)
+    return req
+}
+
+// ask sends a request and gives its result
+fn ask(c: client, method: str, params: json, name: str): json {
+    id: int = c.next
+    c.next = c.next + 1
+    if c.version == MODERN {
+        params["_meta"] = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": {"name": "luma", "version": LUMA}}
+    }
+    message: json = {"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+    p: ?process = c.proc
+    if p != nil {
+        return outcome(c, method, converse(c, p, message, id))
+    }
+    req: http = request(c, method, name)
+    req.json(message)
+    feed: http.feed = req.events("POST")
+    if has(feed.headers, "mcp-session-id") && method == "initialize" {
+        c.session = feed.headers["mcp-session-id"]
+    }
+    if feed.status == 401 || feed.status == 403 {
+        throw error(AUTH, "mcp: ${c.url}: ${feed.status}: the server wants a login, and OAuth isn't supported yet")
+    }
+    reply: json = null
+    if feed.body != "" {
+        err: error = nil
+        try err {
+            reply = convert(feed.body)
+        }
+        if err != nil {
+            throw error(BROKEN, "mcp: ${c.url}: ${feed.status}: not an MCP answer: ${feed.body}")
+        }
+    } else {
+        while true {
+            e: ?http.event = feed.next()
+            if e == nil {
+                stop
+            }
+            m: json = null
+            err: error = nil
+            try err {
+                m = convert(e.data)
+            }
+            if err == nil && m.kind() == "object" && has(m, "id") && m["id"] is int && (has(m, "result") || has(m, "error")) {
+                got: int = convert(m["id"])
+                if got == id {
+                    reply = m
+                    feed.close()
+                    stop
+                }
+            }
+        }
+    }
+    if reply.kind() != "object" {
+        throw error(BROKEN, "mcp: ${c.url}: ${feed.status}: no answer to ${method}")
+    }
+    return outcome(c, method, reply)
+}
+
+// outcome is the result of an answer, or the error it says
+fn outcome(c: client, method: str, reply: json): json {
+    if has(reply, "error") {
+        code: int = 0
+        if has(reply["error"], "code") && reply["error"]["code"] is int {
+            code = convert(reply["error"]["code"])
+        }
+        throw error(FAILED, "mcp: ${method}: ${code}: ${field(reply["error"], "message")}")
+    }
+    if !has(reply, "result") || reply["result"].kind() != "object" {
+        throw error(BROKEN, "mcp: ${where(c)}: an answer to ${method} without a result")
+    }
+    return reply["result"]
+}
+
+// converse sends a request to a server on stdio and reads lines until its
+// answer: other lines are skipped (notifications, logs), and a request
+// of the server's is told this client doesn't do it
+fn converse(c: client, p: process, message: json, id: int): json {
+    text: str = convert(message)
+    p.timeout(c.limit)
+    err: error = nil
+    try err {
+        p.write("${text}\n")
+    }
+    if err != nil {
+        throw error(BROKEN, "mcp: ${p} doesn't take messages: ${err.message}")
+    }
+    while true {
+        got: str = ""
+        try err {
+            got = p.line()
+        }
+        if err != nil {
+            throw error(BROKEN, "mcp: no answer from ${p}: ${err.message}")
+        }
+        m: json = null
+        try err {
+            m = convert(got)
+        }
+        if err == nil && m.kind() == "object" {
+            if has(m, "id") && (has(m, "result") || has(m, "error")) {
+                if m["id"] is int {
+                    n: int = convert(m["id"])
+                    if n == id {
+                        return m
+                    }
+                }
+            } else if has(m, "id") && has(m, "method") {
+                no: json = {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "this client doesn't do that"}}
+                reply: str = convert(no)
+                p.write("${reply}\n")
+            }
+        }
+    }
+    return null
+}
+
+// tell sends a notification
+fn tell(c: client, method: str) {
+    p: ?process = c.proc
+    if p != nil {
+        n: json = {"jsonrpc": "2.0", "method": method}
+        text: str = convert(n)
+        p.write("${text}\n")
+        return
+    }
+    req: http = request(c, method, "")
+    req.json({"jsonrpc": "2.0", "method": method})
+    res: http.response = req.post()
+}

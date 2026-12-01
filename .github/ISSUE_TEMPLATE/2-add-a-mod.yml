@@ -1,0 +1,56 @@
+name: Add a mod to the list
+description: Suggest your mod, or someone else's, for Community mods.
+labels: ["add a mod"]
+title: "Add a mod: "
+body:
+  - type: markdown
+    attributes:
+      value: Please read [CONTRIBUTING.md](https://github.com/lumalang/awesome-luma/blob/main/CONTRIBUTING.md) first; it says what a listed mod needs.
+  - type: input
+    id: name
+    attributes:
+      label: Name
+      placeholder: slug
+    validations:
+      required: true
+  - type: input
+    id: repo
+    attributes:
+      label: Repository
+      placeholder: https://github.com/you/slug
+    validations:
+      required: true
+  - type: input
+    id: get
+    attributes:
+      label: Address for luma get
+      placeholder: https://raw.githubusercontent.com/you/slug/main/slug.luma
+    validations:
+      required: true
+  - type: input
+    id: about
+    attributes:
+      label: What it does, in one sentence
+      placeholder: Turns titles into URL-friendly slugs.
+    validations:
+      required: true
+  - type: input
+    id: group
+    attributes:
+      label: Group
+      description: Databases, AI, Data, or a new one.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: luma get fetches it into an empty folder
+          required: true
+        - label: It works with Luma 0.2, with luma run and luma build
+          required: true
+        - label: It has tests that luma test runs
+          required: true
+        - label: Its README says whether it uses the network, files or other programs
+          required: true
+        - label: It has a license
+          required: true

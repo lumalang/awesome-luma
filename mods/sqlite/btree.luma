@@ -1,0 +1,964 @@
+// btree: SQLite's B-trees (https://www.sqlite.org/fileformat2.html#b_tree_pages).
+// A table is a B-tree of rows by rowid, with the rows in its leaves; an
+// index is a B-tree of keys (records ending in the rowid), with keys in
+// its interior pages too. A cursor walks either one in order, or seeks.
+
+import "record"
+import "pager"
+import "tree"
+
+// the kinds of B-tree pages
+pub lock INDEX_INTERIOR: int = 2
+pub lock TABLE_INTERIOR: int = 5
+pub lock INDEX_LEAF: int = 10
+pub lock TABLE_LEAF: int = 13
+
+pub fn leaf(kind: int): bool {
+    return kind == TABLE_LEAF || kind == INDEX_LEAF
+}
+
+pub fn table(kind: int): bool {
+    return kind == TABLE_LEAF || kind == TABLE_INTERIOR
+}
+
+// inpage is how much of a payload stays in the page
+pub fn inpage(p: pager.pager, kind: int, payload: int): int {
+    u: int = p.usable
+    x: int = u - 35
+    if !table(kind) {
+        x = ((u - 12) * 64 / 255) - 23
+    }
+    if payload <= x {
+        return payload
+    }
+    m: int = ((u - 12) * 32 / 255) - 23
+    k: int = m + ((payload - m) % (u - 4))
+    if k <= x {
+        return k
+    }
+    return m
+}
+
+// load reads page num as a B-tree page
+pub fn load(p: pager.pager, num: int): tree.node {
+    data: str = p.page(num)
+    if has(p.nodes, num) { // read before: a copy (writing changes its list of cells)
+        m: tree.node = p.nodes[num]
+        return tree.node { num: num, kind: m.kind, cells: m.cells.part(0, len(m.cells)), right: m.right }
+    }
+    b: buffer = buffer(data)
+    b.big()
+    off: int = 0
+    if num == 1 {
+        off = 100
+    }
+    b.skip(off)
+    n: tree.node = tree.node { num: num }
+    n.kind = b.read(1)
+    if n.kind != INDEX_INTERIOR && n.kind != TABLE_INTERIOR && n.kind != INDEX_LEAF && n.kind != TABLE_LEAF {
+        db.fail("sqlite: ${p.path} is broken: page ${num} isn't a B-tree page")
+    }
+    b.skip(2)
+    count: int = b.read(2)
+    b.skip(3)
+    if !leaf(n.kind) {
+        n.right = b.read(4)
+    }
+    ptrs: [int] = []
+    i: int = 0
+    while i < count {
+        ptrs[] = b.read(2)
+        i = i + 1
+    }
+    ptrs.walk(at) {
+        b.reset()
+        b.skip(at)
+        c: tree.cell = tree.cell {}
+        if n.kind == TABLE_INTERIOR || n.kind == INDEX_INTERIOR {
+            c.child = b.read(4)
+        }
+        if n.kind != TABLE_INTERIOR {
+            c.payload = record.varint(b)
+        }
+        if table(n.kind) {
+            c.rowid = record.varint(b)
+        }
+        c.first = b.position() - at
+        if n.kind != TABLE_INTERIOR {
+            c.local = inpage(p, n.kind, c.payload)
+            c.size = c.first + c.local
+            if c.local < c.payload {
+                c.size = c.size + 4
+            }
+        } else {
+            c.size = c.first
+        }
+        b.reset()
+        b.skip(at)
+        c.data = b.read(c.size)
+        n.cells[] = c
+    }
+    p.nodes[num] = tree.node { num: num, kind: n.kind, cells: n.cells.part(0, len(n.cells)), right: n.right }
+    return n
+}
+
+// content gives a cell's whole payload, from the overflow pages too
+pub fn content(p: pager.pager, c: tree.cell): str {
+    b: buffer = buffer(c.data)
+    b.big()
+    b.skip(c.first)
+    if c.local == c.payload {
+        if c.local == 0 {
+            return ""
+        }
+        s: str = b.read(c.local)
+        return s
+    }
+    out: buffer = buffer()
+    if c.local > 0 {
+        part: str = b.read(c.local)
+        out.write(part)
+    }
+    next: int = b.read(4)
+    left: int = c.payload - c.local
+    while left > 0 {
+        if next == 0 {
+            db.fail("sqlite: ${p.path} is broken: an overflow chain ends early")
+        }
+        page: buffer = buffer(p.page(next))
+        page.big()
+        next = page.read(4)
+        n: int = p.usable - 4
+        if left < n {
+            n = left
+        }
+        chunk: str = page.read(n)
+        out.write(chunk)
+        left = left - n
+    }
+    s: str = convert(out)
+    return s
+}
+
+// above is the first cell of a table page whose rowid isn't below rowid
+// (or the number of cells): a binary search
+fn above(n: tree.node, rowid: int): int {
+    lo: int = 0
+    hi: int = len(n.cells)
+    while lo < hi {
+        mid: int = (lo + hi) / 2
+        if n.cells[mid].rowid < rowid {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// first is the first cell of an index page whose key isn't before key
+// (or the number of cells): a binary search
+fn first(p: pager.pager, n: tree.node, key: [record.value], flags: [int]): int {
+    lo: int = 0
+    hi: int = len(n.cells)
+    while lo < hi {
+        mid: int = (lo + hi) / 2
+        if record.ordered(record.decode(content(p, n.cells[mid])), key, flags) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// child is the page left of cell i, or the right-most one
+fn child(n: tree.node, i: int): int {
+    if i < len(n.cells) {
+        return n.cells[i].child
+    }
+    return n.right
+}
+
+// cursor goes through a B-tree in order. It is on one entry: a cell of
+// the last page in nodes; for an index, that can be an interior page.
+// at holds, for each page on the way, the cell it is on (in an interior
+// page that isn't the last: the child it went down into).
+pub obj cursor {
+    p: pager.pager = pager.pager {}
+    root: int = 0
+    nodes: [tree.node] = []
+    at: [int] = []
+    valid: bool = false
+
+    // first goes to the first entry
+    fn first() {
+        self.nodes = []
+        self.at = []
+        self.down(self.root)
+        self.check()
+    }
+
+    // next goes to the entry after this one
+    fn next() {
+        k: int = len(self.nodes) - 1
+        top: tree.node = self.nodes[k]
+        if !leaf(top.kind) { // an index's interior entry: then its right side
+            i: int = self.at[k] + 1
+            self.at[k] = i
+            self.down(child(top, i))
+        } else {
+            self.at[k] = self.at[k] + 1
+        }
+        self.check()
+    }
+
+    // down goes down from page num to its first leaf
+    fn down(num: int) {
+        while true {
+            n: tree.node = load(self.p, num)
+            self.nodes[] = n
+            self.at[] = 0
+            if leaf(n.kind) {
+                stop
+            }
+            num = child(n, 0)
+        }
+    }
+
+    // check climbs from a leaf that has no more cells to the next entry
+    fn check() {
+        k: int = len(self.nodes) - 1
+        top: tree.node = self.nodes[k]
+        if !leaf(top.kind) || self.at[k] < len(top.cells) {
+            self.valid = true
+            return
+        }
+        while true {
+            remove(self.nodes, k)
+            remove(self.at, k)
+            k = k - 1
+            if k < 0 {
+                self.valid = false
+                return
+            }
+            parent: tree.node = self.nodes[k]
+            c: int = self.at[k] // the child it came from
+            if parent.kind == INDEX_INTERIOR {
+                if c < len(parent.cells) { // the entry after that child
+                    self.valid = true
+                    return
+                }
+            } else if c < len(parent.cells) {
+                self.at[k] = c + 1
+                self.down(child(parent, c + 1))
+                k = len(self.nodes) - 1
+                if len(self.nodes[k].cells) > 0 {
+                    self.valid = true
+                    return
+                }
+            }
+        }
+    }
+
+    // seek goes to the row with that rowid, or the first after it (a
+    // table); true if it is there
+    fn seek(rowid: int): bool {
+        self.nodes = []
+        self.at = []
+        num: int = self.root
+        while true {
+            n: tree.node = load(self.p, num)
+            i: int = above(n, rowid)
+            self.nodes[] = n
+            self.at[] = i
+            if leaf(n.kind) {
+                stop
+            }
+            num = child(n, i)
+        }
+        self.check()
+        return self.valid && self.rowid() == rowid
+    }
+
+    // find goes to the first key of an index that isn't before key (keys
+    // that start with key count as equal); true if there is one
+    fn find(key: [record.value], flags: [int]): bool {
+        self.nodes = []
+        self.at = []
+        num: int = self.root
+        while true {
+            n: tree.node = load(self.p, num)
+            i: int = first(self.p, n, key, flags)
+            self.nodes[] = n
+            self.at[] = i
+            if leaf(n.kind) {
+                stop
+            }
+            num = child(n, i)
+        }
+        self.check()
+        return self.valid
+    }
+
+    // path goes down to the leaf where a rowid is or would be (a table),
+    // keeping the way
+    fn path(rowid: int) {
+        self.nodes = []
+        self.at = []
+        num: int = self.root
+        while true {
+            n: tree.node = load(self.p, num)
+            i: int = above(n, rowid)
+            self.nodes[] = n
+            self.at[] = i
+            if leaf(n.kind) {
+                return
+            }
+            num = child(n, i)
+        }
+    }
+
+    // pathkey goes down to where a key is or would be (an index), keeping
+    // the way; exact: stop at the entry with all of key, if there is one
+    // (true then)
+    fn pathkey(key: [record.value], exact: bool, flags: [int]): bool {
+        self.nodes = []
+        self.at = []
+        num: int = self.root
+        while true {
+            n: tree.node = load(self.p, num)
+            i: int = first(self.p, n, key, flags)
+            found: bool = false
+            if i < len(n.cells) {
+                k: [record.value] = record.decode(content(self.p, n.cells[i]))
+                found = record.ordered(k, key, flags) == 0 && len(k) == len(key)
+            }
+            self.nodes[] = n
+            self.at[] = i
+            if exact && found {
+                return true
+            }
+            if leaf(n.kind) {
+                return false
+            }
+            num = child(n, i)
+        }
+        return false
+    }
+
+    // last goes to the last entry
+    fn last() {
+        self.nodes = []
+        self.at = []
+        num: int = self.root
+        while true {
+            n: tree.node = load(self.p, num)
+            self.nodes[] = n
+            if leaf(n.kind) {
+                self.at[] = len(n.cells) - 1
+                self.valid = len(n.cells) > 0
+                return
+            }
+            self.at[] = len(n.cells)
+            num = n.right
+        }
+    }
+
+    fn here(): tree.cell {
+        k: int = len(self.nodes) - 1
+        return self.nodes[k].cells[self.at[k]]
+    }
+
+    // rowid is the entry's rowid (a table)
+    fn rowid(): int {
+        return self.here().rowid
+    }
+
+    // data is the entry's record: a table's row, or an index's key
+    fn data(): str {
+        return content(self.p, self.here())
+    }
+
+    // values are the record's values
+    fn values(): [record.value] {
+        return record.decode(self.data())
+    }
+}
+
+// open is a cursor on the B-tree whose root is page root, at its first
+// entry
+pub fn open(p: pager.pager, root: int): cursor {
+    c: cursor = cursor { p: p, root: root }
+    c.first()
+    return c
+}
+
+// ---- writing ----
+//
+// A page is changed as a node, its list of cells, and written whole
+// (save), in SQLite's layout: the header, the cells' positions, free
+// space, and the cells at the end. A page that gets too full is split
+// into pages about equally full; a full root moves its cells to a new
+// page under it, so a root page never changes. A page that becomes empty
+// goes (its entries into a sibling), so all leaves stay as deep.
+
+// csize is the room a cell takes in a page (at least 4 bytes)
+fn csize(c: tree.cell): int {
+    if c.size < 4 {
+        return 4
+    }
+    return c.size
+}
+
+fn hsize(kind: int): int {
+    if leaf(kind) {
+        return 8
+    }
+    return 12
+}
+
+fn interior(kind: int): int {
+    if table(kind) {
+        return TABLE_INTERIOR
+    }
+    return INDEX_INTERIOR
+}
+
+// room is how many bytes a page with these cells has free (negative:
+// they don't fit)
+pub fn room(p: pager.pager, n: tree.node): int {
+    used: int = hsize(n.kind) + 2 * len(n.cells)
+    if n.num == 1 {
+        used = used + 100
+    }
+    n.cells.walk(c) {
+        used = used + csize(c)
+    }
+    return p.usable - used
+}
+
+// save writes a node to its page
+pub fn save(p: pager.pager, n: tree.node) {
+    b: buffer = buffer()
+    b.big()
+    if n.num == 1 { // the database header stays
+        head: buffer = buffer(p.page(1))
+        h: str = head.read(100)
+        b.write(h)
+    }
+    addrs: [int] = []
+    at: int = p.usable
+    n.cells.walk(c) {
+        at = at - csize(c)
+        addrs[] = at
+    }
+    b.write(n.kind, 1)
+    b.write(0, 2)
+    b.write(len(n.cells), 2)
+    b.write(at & 0xFFFF, 2)
+    b.write(0, 1)
+    if !leaf(n.kind) {
+        b.write(n.right, 4)
+    }
+    addrs.walk(a) {
+        b.write(a, 2)
+    }
+    if len(b) > at {
+        db.fail("sqlite: internal error: page ${n.num} is too full")
+    }
+    b.write(p.pad(at - len(b)))
+    i: int = len(n.cells) - 1
+    while i >= 0 {
+        c: tree.cell = n.cells[i]
+        b.write(c.data)
+        b.write(p.pad(4 - c.size))
+        i = i - 1
+    }
+    b.write(p.pad(p.size - len(b)))
+    s: str = convert(b)
+    p.put(n.num, s)
+    p.nodes[n.num] = tree.node { num: n.num, kind: n.kind, cells: n.cells.part(0, len(n.cells)), right: n.right }
+}
+
+// leafcell makes a leaf cell of a payload (a table's: with its rowid),
+// writing the part that doesn't fit to overflow pages
+pub fn leafcell(p: pager.pager, kind: int, rowid: int, data: str): tree.cell {
+    whole: buffer = buffer(data)
+    c: tree.cell = tree.cell { payload: len(whole), rowid: rowid }
+    c.local = inpage(p, kind, c.payload)
+    b: buffer = buffer()
+    b.big()
+    record.put(b, c.payload)
+    if kind == TABLE_LEAF {
+        record.put(b, rowid)
+    }
+    c.first = len(b)
+    if c.local > 0 {
+        part: str = whole.read(c.local)
+        b.write(part)
+    }
+    if c.local < c.payload {
+        b.write(overflow(p, whole), 4)
+    }
+    c.size = len(b)
+    c.data = convert(b)
+    return c
+}
+
+// overflow writes what is left of rest to a chain of overflow pages:
+// the first one
+fn overflow(p: pager.pager, rest: buffer): int {
+    per: int = p.usable - 4
+    pages: [int] = []
+    n: int = rest.remaining()
+    while n > 0 {
+        pages[] = p.alloc()
+        n = n - per
+    }
+    i: int = 0
+    while i < len(pages) {
+        b: buffer = buffer()
+        b.big()
+        if i + 1 < len(pages) {
+            b.write(pages[i + 1], 4)
+        } else {
+            b.write(0, 4)
+        }
+        m: int = rest.remaining()
+        if m > per {
+            m = per
+        }
+        chunk: str = rest.read(m)
+        b.write(chunk)
+        b.write(p.pad(p.size - len(b)))
+        s: str = convert(b)
+        p.put(pages[i], s)
+        i = i + 1
+    }
+    return pages[0]
+}
+
+// release frees a cell's overflow pages
+pub fn release(p: pager.pager, c: tree.cell) {
+    if c.local >= c.payload {
+        return
+    }
+    b: buffer = buffer(c.data)
+    b.big()
+    b.skip(c.first + c.local)
+    next: int = b.read(4)
+    left: int = c.payload - c.local
+    while left > 0 && next != 0 {
+        page: buffer = buffer(p.page(next))
+        page.big()
+        after: int = page.read(4)
+        p.free(next)
+        next = after
+        left = left - (p.usable - 4)
+    }
+}
+
+// tcell is a table interior cell: the page left of it, the largest
+// rowid there
+fn tcell(page: int, rowid: int): tree.cell {
+    b: buffer = buffer()
+    b.big()
+    b.write(page, 4)
+    record.put(b, rowid)
+    s: str = convert(b)
+    return tree.cell { data: s, size: len(b), child: page, rowid: rowid, first: len(b) }
+}
+
+// icell is an index interior cell: the page left of it, and the entry of
+// a leaf cell (inner: of another interior cell)
+fn icell(page: int, c: tree.cell, inner: bool): tree.cell {
+    b: buffer = buffer()
+    b.big()
+    b.write(page, 4)
+    d: buffer = buffer(c.data)
+    shift: int = 4
+    if inner {
+        d.skip(4)
+        shift = 0
+    }
+    if d.remaining() > 0 {
+        rest: str = d.read()
+        b.write(rest)
+    }
+    s: str = convert(b)
+    return tree.cell { data: s, size: c.size + shift, child: page, payload: c.payload, local: c.local, first: c.first + shift }
+}
+
+// unleaf is the leaf cell of an index interior cell's entry
+fn unleaf(c: tree.cell): tree.cell {
+    d: buffer = buffer(c.data)
+    d.skip(4)
+    rest: str = d.read()
+    return tree.cell { data: rest, size: c.size - 4, payload: c.payload, local: c.local, first: c.first - 4 }
+}
+
+// point is an interior cell with another page left of it
+fn point(kind: int, c: tree.cell, page: int): tree.cell {
+    if table(kind) {
+        return tcell(page, c.rowid)
+    }
+    return icell(page, c, true)
+}
+
+// insertat is cells with c at position i
+fn insertat(cells: [tree.cell], i: int, c: tree.cell): [tree.cell] {
+    out: [tree.cell] = cells.part(0, i)
+    out[] = c
+    cells.part(i, len(cells)).walk(x) {
+        out[] = x
+    }
+    return out
+}
+
+// setchild makes position i of n point to a page
+fn setchild(n: tree.node, i: int, page: int) {
+    if i < len(n.cells) {
+        n.cells[i] = point(n.kind, n.cells[i], page)
+    } else {
+        n.right = page
+    }
+}
+
+// fix saves the nodes on a path from the root, from the last one up,
+// splitting the ones that are too full
+fn fix(p: pager.pager, nodes: [tree.node], at: [int]) {
+    k: int = len(nodes) - 1
+    while k >= 0 {
+        n: tree.node = nodes[k]
+        if room(p, n) >= 0 {
+            save(p, n)
+            return
+        }
+        if k == 0 { // the root: its cells move to a new page under it
+            down: tree.node = tree.node { num: p.alloc(), kind: n.kind, cells: n.cells, right: n.right }
+            n.cells = []
+            n.right = down.num
+            n.kind = interior(n.kind)
+            ns: [tree.node] = [n, down]
+            nodes.part(1, len(nodes)).walk(x) {
+                ns[] = x
+            }
+            as: [int] = [0]
+            at.walk(x) {
+                as[] = x
+            }
+            nodes = ns
+            at = as
+            k = 1
+            skip
+        }
+        split(p, n, nodes[k - 1], at[k - 1])
+        k = k - 1
+    }
+}
+
+// split divides a node that is too full into pages about equally full;
+// the parent gets a cell for each new page left of the last one, at
+// position c (where it had n)
+fn split(p: pager.pager, n: tree.node, parent: tree.node, c: int) {
+    cap: int = p.usable - hsize(n.kind)
+    total: int = 0
+    n.cells.walk(x) {
+        total = total + csize(x) + 2
+    }
+    parts: int = total / cap + 1
+    target: int = (total + parts - 1) / parts
+    if target > cap {
+        target = cap
+    }
+    groups: [[tree.cell]] = [[]]
+    used: int = 0
+    n.cells.walk(x) {
+        sz: int = csize(x) + 2
+        g: int = len(groups) - 1
+        if len(groups[g]) > 0 && used + sz > target {
+            groups[] = []
+            g = g + 1
+            used = 0
+        }
+        groups[g][] = x
+        used = used + sz
+    }
+    pages: [int] = [n.num]
+    i: int = 1
+    while i < len(groups) {
+        pages[] = p.alloc()
+        i = i + 1
+    }
+    rights: [int] = []
+    cuts: [tree.cell] = []
+    i = 0
+    while i + 1 < len(groups) {
+        g: [tree.cell] = groups[i]
+        if n.kind == TABLE_LEAF {
+            cuts[] = tcell(pages[i], g[len(g) - 1].rowid)
+            rights[] = 0
+        } else { // an entry goes up: the last of this group, or the first of the next
+            up: tree.cell = tree.cell {}
+            if len(g) > 1 {
+                up = g[len(g) - 1]
+                remove(g, len(g) - 1)
+            } else {
+                up = groups[i + 1][0]
+                remove(groups[i + 1], 0)
+            }
+            if n.kind == TABLE_INTERIOR {
+                cuts[] = tcell(pages[i], up.rowid)
+                rights[] = up.child
+            } else if n.kind == INDEX_INTERIOR {
+                cuts[] = icell(pages[i], up, true)
+                rights[] = up.child
+            } else {
+                cuts[] = icell(pages[i], up, false)
+                rights[] = 0
+            }
+        }
+        i = i + 1
+    }
+    rights[] = n.right
+    i = 0
+    while i < len(groups) {
+        save(p, tree.node { num: pages[i], kind: n.kind, cells: groups[i], right: rights[i] })
+        i = i + 1
+    }
+    i = 0
+    while i < len(cuts) {
+        parent.cells = insertat(parent.cells, c + i, cuts[i])
+        i = i + 1
+    }
+    setchild(parent, c + len(cuts), pages[len(pages) - 1])
+}
+
+// create makes an empty B-tree of a kind (TABLE_LEAF or INDEX_LEAF): its
+// root page
+pub fn create(p: pager.pager, kind: int): int {
+    num: int = p.alloc()
+    save(p, tree.node { num: num, kind: kind })
+    return num
+}
+
+// destroy frees every page of a B-tree (the root too, unless keep)
+pub fn destroy(p: pager.pager, root: int, keep: bool) {
+    n: tree.node = load(p, root)
+    n.cells.walk(c) {
+        release(p, c)
+        if !leaf(n.kind) {
+            destroy(p, c.child, false)
+        }
+    }
+    if !leaf(n.kind) {
+        destroy(p, n.right, false)
+    }
+    if keep {
+        kind: int = TABLE_LEAF
+        if !table(n.kind) {
+            kind = INDEX_LEAF
+        }
+        save(p, tree.node { num: root, kind: kind })
+    } else {
+        p.free(root)
+    }
+}
+
+// insert puts a row into a table (replacing the one with its rowid)
+pub fn insert(p: pager.pager, root: int, rowid: int, data: str) {
+    c: cursor = cursor { p: p, root: root }
+    c.path(rowid)
+    k: int = len(c.nodes) - 1
+    n: tree.node = c.nodes[k]
+    i: int = c.at[k]
+    new: tree.cell = leafcell(p, TABLE_LEAF, rowid, data)
+    if i < len(n.cells) && n.cells[i].rowid == rowid {
+        release(p, n.cells[i])
+        n.cells[i] = new
+    } else {
+        n.cells = insertat(n.cells, i, new)
+    }
+    fix(p, c.nodes, c.at)
+}
+
+// delete takes the row with a rowid out of a table; false if there is
+// none
+pub fn delete(p: pager.pager, root: int, rowid: int): bool {
+    c: cursor = cursor { p: p, root: root }
+    c.path(rowid)
+    k: int = len(c.nodes) - 1
+    n: tree.node = c.nodes[k]
+    i: int = c.at[k]
+    if i >= len(n.cells) || n.cells[i].rowid != rowid {
+        return false
+    }
+    release(p, n.cells[i])
+    remove(n.cells, i)
+    settle(p, c.nodes, c.at)
+    return true
+}
+
+// add puts a key (a record) into an index
+pub fn add(p: pager.pager, root: int, data: str, flags: [int]) {
+    key: [record.value] = record.decode(data)
+    c: cursor = cursor { p: p, root: root }
+    c.pathkey(key, false, flags)
+    k: int = len(c.nodes) - 1
+    n: tree.node = c.nodes[k]
+    n.cells = insertat(n.cells, c.at[k], leafcell(p, INDEX_LEAF, 0, data))
+    fix(p, c.nodes, c.at)
+}
+
+// forget takes a key (all its values, the rowid too) out of an index;
+// false if it isn't there
+pub fn forget(p: pager.pager, root: int, key: [record.value], flags: [int]): bool {
+    c: cursor = cursor { p: p, root: root }
+    if !c.pathkey(key, true, flags) {
+        return false
+    }
+    k: int = len(c.nodes) - 1
+    n: tree.node = c.nodes[k]
+    i: int = c.at[k]
+    if leaf(n.kind) {
+        release(p, n.cells[i])
+        remove(n.cells, i)
+        settle(p, c.nodes, c.at)
+        return true
+    }
+    // in an interior page: the entry before it (the last of its left
+    // side, in a leaf) takes its place
+    d: cursor = cursor { p: p, root: root }
+    d.nodes = c.nodes.part(0, k + 1)
+    d.at = c.at.part(0, k + 1)
+    num: int = child(n, i)
+    while true {
+        m: tree.node = load(p, num)
+        d.nodes[] = m
+        if leaf(m.kind) {
+            d.at[] = len(m.cells) - 1
+            stop
+        }
+        d.at[] = len(m.cells)
+        num = m.right
+    }
+    before: str = content(p, d.here())
+    forget(p, root, record.decode(before), flags)
+    c = cursor { p: p, root: root } // the pages may have changed: find it again
+    c.pathkey(key, true, flags)
+    k = len(c.nodes) - 1
+    n = c.nodes[k]
+    i = c.at[k]
+    release(p, n.cells[i])
+    if leaf(n.kind) { // (it moved to a leaf)
+        remove(n.cells, i)
+        settle(p, c.nodes, c.at)
+        add(p, root, before, flags)
+        return true
+    }
+    n.cells[i] = icell(n.cells[i].child, leafcell(p, INDEX_LEAF, 0, before), false)
+    fix(p, c.nodes, c.at)
+    return true
+}
+
+// settle saves a path after a cell was taken out of its last node: a node
+// left empty goes, its entries (if any) into a sibling
+fn settle(p: pager.pager, nodes: [tree.node], at: [int]) {
+    k: int = len(nodes) - 1
+    while true {
+        n: tree.node = nodes[k]
+        if k == 0 {
+            while !leaf(n.kind) && len(n.cells) == 0 { // an empty root takes its one child's place, if it fits
+                down: tree.node = load(p, n.right)
+                was: tree.node = tree.node { num: n.num, kind: down.kind, cells: down.cells, right: down.right }
+                if room(p, was) < 0 {
+                    stop
+                }
+                n.kind = down.kind
+                n.cells = down.cells
+                n.right = down.right
+                p.free(down.num)
+            }
+            save(p, n)
+            return
+        }
+        if len(n.cells) > 0 {
+            fix(p, nodes.part(0, k + 1), at.part(0, k + 1))
+            return
+        }
+        parent: tree.node = nodes[k - 1]
+        c: int = at[k - 1]
+        if len(parent.cells) == 0 { // the root's one child: the root takes its place
+            parent.kind = n.kind
+            parent.cells = n.cells
+            parent.right = n.right
+            if leaf(n.kind) {
+                parent.right = 0
+            }
+            p.free(n.num)
+            k = k - 1
+            skip
+        }
+        p.free(n.num)
+        if n.kind == TABLE_LEAF { // nothing to keep: its pointer goes
+            if c < len(parent.cells) {
+                remove(parent.cells, c)
+            } else {
+                last: tree.cell = parent.cells[len(parent.cells) - 1]
+                parent.right = last.child
+                remove(parent.cells, len(parent.cells) - 1)
+            }
+        } else { // into a sibling: the left one, or (the first child) the right one
+            left: bool = c > 0
+            sep: tree.cell = tree.cell {}
+            s: tree.node = tree.node {}
+            if left {
+                sep = parent.cells[c - 1]
+                s = load(p, sep.child)
+            } else {
+                sep = parent.cells[0]
+                s = load(p, child(parent, 1))
+            }
+            if n.kind == INDEX_LEAF {
+                if left {
+                    s.cells[] = unleaf(sep)
+                } else {
+                    s.cells = insertat(s.cells, 0, unleaf(sep))
+                }
+            } else if n.kind == TABLE_INTERIOR {
+                if left {
+                    s.cells[] = tcell(s.right, sep.rowid)
+                    s.right = n.right
+                } else {
+                    s.cells = insertat(s.cells, 0, tcell(n.right, sep.rowid))
+                }
+            } else { // an index's interior page
+                if left {
+                    s.cells[] = icell(s.right, sep, true)
+                    s.right = n.right
+                } else {
+                    s.cells = insertat(s.cells, 0, icell(n.right, sep, true))
+                }
+            }
+            // the separator goes from the parent, and its place points to s
+            if left {
+                remove(parent.cells, c - 1)
+                setchild(parent, c - 1, s.num)
+                at[k - 1] = c - 1
+            } else {
+                remove(parent.cells, 0)
+            }
+            if room(p, s) < 0 { // too full: split it, which gives the parent cells
+                ns: [tree.node] = nodes.part(0, k)
+                ns[] = s
+                as: [int] = at.part(0, k)
+                as[] = 0
+                fix(p, ns, as)
+                return
+            }
+            save(p, s)
+        }
+        k = k - 1
+    }
+}

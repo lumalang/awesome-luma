@@ -1,0 +1,847 @@
+// openai: the models with OpenAI's Chat Completions API: OpenAI's own,
+// and Ollama, llama-server, LM Studio, vLLM, OpenRouter, Groq, Mistral,
+// DeepSeek, Gemini (its OpenAI endpoint) and the others that speak it.
+//
+//   import "openai"
+//   ai: openai.client = openai.connect()        // the key from OPENAI_API_KEY
+//   ai.model("gpt-5.2")                          // OpenAI's models: name one
+//   print(ai.ask("Summarize: ${text}"))
+//   local: openai.client = openai.ollama("qwen3:4b")             // Ollama on this computer
+//   gguf: openai.client = openai.serve(file("model.gguf"))      // llama-server runs the file
+//   other: openai.client = openai.connect(key)
+//   other.url("https://openrouter.ai/api/v1")
+//
+// The same as claude.luma: ask, stream, extract, tool, approve, chat, and
+// a client is an llm.model, a chat an llm.talk (llm.luma goes next to this
+// file), so code written for llm.model works with either. Every request
+// streams; tools run when the model calls them, and their results go back
+// until it is done (turns(n) rounds, 20 if not set); rate limits and
+// server errors (429, 500, 502, 503) are tried again up to 3 times.
+//
+// extract asks for JSON that fits a schema (response_format json_schema,
+// strict): every field is asked for, a field with a default as "or null",
+// and a null there is left out, so convert gives it its default. Date-times
+// with a zone are put on the local clock, as claude.luma does.
+//
+// Errors: openai.AUTH (the key), openai.LIMIT (rate limit or no quota,
+// after the retries), openai.REFUSED (the model declined), openai.CUT (the
+// answer reached tokens(n)), openai.FAILED (any other error, a server that
+// isn't there, a llama-server that didn't start). The same codes as
+// claude.luma's.
+
+import "llm"
+
+pub lock AUTH: int = 100
+pub lock LIMIT: int = 101
+pub lock REFUSED: int = 102
+pub lock CUT: int = 103
+pub lock FAILED: int = 104
+
+lock RETRIES: int = 3
+
+// The tokens used, added up over every request of a client.
+pub obj usage {
+    input: int = 0     // the questions' tokens
+    output: int = 0    // the answers'
+    read: int = 0      // of the input, those read from the server's cache
+}
+
+// a tool the model may call
+obj tool {
+    name: str = ""
+    about: str = ""
+    input: json              // its schema, as given
+    strict: json             // the schema the API checks strictly, if checked
+    checked: bool = false
+    run: fn(json): str
+}
+
+// A connection to an API, with the settings for its requests.
+pub obj client: llm.model {
+    key: str = ""
+    base: str = "https://api.openai.com/v1"
+    id: str = ""
+    sys: str = ""
+    level: str = ""          // reasoning_effort; not sent if ""
+    max: int = 0             // the most tokens of an answer; not sent if 0
+    rounds: int = 20
+    tools: [tool] = []
+    gate: fn(str, json): bool = allow
+    used: usage = usage {}
+    running: [process] = []  // the llama-server serve started
+
+    // model sets the model, as the server names it
+    fn model(id: str) {
+        self.id = id
+    }
+
+    // system sets the system prompt: who the model is and how to answer
+    fn system(text: str) {
+        self.sys = text
+    }
+
+    // effort sets how hard a reasoning model thinks (reasoning_effort):
+    // minimal, low, medium or high, as the model takes them
+    fn effort(level: str) {
+        self.level = level
+    }
+
+    // tokens sets the most tokens an answer may have
+    fn tokens(n: int) {
+        self.max = n
+    }
+
+    // turns sets the most rounds of tool calls in one question
+    fn turns(n: int) {
+        self.rounds = n
+    }
+
+    // url sets the API's address: its base, the part before /chat/completions
+    fn url(base: str) {
+        self.base = base.trim().replace("/chat/completions", "")
+        while self.base.ends("/") {
+            self.base = self.base.part(0, len(self.base) - 1)
+        }
+    }
+
+    // tool adds a tool: its name, when to call it, its input's schema,
+    // and the function that runs it (an error it throws goes back to the
+    // model as the call's result)
+    fn tool(name: str, about: str, input: json, run: fn(json): str) {
+        t: tool = tool { name: name, about: about, input: input, strict: null, run: run }
+        err: error = nil
+        try err {
+            t.strict = openstrict(llm.strict(input, false, "openai"))
+            t.checked = t.strict.kind() != "null"
+        }
+        self.tools[] = t
+    }
+
+    // approve sets a function that is asked before each tool call, with
+    // the tool's name and input: false declines the call, and the model
+    // is told so
+    fn approve(check: fn(str, json): bool) {
+        self.gate = check
+    }
+
+    // ask asks one question and gives the answer
+    fn ask(text: str, files: [file] = []): str {
+        messages: json = start(self, text, files)
+        return words(loop(self, messages, null, false, quiet))
+    }
+
+    // stream asks one question; each piece of the answer goes to part as
+    // it comes, and the whole answer is given at the end
+    fn stream(text: str, part: fn(str), files: [file] = []): str {
+        messages: json = start(self, text, files)
+        return words(loop(self, messages, null, true, part))
+    }
+
+    // extract asks for an answer as JSON that fits a schema
+    fn extract(text: str, shape: json, files: [file] = []): json {
+        messages: json = start(self, text, files)
+        format: json = {"type": "json_schema", "json_schema": {"name": "answer", "strict": true, "schema": openstrict(llm.strict(shape, true, "openai"))}}
+        answer: str = words(loop(self, messages, format, false, quiet))
+        data: json = null
+        err: error = nil
+        try err {
+            data = convert(answer)
+        }
+        if err != nil {
+            throw error(FAILED, "openai: the answer isn't JSON: ${answer}")
+        }
+        return llm.local(unnull(data, shape), shape, shape)
+    }
+
+    // chat starts a conversation that remembers what was said
+    fn chat(): llm.talk {
+        history: json = []
+        if self.sys != "" {
+            history[] = {"role": "system", "content": self.sys}
+        }
+        return chat { ai: self, history: history }
+    }
+
+    // models gives the names of the models the server has
+    fn models(): [str] {
+        res: http.response = get(self, "/models")
+        out: [str] = []
+        j: json = res.json()
+        if has(j, "data") && j["data"] is [json] {
+            j["data"].walk(m) {
+                if has(m, "id") && m["id"] is str {
+                    id: str = convert(m["id"])
+                    out[] = id
+                }
+            }
+        }
+        return out
+    }
+
+    // usage gives the tokens used so far
+    fn usage(): usage {
+        return self.used
+    }
+
+    // close stops the llama-server serve started (it stops with the program anyway)
+    fn close() {
+        self.running.walk(p) {
+            err: error = nil
+            try err {
+                p.kill()
+                p.wait()
+            }
+        }
+        self.running = []
+    }
+}
+
+// A conversation: each say adds to its history.
+pub obj chat: llm.talk {
+    ai: client
+    history: json
+
+    // say says text (with files) and gives the answer
+    fn say(text: str, files: [file] = []): str {
+        self.history[] = user(text, files)
+        return words(loop(self.ai, self.history, null, false, quiet))
+    }
+
+    // flow is say, with the answer going to part as it comes
+    fn flow(text: str, part: fn(str), files: [file] = []): str {
+        self.history[] = user(text, files)
+        return words(loop(self.ai, self.history, null, true, part))
+    }
+}
+
+// connect connects to OpenAI's API (the key from OPENAI_API_KEY if not
+// given); name a model with model(name). For another server, give its
+// address with url(base).
+pub fn connect(key: str = ""): client {
+    k: str = key
+    if k == "" {
+        k = env.get("OPENAI_API_KEY")
+    }
+    if k == "" {
+        throw error(AUTH, "openai: no API key: give one to connect, or set OPENAI_API_KEY")
+    }
+    return client { key: k }
+}
+
+// ollama connects to Ollama (on this computer if url isn't given), to
+// the model name (one it has pulled: ollama pull name)
+pub fn ollama(name: str, url: str = "http://localhost:11434"): client {
+    c: client = client { id: name }
+    c.url("${url.trim().replace("/v1", "")}/v1")
+    return c
+}
+
+// local connects to a server on this computer that speaks the API, as
+// llama-server does (its port 8080 if url isn't given)
+pub fn local(url: str = "http://localhost:8080"): client {
+    c: client = client { id: "local" }
+    base: str = url.trim()
+    while base.ends("/") {
+        base = base.part(0, len(base) - 1)
+    }
+    if !base.ends("/v1") {
+        base = "${base}/v1"
+    }
+    c.url(base)
+    return c
+}
+
+// serve runs a GGUF model with llama-server (from llama.cpp: found in
+// PATH, or where LLAMA_SERVER says), on a free port of this computer,
+// with its arguments added (["-c", "8192"], ["-ngl", "99"]); it gives a
+// client of it once the model is loaded. The server stops with the
+// program, or with close().
+pub fn serve(model: file, args: [str] = []): client {
+    path: str = convert(model)
+    if !model.exists() {
+        throw error(FAILED, "openai: there is no model ${path}")
+    }
+    program: str = env.get("LLAMA_SERVER")
+    if program == "" {
+        program = "llama-server"
+    }
+    port: int = freeport()
+    argv: [str] = [program, "-m", path, "--host", "127.0.0.1", "--port", "${port}", "--jinja", "--log-disable"]
+    args.walk(a) {
+        argv[] = a
+    }
+    p: process = shell.start(argv)
+    c: client = local("http://127.0.0.1:${port}")
+    c.running[] = p
+    p.timeout(0.25)
+    tries: int = 0
+    while true {
+        if ready(c) {
+            return c
+        }
+        gone: bool = false
+        err: error = nil
+        try err {
+            got: str = p.read(1)
+        }
+        if err != nil && err.message.contains("closed") {
+            code: int = p.wait()
+            throw error(FAILED, "openai: llama-server stopped (exit code ${code}) before the model was ready; run it yourself to see why: ${argv.join(" ")}")
+        }
+        tries = tries + 1
+        if tries > 4 * 1800 {
+            c.close()
+            throw error(FAILED, "openai: llama-server didn't load ${path} in 30 minutes")
+        }
+    }
+    return c
+}
+
+// ready says the server answers /health with 200 (503 while it loads)
+fn ready(c: client): bool {
+    base: str = c.base.part(0, len(c.base) - 3)
+    ok: bool = false
+    err: error = nil
+    try err {
+        req: http = http("${base}/health")
+        req.timeout(2)
+        res: http.response = req.get()
+        ok = res.status == 200
+    }
+    return ok
+}
+
+// freeport finds a port no server listens on
+fn freeport(): int {
+    k: int = 0
+    while k < 50 {
+        port: int = random.int(20000, 60000)
+        err: error = nil
+        try err {
+            req: http = http("http://127.0.0.1:${port}/")
+            req.timeout(1)
+            req.get()
+        }
+        if err != nil && !err.message.contains("timed out") {
+            return port
+        }
+        k = k + 1
+    }
+    throw error(FAILED, "openai: found no free port for llama-server")
+    return 0
+}
+
+fn quiet(part: str) {
+}
+
+fn allow(name: str, input: json): bool {
+    return true
+}
+
+// ---- messages ----
+
+// start is a question's messages: the system prompt, then the question
+fn start(ai: client, text: str, files: [file]): json {
+    messages: json = []
+    if ai.sys != "" {
+        messages[] = {"role": "system", "content": ai.sys}
+    }
+    messages[] = user(text, files)
+    return messages
+}
+
+// user is a user message: its text, or its parts (the files, then the text)
+fn user(text: str, files: [file]): json {
+    if len(files) == 0 {
+        return {"role": "user", "content": text}
+    }
+    content: json = []
+    files.walk(f) {
+        content[] = piece(f)
+    }
+    content[] = {"type": "text", "text": text}
+    return {"role": "user", "content": content}
+}
+
+// piece is a file as a message part: a picture as an image, a PDF as a
+// file (OpenAI's own models), a text file as text
+fn piece(f: file): json {
+    kind: str = f.ext().lower()
+    media: {str: str} = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+    if has(media, kind) {
+        data: buffer = f.read()
+        return {"type": "image_url", "image_url": {"url": "data:${media[kind]};base64,${data.base64()}"}}
+    }
+    if kind == "pdf" {
+        data: buffer = f.read()
+        return {"type": "file", "file": {"filename": f.name(), "file_data": "data:application/pdf;base64,${data.base64()}"}}
+    }
+    texts: [str] = ["txt", "md", "csv", "json", "html", "xml", "log", "luma"]
+    if texts.has(kind) {
+        text: str = f.read()
+        return {"type": "text", "text": "${f.name()}:\n${text}"}
+    }
+    throw error(FAILED, "openai: can't send ${f.name()}: pictures (png, jpg, gif, webp), PDFs and text files can be sent")
+}
+
+// words is the text of an assistant message
+fn words(msg: json): str {
+    if has(msg, "content") && msg["content"] is str {
+        t: str = convert(msg["content"])
+        return t
+    }
+    return ""
+}
+
+// ---- the loop ----
+
+// loop sends the messages, runs the tools the model calls and sends
+// their results, until it has answered; the answers are added to messages
+fn loop(ai: client, messages: json, format: json, live: bool, part: fn(str)): json {
+    if ai.id == "" {
+        throw error(FAILED, "openai: no model: name one with model(name)")
+    }
+    round: int = 0
+    while true {
+        got: json = send(ai, messages, format, live, part)
+        msg: json = got["message"]
+        why: str = convert(got["finish"])
+        messages[] = msg
+        said: str = convert(got["refusal"])
+        if said != "" {
+            throw error(REFUSED, "openai: the model declined to answer: ${said}")
+        }
+        if why == "content_filter" {
+            throw error(REFUSED, "openai: the answer was stopped by the content filter")
+        }
+        if why == "length" {
+            throw error(CUT, "openai: the answer reached its most tokens; give more with tokens(n)")
+        }
+        if !has(msg, "tool_calls") {
+            return msg
+        }
+        round = round + 1
+        if round > ai.rounds {
+            throw error(FAILED, "openai: more than ${ai.rounds} rounds of tool calls; allow more with turns(n)")
+        }
+        msg["tool_calls"].walk(c) {
+            messages[] = call(ai, c)
+        }
+    }
+    return null
+}
+
+// call runs the tool a tool call names, and gives its tool message
+fn call(ai: client, c: json): json {
+    id: str = convert(c["id"])
+    name: str = convert(c["function"]["name"])
+    found: ?tool = nil
+    ai.tools.walk(t) {
+        if t.name == name {
+            found = t
+        }
+    }
+    if found == nil {
+        return {"role": "tool", "tool_call_id": id, "content": "error: no tool is named ${name}"}
+    }
+    out: str = ""
+    err: error = nil
+    try err {
+        args: str = convert(c["function"]["arguments"])
+        input: json = {}
+        if args.trim() != "" {
+            input = convert(args)
+        }
+        input = llm.local(unnull(input, found.input), found.input, found.input)
+        if !ai.gate(name, input) {
+            throw error(FAILED, "the user declined this call")
+        }
+        out = found.run(input)
+    }
+    if err != nil {
+        return {"role": "tool", "tool_call_id": id, "content": "error: ${err.message}"}
+    }
+    return {"role": "tool", "tool_call_id": id, "content": out}
+}
+
+fn tooldefs(ai: client): json {
+    defs: json = []
+    ai.tools.walk(t) {
+        f: json = {"name": t.name, "description": t.about}
+        if t.checked {
+            f["parameters"] = t.strict
+            f["strict"] = true
+        } else {
+            f["parameters"] = t.input
+        }
+        defs[] = {"type": "function", "function": f}
+    }
+    return defs
+}
+
+// ---- requests ----
+
+// send makes one request, streaming: {"message", "finish", "refusal"}
+fn send(ai: client, messages: json, format: json, live: bool, part: fn(str)): json {
+    body: json = {"model": ai.id, "messages": messages, "stream": true, "stream_options": {"include_usage": true}}
+    if ai.max > 0 {
+        if ai.base.contains("api.openai.com") {
+            body["max_completion_tokens"] = ai.max
+        } else {
+            body["max_tokens"] = ai.max
+        }
+    }
+    if ai.level != "" {
+        body["reasoning_effort"] = ai.level
+    }
+    if format.kind() != "null" {
+        body["response_format"] = format
+    }
+    if len(ai.tools) > 0 {
+        body["tools"] = tooldefs(ai)
+    }
+    tries: int = 0
+    while true {
+        req: http = request(ai, "/chat/completions")
+        req.json(body)
+        feed: http.feed = req.events("POST")
+        if feed.status == 200 {
+            got: json = null
+            again: bool = false
+            err: error = nil
+            try err {
+                got = gather(ai, feed, live, part)
+            }
+            if err != nil {
+                if err.code == LIMIT && tries < RETRIES {
+                    again = true
+                } else {
+                    throw err
+                }
+            }
+            if !again {
+                return got
+            }
+        } else if !retry(feed.status, feed.headers, feed.body, tries) {
+            fail(feed.status, feed.body)
+        }
+        tries = tries + 1
+        pause(feed.headers, tries)
+    }
+    return null
+}
+
+fn get(ai: client, path: str): http.response {
+    tries: int = 0
+    while true {
+        res: http.response = request(ai, path).get()
+        if res.status == 200 {
+            return res
+        }
+        if !retry(res.status, res.headers, res.body, tries) {
+            fail(res.status, res.body)
+        }
+        tries = tries + 1
+        pause(res.headers, tries)
+    }
+    return http(ai.base).get()
+}
+
+fn request(ai: client, path: str): http {
+    req: http = http("${ai.base}${path}")
+    if ai.key != "" {
+        req.header("authorization", "Bearer ${ai.key}")
+    }
+    req.timeout(600)
+    return req
+}
+
+// retry says whether a failed request is tried again: a rate limit
+// (not a used-up quota) or a server error
+fn retry(status: int, headers: {str: str}, body: str, tries: int): bool {
+    if tries >= RETRIES {
+        return false
+    }
+    if status == 429 {
+        return !body.contains("insufficient_quota")
+    }
+    return status == 500 || status == 502 || status == 503
+}
+
+// pause waits before trying again: what retry-after says, else 1, 2, 4
+// seconds (at most 60)
+fn pause(headers: {str: str}, tries: int) {
+    secs: float = 1.0
+    (2..tries).walk(i) {
+        secs = secs * 2.0
+    }
+    if has(headers, "retry-after") {
+        err: error = nil
+        try err {
+            s: float = convert(headers["retry-after"])
+            secs = s
+        }
+    }
+    if secs > 60.0 {
+        secs = 60.0
+    }
+    wait(secs)
+}
+
+// fail raises the error an answer that isn't 200 means
+fn fail(status: int, body: str) {
+    message: str = body.trim()
+    err: error = nil
+    try err {
+        j: json = convert(body)
+        if j["error"] is str {
+            said: str = convert(j["error"])
+            message = said
+        } else {
+            said: str = convert(j["error"]["message"])
+            message = said
+        }
+    }
+    if status == 401 || status == 403 {
+        throw error(AUTH, "openai: ${status}: ${message}")
+    }
+    if status == 429 {
+        throw error(LIMIT, "openai: ${status}: ${message}")
+    }
+    throw error(FAILED, "openai: ${status}: ${message}")
+}
+
+// gather reads the chunks of a streamed answer and puts its message together
+fn gather(ai: client, feed: http.feed, live: bool, part: fn(str)): json {
+    texts: [str] = []
+    refusal: [str] = []
+    finish: str = ""
+    calls: [json] = []          // the tool calls, by their index
+    args: [[str]] = []          // the pieces of their arguments
+    seen: bool = false
+    while true {
+        e: ?http.event = feed.next()
+        if e == nil {
+            stop
+        }
+        if e.data.trim() == "[DONE]" {
+            stop
+        }
+        if e.data.trim() == "" {
+            skip
+        }
+        data: json = null
+        bad: error = nil
+        try bad {
+            data = convert(e.data)
+        }
+        if bad != nil {
+            throw error(FAILED, "openai: the server sent what isn't JSON: ${e.data}")
+        }
+        seen = true
+        if has(data, "error") {
+            said: str = "${data["error"]}"
+            if data["error"] is {str: json} && has(data["error"], "message") {
+                m: str = convert(data["error"]["message"])
+                said = m
+            }
+            if said.contains("rate limit") || said.contains("overloaded") {
+                throw error(LIMIT, "openai: ${said}")
+            }
+            throw error(FAILED, "openai: ${said}")
+        }
+        if has(data, "usage") && data["usage"] is {str: json} {
+            u: json = data["usage"]
+            ai.used.input = ai.used.input + num(u, "prompt_tokens")
+            ai.used.output = ai.used.output + num(u, "completion_tokens")
+            if has(u, "prompt_tokens_details") && u["prompt_tokens_details"] is {str: json} {
+                ai.used.read = ai.used.read + num(u["prompt_tokens_details"], "cached_tokens")
+            }
+        }
+        if !has(data, "choices") || !(data["choices"] is [json]) || len(data["choices"]) == 0 {
+            skip
+        }
+        ch: json = data["choices"][0]
+        if has(ch, "finish_reason") && ch["finish_reason"] is str {
+            f: str = convert(ch["finish_reason"])
+            finish = f
+        }
+        if !has(ch, "delta") || !(ch["delta"] is {str: json}) {
+            skip
+        }
+        d: json = ch["delta"]
+        if has(d, "content") && d["content"] is str {
+            t: str = convert(d["content"])
+            if t != "" {
+                texts[] = t
+                if live {
+                    part(t)
+                }
+            }
+        }
+        if has(d, "refusal") && d["refusal"] is str {
+            t: str = convert(d["refusal"])
+            refusal[] = t
+        }
+        if has(d, "tool_calls") && d["tool_calls"] is [json] {
+            d["tool_calls"].walk(tc) {
+                i: int = len(calls)
+                if has(tc, "index") && tc["index"] is int {
+                    k: int = convert(tc["index"])
+                    i = k
+                }
+                while len(calls) <= i {
+                    calls[] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                    args[] = []
+                }
+                if has(tc, "id") && tc["id"] is str {
+                    calls[i]["id"] = tc["id"]
+                }
+                if has(tc, "function") && tc["function"] is {str: json} {
+                    fn2: json = tc["function"]
+                    if has(fn2, "name") && fn2["name"] is str {
+                        n: str = convert(fn2["name"])
+                        old: str = convert(calls[i]["function"]["name"])
+                        calls[i]["function"]["name"] = "${old}${n}"
+                    }
+                    if has(fn2, "arguments") && fn2["arguments"] is str {
+                        a: str = convert(fn2["arguments"])
+                        args[i][] = a
+                    }
+                }
+            }
+        }
+    }
+    if !seen {
+        throw error(FAILED, "openai: the stream ended before an answer")
+    }
+    msg: json = {"role": "assistant", "content": texts.join("")}
+    if len(calls) > 0 {
+        list: json = []
+        (0..len(calls) - 1).walk(i) {
+            c: json = calls[i]
+            if "${c["id"]}" == "" {
+                c["id"] = "call_${i}"
+            }
+            c["function"]["arguments"] = args[i].join("")
+            list[] = c
+        }
+        msg["tool_calls"] = list
+        if finish == "" || finish == "stop" {
+            finish = "tool_calls"
+        }
+    }
+    return {"message": msg, "finish": finish, "refusal": refusal.join("")}
+}
+
+fn num(j: json, key: str): int {
+    if has(j, key) && j[key] is int {
+        n: int = convert(j[key])
+        return n
+    }
+    return 0
+}
+
+// ---- schemas ----
+
+// openstrict makes a schema fit OpenAI's strict mode: every object's
+// properties all required (one that wasn't may be null) and no others
+fn openstrict(s: json): json {
+    if s.kind() == "null" {
+        return s
+    }
+    if s.kind() == "array" {
+        out: json = []
+        s.walk(v) {
+            out[] = openstrict(v)
+        }
+        return out
+    }
+    if s.kind() != "object" {
+        return s
+    }
+    out: json = {}
+    s.walk(k, v) {
+        if k == "properties" {
+            props: json = {}
+            v.walk(name, p) {
+                props[name] = openstrict(p)
+            }
+            out[k] = props
+        } else if k == "items" || k == "anyOf" || k == "additionalProperties" || k == "$defs" {
+            out[k] = openstrict(v)
+        } else {
+            out[k] = v
+        }
+    }
+    if has(out, "properties") {
+        need: [str] = []
+        if has(out, "required") {
+            out["required"].walk(r) {
+                name: str = convert(r)
+                need[] = name
+            }
+        }
+        all: json = []
+        out["properties"].walk(name, p) {
+            all[] = name
+            if !need.has(name) && !nullable(p) {
+                either: json = {"anyOf": [p, {"type": "null"}]}
+                if has(p, "description") {
+                    either["description"] = p["description"]
+                }
+                out["properties"][name] = either
+            }
+        }
+        out["required"] = all
+        out["additionalProperties"] = false
+    }
+    return out
+}
+
+// nullable says a schema takes null already
+fn nullable(p: json): bool {
+    if has(p, "anyOf") {
+        found: bool = false
+        p["anyOf"].walk(alt) {
+            if alt.kind() == "object" && has(alt, "type") && alt["type"] is str && "${alt["type"]}" == "null" {
+                found = true
+            }
+        }
+        return found
+    }
+    return has(p, "type") && p["type"] is str && "${p["type"]}" == "null"
+}
+
+// unnull leaves out the nulls of the fields the schema doesn't require
+// (strict mode asked for them), so convert gives them their defaults
+fn unnull(data: json, s: json): json {
+    if data.kind() != "object" || s.kind() != "object" || !has(s, "properties") {
+        if data.kind() == "array" && s.kind() == "object" && has(s, "items") {
+            out: json = []
+            data.walk(v) {
+                out[] = unnull(v, s["items"])
+            }
+            return out
+        }
+        return data
+    }
+    need: [str] = []
+    if has(s, "required") {
+        s["required"].walk(r) {
+            name: str = convert(r)
+            need[] = name
+        }
+    }
+    out: json = {}
+    data.walk(k, v) {
+        if v.kind() != "null" || need.has(k) {
+            if has(s["properties"], k) {
+                out[k] = unnull(v, s["properties"][k])
+            } else {
+                out[k] = v
+            }
+        }
+    }
+    return out
+}

@@ -1,0 +1,2163 @@
+// json: SQLite's JSON functions (json.c of SQLite 3.45). JSON text is
+// parsed as SQLite parses it (JSON5 too) into nodes of SQLite's JSONB
+// types, which keep numbers and strings as written; nodes are written back
+// as SQLite writes them, so json() gives the same text, to the byte. A
+// BLOB that is JSONB is read as JSONB; JSONB isn't written (jsonb_*).
+
+import "record"
+import "eval"
+import "format"
+
+// the types of nodes: JSONB's
+pub lock J_NULL: int = 0
+pub lock J_TRUE: int = 1
+pub lock J_FALSE: int = 2
+pub lock J_INT: int = 3
+pub lock J_INT5: int = 4     // 0x hexadecimal
+pub lock J_FLOAT: int = 5
+pub lock J_FLOAT5: int = 6   // .5, 5., +5
+pub lock J_TEXT: int = 7     // no escapes
+pub lock J_TEXTJ: int = 8    // JSON escapes
+pub lock J_TEXT5: int = 9    // JSON5 escapes
+pub lock J_TEXTRAW: int = 10 // SQL text, escaped when written
+pub lock J_ARRAY: int = 11
+pub lock J_OBJECT: int = 12
+
+// node is a JSON value: its type, its text (numbers, strings, labels; as
+// written), its elements (an object's: label, value, label, value, ...)
+pub obj node {
+    t: int = 0
+    s: str = ""
+    kids: [node] = []
+    hs: int = 0      // its header's size in JSONB (0: the smallest)
+}
+
+fn typename(t: int): str {
+    return ["null", "true", "false", "integer", "integer", "real", "real", "text", "text", "text", "text", "array", "object"][t]
+}
+
+fn copy(n: node): node {
+    return node { t: n.t, s: n.s, kids: n.kids.map(fn(k: node): node => copy(k)), hs: n.hs }
+}
+
+// ---- reading text ----
+
+obj parser {
+    b: [byte] = []
+    err: int = 0       // where an error is
+    nonstd: bool = false
+    depth: int = 0
+}
+
+fn at(b: [byte], i: int): int {
+    if i < len(b) {
+        x: int = convert(b[i])
+        return x
+    }
+    return 0
+}
+
+fn isdigit(c: int): bool {
+    return c >= 48 && c <= 57
+}
+
+fn isxdigit(c: int): bool {
+    return isdigit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+fn isalpha(c: int): bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+fn isalnum(c: int): bool {
+    return isalpha(c) || isdigit(c)
+}
+
+fn isspace(c: int): bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+// id1, id2: sqlite3JsonId1/2 (letters, _, $, UTF-8; and digits)
+fn id1(c: int): bool {
+    return isalpha(c) || c == 95 || c == 36 || c >= 128
+}
+
+fn id2(c: int): bool {
+    return id1(c) || isdigit(c)
+}
+
+// ok: a byte a string can hold as it is (jsonIsOk)
+fn ok(c: int): bool {
+    return c >= 32 && c != 34 && c != 39 && c != 92
+}
+
+fn hex4(b: [byte], i: int): bool {
+    return isxdigit(at(b, i)) && isxdigit(at(b, i + 1)) && isxdigit(at(b, i + 2)) && isxdigit(at(b, i + 3))
+}
+
+fn slice(b: [byte], from: int, to: int): str {
+    s: str = convert(b.part(from, to))
+    return s
+}
+
+// ws5 is how many bytes of JSON5 white space and comments are at i
+fn ws5(b: [byte], i: int): int {
+    n: int = 0
+    while true {
+        c: int = at(b, i + n)
+        if c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 {
+            n = n + 1
+        } else if c == 47 {
+            if at(b, i + n + 1) == 42 && at(b, i + n + 2) != 0 {
+                j: int = i + n + 3
+                done: bool = false
+                while !(at(b, j) == 47 && at(b, j - 1) == 42) {
+                    if at(b, j) == 0 {
+                        done = true
+                        stop
+                    }
+                    j = j + 1
+                }
+                if done {
+                    return n
+                }
+                n = j + 1 - i
+            } else if at(b, i + n + 1) == 47 {
+                j: int = i + n + 2
+                while at(b, j) != 0 {
+                    x: int = at(b, j)
+                    if x == 10 || x == 13 {
+                        stop
+                    }
+                    if x == 0xe2 && at(b, j + 1) == 0x80 && (at(b, j + 2) == 0xa8 || at(b, j + 2) == 0xa9) {
+                        j = j + 2
+                        stop
+                    }
+                    j = j + 1
+                }
+                n = j - i
+                if at(b, i + n) != 0 {
+                    n = n + 1
+                }
+            } else {
+                return n
+            }
+        } else if c == 0xc2 {
+            if at(b, i + n + 1) != 0xa0 {
+                return n
+            }
+            n = n + 2
+        } else if c == 0xe1 {
+            if at(b, i + n + 1) != 0x9a || at(b, i + n + 2) != 0x80 {
+                return n
+            }
+            n = n + 3
+        } else if c == 0xe2 {
+            c1: int = at(b, i + n + 1)
+            c2: int = at(b, i + n + 2)
+            if c1 == 0x80 {
+                if c2 < 0x80 {
+                    return n
+                }
+                if c2 <= 0x8a || c2 == 0xa8 || c2 == 0xa9 || c2 == 0xaf {
+                    n = n + 3
+                } else {
+                    return n
+                }
+            } else if c1 == 0x81 && c2 == 0x9f {
+                n = n + 3
+            } else {
+                return n
+            }
+        } else if c == 0xe3 {
+            if at(b, i + n + 1) != 0x80 || at(b, i + n + 2) != 0x80 {
+                return n
+            }
+            n = n + 3
+        } else if c == 0xef {
+            if at(b, i + n + 1) != 0xbb || at(b, i + n + 2) != 0xbf {
+                return n
+            }
+            n = n + 3
+        } else {
+            return n
+        }
+    }
+    return n
+}
+
+// lowers is text of the bytes at i, in lower case (ASCII), n of them
+fn lowers(b: [byte], i: int, n: int): str {
+    if i + n > len(b) {
+        return ""
+    }
+    return slice(b, i, i + n).lower()
+}
+
+// value parses the JSON value at i, adding its node to out: the index
+// after it, or -1 (an error), -2 '}', -3 ']', -4 ',', -5 ':', 0 the end
+fn value(p: parser, i: int, out: [node]): int {
+    b: [byte] = p.b
+    while true {
+        c: int = at(b, i)
+        if c == 123 || c == 91 { // { [
+            isobj: bool = c == 123
+            n: node = node { t: J_ARRAY }
+            if isobj {
+                n.t = J_OBJECT
+            }
+            p.depth = p.depth + 1
+            if p.depth > 1000 {
+                p.err = i
+                return -1
+            }
+            j: int = i + 1
+            while true {
+                if isobj {
+                    x: int = value(p, j, n.kids)
+                    if x <= 0 {
+                        if x == -2 {
+                            j = p.err
+                            if len(n.kids) > 0 {
+                                p.nonstd = true
+                            }
+                            stop
+                        }
+                        j = j + ws5(b, j)
+                        if id1(at(b, j)) || (at(b, j) == 92 && at(b, j + 1) == 117 && hex4(b, j + 2)) {
+                            op: int = J_TEXT
+                            if at(b, j) == 92 {
+                                op = J_TEXTJ
+                            }
+                            k: int = j + 1
+                            while (id2(at(b, k)) && ws5(b, k) == 0) || (at(b, k) == 92 && at(b, k + 1) == 117 && hex4(b, k + 2)) {
+                                if at(b, k) == 92 {
+                                    op = J_TEXTJ
+                                }
+                                k = k + 1
+                            }
+                            n.kids[] = node { t: op, s: slice(b, j, k) }
+                            p.nonstd = true
+                            x = k
+                        } else {
+                            if x != -1 {
+                                p.err = j
+                            }
+                            return -1
+                        }
+                    }
+                    lt: int = n.kids[len(n.kids) - 1].t
+                    if lt < J_TEXT || lt > J_TEXTRAW {
+                        p.err = j
+                        return -1
+                    }
+                    j = x
+                    if at(b, j) == 58 { // :
+                        j = j + 1
+                    } else {
+                        colon: bool = false
+                        if isspace(at(b, j)) {
+                            j = j + 1
+                            while isspace(at(b, j)) {
+                                j = j + 1
+                            }
+                            if at(b, j) == 58 {
+                                j = j + 1
+                                colon = true
+                            }
+                        }
+                        if !colon {
+                            x = value(p, j, n.kids)
+                            if x != -5 {
+                                if x != -1 {
+                                    p.err = j
+                                }
+                                return -1
+                            }
+                            j = p.err + 1
+                        }
+                    }
+                    x = value(p, j, n.kids)
+                    if x <= 0 {
+                        if x != -1 {
+                            p.err = j
+                        }
+                        return -1
+                    }
+                    j = x
+                } else {
+                    x: int = value(p, j, n.kids)
+                    if x <= 0 {
+                        if x == -3 {
+                            j = p.err
+                            if len(n.kids) > 0 {
+                                p.nonstd = true
+                            }
+                            stop
+                        }
+                        if x != -1 {
+                            p.err = j
+                        }
+                        return -1
+                    }
+                    j = x
+                }
+                close: int = 93
+                if isobj {
+                    close = 125
+                }
+                if at(b, j) == 44 {
+                    j = j + 1
+                    skip
+                }
+                if at(b, j) == close {
+                    stop
+                }
+                if isspace(at(b, j)) {
+                    j = j + 1
+                    while isspace(at(b, j)) {
+                        j = j + 1
+                    }
+                    if at(b, j) == 44 {
+                        j = j + 1
+                        skip
+                    }
+                    if at(b, j) == close {
+                        stop
+                    }
+                }
+                x2: int = value(p, j, [])
+                if x2 == -4 {
+                    j = p.err + 1
+                    skip
+                }
+                if (isobj && x2 == -2) || (!isobj && x2 == -3) {
+                    j = p.err
+                    stop
+                }
+                p.err = j
+                return -1
+            }
+            p.depth = p.depth - 1
+            out[] = n
+            return j + 1
+        }
+        if c == 39 || c == 34 { // ' "
+            op: int = J_TEXT
+            if c == 39 {
+                p.nonstd = true
+            }
+            j: int = i + 1
+            while true {
+                d: int = at(b, j)
+                if j >= len(b) {
+                    p.err = j
+                    return -1
+                }
+                if d == c {
+                    stop
+                }
+                if d == 92 {
+                    j = j + 1
+                    e: int = at(b, j)
+                    if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 || (e == 117 && hex4(b, j + 1)) {
+                        if op == J_TEXT {
+                            op = J_TEXTJ
+                        }
+                    } else if e == 39 || e == 48 || e == 118 || e == 10 || (e == 0xe2 && at(b, j + 1) == 0x80 && (at(b, j + 2) == 0xa8 || at(b, j + 2) == 0xa9)) || (e == 120 && isxdigit(at(b, j + 1)) && isxdigit(at(b, j + 2))) {
+                        op = J_TEXT5
+                        p.nonstd = true
+                    } else if e == 13 {
+                        if at(b, j + 1) == 10 {
+                            j = j + 1
+                        }
+                        op = J_TEXT5
+                        p.nonstd = true
+                    } else {
+                        p.err = j
+                        return -1
+                    }
+                } else if d <= 0x1f {
+                    p.err = j
+                    return -1
+                } else if d == 34 {
+                    op = J_TEXT5
+                }
+                j = j + 1
+            }
+            out[] = node { t: op, s: slice(b, i + 1, j) }
+            return j + 1
+        }
+        if c == 116 { // true
+            if lowers(b, i, 4) == "true" && slice(b, i, i + 4) == "true" && !isalnum(at(b, i + 4)) {
+                out[] = node { t: J_TRUE }
+                return i + 4
+            }
+            p.err = i
+            return -1
+        }
+        if c == 102 { // false
+            if i + 5 <= len(b) && slice(b, i, i + 5) == "false" && !isalnum(at(b, i + 5)) {
+                out[] = node { t: J_FALSE }
+                return i + 5
+            }
+            p.err = i
+            return -1
+        }
+        if c == 43 || c == 46 || c == 45 || isdigit(c) { // + . - digits
+            return number(p, i, out)
+        }
+        if c == 125 {
+            p.err = i
+            return -2
+        }
+        if c == 93 {
+            p.err = i
+            return -3
+        }
+        if c == 44 {
+            p.err = i
+            return -4
+        }
+        if c == 58 {
+            p.err = i
+            return -5
+        }
+        if c == 0 && i >= len(b) {
+            return 0
+        }
+        if c == 9 || c == 10 || c == 13 || c == 32 {
+            i = i + 1
+            while isspace(at(b, i)) {
+                i = i + 1
+            }
+            skip
+        }
+        if c == 11 || c == 12 || c == 47 || c == 0xc2 || c == 0xe1 || c == 0xe2 || c == 0xe3 || c == 0xef {
+            k: int = ws5(b, i)
+            if k > 0 {
+                i = i + k
+                p.nonstd = true
+                skip
+            }
+            p.err = i
+            return -1
+        }
+        if c == 110 && i + 4 <= len(b) && slice(b, i, i + 4) == "null" && !isalnum(at(b, i + 4)) {
+            out[] = node { t: J_NULL }
+            return i + 4
+        }
+        // NaN, Infinity
+        names: [str] = ["inf", "infinity", "nan", "qnan", "snan"]
+        k: int = 0
+        while k < 5 {
+            w: str = names[k]
+            nn: int = len(w)
+            if lowers(b, i, nn) == w && !isalnum(at(b, i + nn)) {
+                if k < 2 {
+                    out[] = node { t: J_FLOAT, s: "9e999" }
+                } else {
+                    out[] = node { t: J_NULL }
+                }
+                p.nonstd = true
+                return i + nn
+            }
+            k = k + 1
+        }
+        p.err = i
+        return -1
+    }
+    return -1
+}
+
+// number parses a number at i
+fn number(p: parser, i: int, out: [node]): int {
+    b: [byte] = p.b
+    c: int = at(b, i)
+    t: int = 0 // 1: JSON5, 2: a float
+    j: int = i
+    seenE: bool = false
+    if c == 43 {
+        p.nonstd = true
+    }
+    if c == 46 { // .5
+        if !isdigit(at(b, i + 1)) {
+            p.err = i
+            return -1
+        }
+        p.nonstd = true
+        t = 3
+    } else if c <= 48 { // 0, -, +
+        if c == 48 {
+            if (at(b, i + 1) == 120 || at(b, i + 1) == 88) && isxdigit(at(b, i + 2)) {
+                p.nonstd = true
+                t = 1
+                j = i + 3
+                while isxdigit(at(b, j)) {
+                    j = j + 1
+                }
+                return finish(b, i, j, t, out)
+            } else if isdigit(at(b, i + 1)) {
+                p.err = i + 1
+                return -1
+            }
+        } else {
+            if !isdigit(at(b, i + 1)) {
+                c1: int = at(b, i + 1)
+                if (c1 == 73 || c1 == 105) && lowers(b, i + 1, 3) == "inf" {
+                    p.nonstd = true
+                    if c == 45 {
+                        out[] = node { t: J_FLOAT, s: "-9e999" }
+                    } else {
+                        out[] = node { t: J_FLOAT, s: "9e999" }
+                    }
+                    if lowers(b, i + 4, 5) == "inity" {
+                        return i + 9
+                    }
+                    return i + 4
+                }
+                if c1 == 46 {
+                    p.nonstd = true
+                    t = t | 1
+                } else {
+                    p.err = i
+                    return -1
+                }
+            } else if at(b, i + 1) == 48 {
+                if isdigit(at(b, i + 2)) {
+                    p.err = i + 1
+                    return -1
+                } else if (at(b, i + 2) == 120 || at(b, i + 2) == 88) && isxdigit(at(b, i + 3)) {
+                    p.nonstd = true
+                    t = t | 1
+                    j = i + 4
+                    while isxdigit(at(b, j)) {
+                        j = j + 1
+                    }
+                    return finish(b, i, j, t, out)
+                }
+            }
+        }
+    }
+    j = i + 1
+    while true {
+        d: int = at(b, j)
+        if isdigit(d) {
+            j = j + 1
+            skip
+        }
+        if d == 46 {
+            if (t & 2) != 0 {
+                p.err = j
+                return -1
+            }
+            t = t | 2
+            j = j + 1
+            skip
+        }
+        if d == 101 || d == 69 {
+            if at(b, j - 1) < 48 {
+                if at(b, j - 1) == 46 && j - 2 >= i && isdigit(at(b, j - 2)) {
+                    p.nonstd = true
+                    t = t | 1
+                } else {
+                    p.err = j
+                    return -1
+                }
+            }
+            if seenE {
+                p.err = j
+                return -1
+            }
+            t = t | 2
+            seenE = true
+            e: int = at(b, j + 1)
+            if e == 43 || e == 45 {
+                j = j + 1
+                e = at(b, j + 1)
+            }
+            if e < 48 || e > 57 {
+                p.err = j
+                return -1
+            }
+            j = j + 1
+            skip
+        }
+        stop
+    }
+    if at(b, j - 1) < 48 {
+        if at(b, j - 1) == 46 && j - 2 >= i && isdigit(at(b, j - 2)) {
+            p.nonstd = true
+            t = t | 1
+        } else {
+            p.err = j
+            return -1
+        }
+    }
+    return finish(b, i, j, t, out)
+}
+
+fn finish(b: [byte], i: int, j: int, t: int, out: [node]): int {
+    from: int = i
+    if at(b, i) == 43 {
+        from = i + 1
+    }
+    out[] = node { t: J_INT + t, s: slice(b, from, j) }
+    return j
+}
+
+// parsed is text as JSON: the node, or nil (p.err: where it is wrong)
+fn parsetext(p: parser): ?node {
+    out: [node] = []
+    i: int = value(p, 0, out)
+    if i > 0 {
+        while isspace(at(p.b, i)) {
+            i = i + 1
+        }
+        if i < len(p.b) {
+            i = i + ws5(p.b, i)
+            if i < len(p.b) {
+                p.err = i
+                return nil
+            }
+            p.nonstd = true
+        }
+        return out[0]
+    }
+    return nil
+}
+
+// ---- JSONB ----
+
+// isjsonb: a BLOB looks like JSONB (jsonFuncArgMightBeBinary)
+fn isjsonb(b: [byte]): bool {
+    if len(b) < 1 {
+        return false
+    }
+    x: int = convert(b[0])
+    if (x & 15) > J_OBJECT {
+        return false
+    }
+    h: [int] = header(b, 0)
+    if h[0] == 0 {
+        return false
+    }
+    if h[0] + h[1] != len(b) {
+        return false
+    }
+    if (x & 15) <= J_FALSE && h[1] > 0 {
+        return false
+    }
+    return true
+}
+
+// header is a JSONB node's header size and payload size ([0, 0]: wrong)
+fn header(b: [byte], i: int): [int] {
+    x: int = at(b, i) >> 4
+    sz: int = 0
+    n: int = 0
+    if x <= 11 {
+        sz = x
+        n = 1
+    } else if x == 12 {
+        if i + 1 >= len(b) {
+            return [0, 0]
+        }
+        sz = at(b, i + 1)
+        n = 2
+    } else if x == 13 {
+        if i + 2 >= len(b) {
+            return [0, 0]
+        }
+        sz = (at(b, i + 1) << 8) + at(b, i + 2)
+        n = 3
+    } else if x == 14 {
+        if i + 4 >= len(b) {
+            return [0, 0]
+        }
+        sz = (at(b, i + 1) << 24) + (at(b, i + 2) << 16) + (at(b, i + 3) << 8) + at(b, i + 4)
+        n = 5
+    } else {
+        if i + 8 >= len(b) || at(b, i + 1) != 0 || at(b, i + 2) != 0 || at(b, i + 3) != 0 || at(b, i + 4) != 0 {
+            return [0, 0]
+        }
+        sz = (at(b, i + 5) << 24) + (at(b, i + 6) << 16) + (at(b, i + 7) << 8) + at(b, i + 8)
+        n = 9
+    }
+    if i + sz + n > len(b) {
+        return [0, 0]
+    }
+    return [n, sz]
+}
+
+// decode reads the JSONB node at i: nil if it is malformed
+fn decode(b: [byte], i: int): ?node {
+    h: [int] = header(b, i)
+    if h[0] == 0 {
+        return nil
+    }
+    t: int = at(b, i) & 15
+    if t > J_OBJECT {
+        return nil
+    }
+    n: node = node { t: t, hs: h[0] }
+    from: int = i + h[0]
+    to: int = from + h[1]
+    if t == J_ARRAY || t == J_OBJECT {
+        j: int = from
+        while j < to {
+            k: ?node = decode(b, j)
+            if k == nil {
+                return nil
+            }
+            kn: node = k
+            n.kids[] = kn
+            j = j + size(kn)
+        }
+        if j != to {
+            return nil
+        }
+        if t == J_OBJECT && len(n.kids) % 2 != 0 {
+            return nil
+        }
+    } else {
+        if t <= J_FALSE && h[1] > 0 {
+            return nil
+        }
+        n.s = slice(b, from, to)
+    }
+    return n
+}
+
+// payload is a node's payload size in JSONB
+fn payload(n: node): int {
+    if n.t == J_ARRAY || n.t == J_OBJECT {
+        s: int = 0
+        n.kids.walk(k) {
+            s = s + size(k)
+        }
+        return s
+    }
+    return record.bytesize(n.s)
+}
+
+// size is a node's size in JSONB, header and payload
+fn size(n: node): int {
+    p: int = payload(n)
+    if n.hs > 0 {
+        return n.hs + p
+    }
+    if p <= 11 {
+        return 1 + p
+    }
+    if p <= 255 {
+        return 2 + p
+    }
+    if p <= 65535 {
+        return 3 + p
+    }
+    return 5 + p
+}
+
+// ---- writing text ----
+
+// quotes writes SQL text as a JSON string (jsonAppendString)
+fn quotes(s: str): str {
+    b: [byte] = convert(s)
+    out: buffer = buffer()
+    out.write(34)
+    hexd: str = "0123456789abcdef"
+    b.walk(x) {
+        c: int = convert(x)
+        if c == 34 || c == 92 {
+            out.write(92)
+            out.write(x)
+        } else if c == 39 || c >= 32 {
+            out.write(x)
+        } else if c == 8 {
+            out.write("\\b")
+        } else if c == 9 {
+            out.write("\\t")
+        } else if c == 10 {
+            out.write("\\n")
+        } else if c == 12 {
+            out.write("\\f")
+        } else if c == 13 {
+            out.write("\\r")
+        } else {
+            out.write("\\u00${hexd.part(c >> 4, (c >> 4) + 1)}${hexd.part(c & 15, (c & 15) + 1)}")
+        }
+    }
+    out.write(34)
+    r: str = convert(out)
+    return r
+}
+
+// text writes a node as JSON text (jsonTranslateBlobToText)
+pub fn text(n: node): str {
+    out: [str] = []
+    write(n, out)
+    return out.join("")
+}
+
+fn write(n: node, out: [str]) {
+    t: int = n.t
+    if t == J_NULL {
+        out[] = "null"
+    } else if t == J_TRUE {
+        out[] = "true"
+    } else if t == J_FALSE {
+        out[] = "false"
+    } else if t == J_INT || t == J_FLOAT {
+        out[] = n.s
+    } else if t == J_INT5 {
+        b: [byte] = convert(n.s)
+        k: int = 2
+        if at(b, 0) == 45 {
+            out[] = "-"
+            k = 3
+        } else if at(b, 0) == 43 {
+            k = 3
+        }
+        u: int = 0
+        over: bool = false
+        while k < len(b) {
+            c: int = at(b, k)
+            if ((u >> 60) & 15) != 0 {
+                over = true
+            } else {
+                d: int = c - 48
+                if c >= 97 {
+                    d = c - 87
+                } else if c >= 65 {
+                    d = c - 55
+                }
+                u = u * 16 + d
+            }
+            k = k + 1
+        }
+        if over {
+            out[] = "9.0e999"
+        } else {
+            out[] = format.printf("%llu", [record.integer(u)])
+        }
+    } else if t == J_FLOAT5 {
+        b: [byte] = convert(n.s)
+        k: int = 0
+        if at(b, 0) == 45 {
+            out[] = "-"
+            k = 1
+        }
+        if at(b, k) == 46 {
+            out[] = "0"
+        }
+        while k < len(b) {
+            out[] = slice(b, k, k + 1)
+            if at(b, k) == 46 && (k + 1 == len(b) || !isdigit(at(b, k + 1))) {
+                out[] = "0"
+            }
+            k = k + 1
+        }
+    } else if t == J_TEXT || t == J_TEXTJ {
+        out[] = "\""
+        out[] = n.s
+        out[] = "\""
+    } else if t == J_TEXT5 {
+        out[] = "\""
+        b: [byte] = convert(n.s)
+        k: int = 0
+        while k < len(b) {
+            c: int = at(b, k)
+            if c == 34 {
+                out[] = "\\\""
+                k = k + 1
+                skip
+            }
+            if c != 92 {
+                j: int = k
+                while j < len(b) && at(b, j) != 92 && at(b, j) != 34 {
+                    j = j + 1
+                }
+                out[] = slice(b, k, j)
+                k = j
+                skip
+            }
+            e: int = at(b, k + 1)
+            if e == 39 {
+                out[] = "'"
+            } else if e == 118 {
+                out[] = "\\u0009"
+            } else if e == 120 {
+                out[] = "\\u00"
+                out[] = slice(b, k + 2, k + 4)
+                k = k + 2
+            } else if e == 48 {
+                out[] = "\\u0000"
+            } else if e == 13 {
+                if at(b, k + 2) == 10 {
+                    k = k + 1
+                }
+            } else if e == 10 {
+            } else if e == 0xe2 {
+                k = k + 2
+            } else {
+                out[] = slice(b, k, k + 2)
+            }
+            k = k + 2
+        }
+        out[] = "\""
+    } else if t == J_TEXTRAW {
+        out[] = quotes(n.s)
+    } else if t == J_ARRAY {
+        out[] = "["
+        i: int = 0
+        while i < len(n.kids) {
+            if i > 0 {
+                out[] = ","
+            }
+            write(n.kids[i], out)
+            i = i + 1
+        }
+        out[] = "]"
+    } else {
+        out[] = "{"
+        i: int = 0
+        while i < len(n.kids) {
+            if i > 0 {
+                if i % 2 == 1 {
+                    out[] = ":"
+                } else {
+                    out[] = ","
+                }
+            }
+            write(n.kids[i], out)
+            i = i + 1
+        }
+        out[] = "}"
+    }
+}
+
+// ---- JSON and SQL values ----
+
+// jtext is a JSON text value (with SQLite's JSON subtype)
+fn jtext(s: str): record.value {
+    v: record.value = record.text(s)
+    v.sub = true
+    return v
+}
+
+// sqlvalue appends an SQL value to JSON text (jsonAppendSqlValue)
+fn sqlvalue(v: record.value): str {
+    if v.kind == record.NULL {
+        return "null"
+    }
+    if v.kind == record.REAL {
+        return format.printf("%!0.15g", [v])
+    }
+    if v.kind == record.INTEGER {
+        return "${v.i}"
+    }
+    if v.kind == record.TEXT {
+        if v.sub {
+            return v.s
+        }
+        return quotes(v.s)
+    }
+    b: [byte] = convert(v.s)
+    if isjsonb(b) {
+        n: ?node = decode(b, 0)
+        if n != nil {
+            return text(n)
+        }
+        db.fail("sqlite: malformed JSON")
+    }
+    db.fail("sqlite: JSON cannot hold BLOB values")
+    return ""
+}
+
+// argnode is an SQL value as a node to put in JSON (jsonFunctionArgToBlob)
+fn argnode(v: record.value): node {
+    if v.kind == record.BLOB {
+        b: [byte] = convert(v.s)
+        if isjsonb(b) {
+            n: ?node = decode(b, 0)
+            if n != nil {
+                return n
+            }
+            db.fail("sqlite: malformed JSON")
+        }
+        db.fail("sqlite: JSON cannot hold BLOB values")
+    }
+    if v.kind == record.TEXT {
+        if v.sub {
+            p: parser = parser { b: convert(v.s) }
+            n: ?node = parsetext(p)
+            if n == nil {
+                db.fail("sqlite: malformed JSON")
+            }
+            x: node = n ?? node {}
+            return x
+        }
+        return node { t: J_TEXTRAW, s: v.s }
+    }
+    if v.kind == record.REAL {
+        if v.f > 1.7976931348623157e308 {
+            return node { t: J_FLOAT, s: "9e999" }
+        }
+        if v.f < -1.7976931348623157e308 {
+            return node { t: J_FLOAT, s: "-9e999" }
+        }
+        return node { t: J_FLOAT, s: eval.realtext(v.f) }
+    }
+    if v.kind == record.INTEGER {
+        return node { t: J_INT, s: "${v.i}" }
+    }
+    return node { t: J_NULL }
+}
+
+// arg parses a function's JSON argument (jsonParseFuncArg): nil for NULL
+fn arg(v: record.value): ?node {
+    if v.kind == record.NULL {
+        return nil
+    }
+    if v.kind == record.BLOB {
+        b: [byte] = convert(v.s)
+        if isjsonb(b) {
+            n: ?node = decode(b, 0)
+            if n == nil {
+                db.fail("sqlite: malformed JSON")
+            }
+            return n
+        }
+    }
+    s: str = eval.text(v)
+    if s == "" {
+        db.fail("sqlite: malformed JSON")
+    }
+    p: parser = parser { b: convert(s) }
+    n: ?node = parsetext(p)
+    if n == nil {
+        db.fail("sqlite: malformed JSON")
+    }
+    return n
+}
+
+// sqlof is a node as an SQL value (jsonReturnFromBlob)
+fn sqlof(n: node): record.value {
+    t: int = n.t
+    if t == J_NULL {
+        return record.none()
+    }
+    if t == J_TRUE {
+        return record.integer(1)
+    }
+    if t == J_FALSE {
+        return record.integer(0)
+    }
+    if t == J_INT || t == J_INT5 {
+        s: str = n.s
+        neg: bool = false
+        if s.starts("-") {
+            neg = true
+            s = s.part(1, len(s))
+        }
+        r: [int] = dechex(s)
+        if r[0] == 0 {
+            if neg {
+                return record.integer(0 - r[1])
+            }
+            return record.integer(r[1])
+        }
+        if r[0] == 3 && neg {
+            return record.integer(-9223372036854775807 - 1)
+        }
+        if r[0] == 1 {
+            db.fail("sqlite: malformed JSON")
+        }
+        return todouble(n.s)
+    }
+    if t == J_FLOAT || t == J_FLOAT5 {
+        return todouble(n.s)
+    }
+    if t == J_TEXT || t == J_TEXTRAW {
+        return record.text(n.s)
+    }
+    if t == J_TEXTJ || t == J_TEXT5 {
+        return record.text(unescape(n.s))
+    }
+    return jtext(text(n))
+}
+
+fn todouble(s: str): record.value {
+    v: ?record.value = eval.numeric(s)
+    if v == nil {
+        db.fail("sqlite: malformed JSON")
+    }
+    x: record.value = v ?? record.none()
+    return record.real(eval.fnum(x))
+}
+
+// dechex is sqlite3DecOrHexToI64: [code, value]: 0 it fits, 1 not a
+// number, 2 too big, 3 exactly 9223372036854775808
+fn dechex(s: str): [int] {
+    b: [byte] = convert(s)
+    if at(b, 0) == 48 && (at(b, 1) == 120 || at(b, 1) == 88) {
+        i: int = 2
+        while at(b, i) == 48 {
+            i = i + 1
+        }
+        k: int = i
+        u: int = 0
+        while isxdigit(at(b, k)) {
+            c: int = at(b, k)
+            d: int = c - 48
+            if c >= 97 {
+                d = c - 87
+            } else if c >= 65 {
+                d = c - 55
+            }
+            u = u * 16 + d
+            k = k + 1
+        }
+        if k - i > 16 {
+            return [2, u]
+        }
+        if k < len(b) {
+            return [1, u]
+        }
+        return [0, u]
+    }
+    // decimal digits: at most 19, compared with 9223372036854775808
+    i: int = 0
+    while i < len(b) && isdigit(at(b, i)) {
+        i = i + 1
+    }
+    if i < len(b) || i == 0 {
+        return [1, 0]
+    }
+    digits: str = s
+    while digits.starts("0") && len(digits) > 1 {
+        digits = digits.part(1, len(digits))
+    }
+    if len(digits) > 19 || (len(digits) == 19 && digits > "9223372036854775808") {
+        return [2, 0]
+    }
+    if digits == "9223372036854775808" {
+        return [3, 0]
+    }
+    v: int = convert(digits)
+    return [0, v]
+}
+
+// unescape turns JSON (and JSON5) escapes into the characters
+fn unescape(s: str): str {
+    b: [byte] = convert(s)
+    out: buffer = buffer()
+    i: int = 0
+    while i < len(b) {
+        if at(b, i) != 92 {
+            out.write(b[i])
+            i = i + 1
+            skip
+        }
+        r: [int] = unesc(b, i)
+        v: int = r[1]
+        if v <= 0x7f {
+            out.write(v, 1)
+        } else if v <= 0x7ff {
+            out.write(0xc0 | (v >> 6), 1)
+            out.write(0x80 | (v & 0x3f), 1)
+        } else if v < 0x10000 {
+            out.write(0xe0 | (v >> 12), 1)
+            out.write(0x80 | ((v >> 6) & 0x3f), 1)
+            out.write(0x80 | (v & 0x3f), 1)
+        } else if v != 0x99999 {
+            out.write(0xf0 | (v >> 18), 1)
+            out.write(0x80 | ((v >> 12) & 0x3f), 1)
+            out.write(0x80 | ((v >> 6) & 0x3f), 1)
+            out.write(0x80 | (v & 0x3f), 1)
+        }
+        i = i + r[0]
+    }
+    x: str = convert(out)
+    return x
+}
+
+fn hexval(c: int): int {
+    if c >= 97 {
+        return c - 87
+    }
+    if c >= 65 {
+        return c - 55
+    }
+    return c - 48
+}
+
+fn hexint4(b: [byte], i: int): int {
+    return (hexval(at(b, i)) << 12) + (hexval(at(b, i + 1)) << 8) + (hexval(at(b, i + 2)) << 4) + hexval(at(b, i + 3))
+}
+
+// unesc is jsonUnescapeOneChar at i: [bytes it takes, the character]
+fn unesc(b: [byte], i: int): [int] {
+    n: int = len(b) - i
+    if n < 2 {
+        return [n, 0x99999]
+    }
+    c: int = at(b, i + 1)
+    if c == 117 { // u
+        if n < 6 {
+            return [n, 0x99999]
+        }
+        v: int = hexint4(b, i + 2)
+        if (v & 0xfc00) == 0xd800 && n >= 12 && at(b, i + 6) == 92 && at(b, i + 7) == 117 {
+            lo: int = hexint4(b, i + 8)
+            if (lo & 0xfc00) == 0xdc00 {
+                return [12, ((v & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000]
+            }
+        }
+        return [6, v]
+    }
+    if c == 98 {
+        return [2, 8]
+    }
+    if c == 102 {
+        return [2, 12]
+    }
+    if c == 110 {
+        return [2, 10]
+    }
+    if c == 114 {
+        return [2, 13]
+    }
+    if c == 116 {
+        return [2, 9]
+    }
+    if c == 118 {
+        return [2, 11]
+    }
+    if c == 48 {
+        return [2, 0]
+    }
+    if c == 39 || c == 34 || c == 47 || c == 92 {
+        return [2, c]
+    }
+    if c == 120 {
+        if n < 4 {
+            return [n, 0x99999]
+        }
+        return [4, (hexval(at(b, i + 2)) << 4) | hexval(at(b, i + 3))]
+    }
+    if c == 0xe2 || c == 13 || c == 10 {
+        skipn: int = bypass(b, i, n)
+        if skipn == 0 {
+            return [n, 0x99999]
+        }
+        if skipn == n {
+            return [n, 0]
+        }
+        if at(b, i + skipn) == 92 {
+            r: [int] = unesc(b, i + skipn)
+            return [skipn + r[0], r[1]]
+        }
+        r: [int] = utf8(b, i + skipn)
+        return [skipn + r[0], r[1]]
+    }
+    return [2, 0x99999]
+}
+
+// bypass is jsonBytesToBypass: escaped line breaks
+fn bypass(b: [byte], i: int, n: int): int {
+    k: int = 0
+    while k + 1 < n {
+        if at(b, i + k) != 92 {
+            return k
+        }
+        c: int = at(b, i + k + 1)
+        if c == 10 {
+            k = k + 2
+            skip
+        }
+        if c == 13 {
+            if k + 2 < n && at(b, i + k + 2) == 10 {
+                k = k + 3
+            } else {
+                k = k + 2
+            }
+            skip
+        }
+        if c == 0xe2 && k + 3 < n && at(b, i + k + 2) == 0x80 && (at(b, i + k + 3) == 0xa8 || at(b, i + k + 3) == 0xa9) {
+            k = k + 4
+            skip
+        }
+        stop
+    }
+    return k
+}
+
+// utf8 reads a UTF-8 character at i: [bytes, code]
+fn utf8(b: [byte], i: int): [int] {
+    c: int = at(b, i)
+    if c < 0xc0 {
+        return [1, c]
+    }
+    n: int = 1
+    v: int = c
+    if c < 0xe0 {
+        v = c & 0x1f
+    } else if c < 0xf0 {
+        v = c & 0x0f
+    } else {
+        v = c & 0x07
+    }
+    while i + n < len(b) && (at(b, i + n) & 0xc0) == 0x80 {
+        v = (v << 6) | (at(b, i + n) & 0x3f)
+        n = n + 1
+    }
+    return [n, v]
+}
+
+// samelabel compares a label of a path with a node's (jsonLabelCompare)
+fn samelabel(key: str, rawkey: bool, label: node): bool {
+    rawlabel: bool = label.t == J_TEXT || label.t == J_TEXTRAW
+    if rawkey && rawlabel {
+        return key == label.s
+    }
+    a: [byte] = convert(key)
+    b: [byte] = convert(label.s)
+    i: int = 0
+    j: int = 0
+    while true {
+        ca: int = 0
+        if i < len(a) {
+            if rawkey || at(a, i) != 92 {
+                r: [int] = utf8(a, i)
+                ca = r[1]
+                i = i + r[0]
+            } else {
+                r: [int] = unesc(a, i)
+                ca = r[1]
+                i = i + r[0]
+            }
+        }
+        cb: int = 0
+        if j < len(b) {
+            if rawlabel || at(b, j) != 92 {
+                r: [int] = utf8(b, j)
+                cb = r[1]
+                j = j + r[0]
+            } else {
+                r: [int] = unesc(b, j)
+                cb = r[1]
+                j = j + r[0]
+            }
+        }
+        if ca != cb {
+            return false
+        }
+        if ca == 0 && i >= len(a) && j >= len(b) {
+            return true
+        }
+    }
+    return false
+}
+
+// ---- paths ----
+
+pub lock FOUND: int = 0
+pub lock NOTFOUND: int = 1
+pub lock PATHERROR: int = 2
+pub lock ERROR: int = 3
+
+// look is a lookup's result: the node found, where it is (its container,
+// its place in it, -1 for the root), and for an object's value its label
+obj look {
+    code: int = 0
+    n: node = node {}
+    parent: ?node = nil
+    at: int = -1
+    off: int = 0     // where the node is in JSONB
+    loff: int = -1   // where its label is (an object's value)
+}
+
+// edits: 0 none, 1 delete, 2 replace, 3 insert, 4 set (from insert on,
+// missing keys are added)
+lock E_DEL: int = 1
+lock E_REPL: int = 2
+lock E_INS: int = 3
+lock E_SET: int = 4
+
+// lookup follows a path (without its $) from n (jsonLookupStep), making
+// an edit on the way
+fn lookup(n: node, path: [byte], i: int, parent: ?node, place: int, edit: int, ins: node, off: int, loff: int): look {
+    if i >= len(path) {
+        if edit == E_DEL && parent != nil {
+            pp: node = parent
+            if pp.t == J_OBJECT {
+                pp.kids = without(pp.kids, place - 1, 2)
+            } else {
+                pp.kids = without(pp.kids, place, 1)
+            }
+        } else if edit == E_REPL || edit == E_SET {
+            c: node = copy(ins)
+            n.t = c.t
+            n.s = c.s
+            n.kids = c.kids
+            n.hs = 0
+        }
+        return look { code: FOUND, n: n, parent: parent, at: place, off: off, loff: loff }
+    }
+    c: int = at(path, i)
+    if c == 46 { // .key or ."key"
+        j: int = i + 1
+        key: str = ""
+        rawkey: bool = true
+        if at(path, j) == 34 {
+            k: int = j + 1
+            while k < len(path) && at(path, k) != 34 {
+                k = k + 1
+            }
+            if k >= len(path) {
+                return look { code: PATHERROR }
+            }
+            key = slice(path, j + 1, k)
+            rawkey = !key.contains("\\")
+            j = k + 1
+        } else {
+            k: int = j
+            while k < len(path) && at(path, k) != 46 && at(path, k) != 91 {
+                k = k + 1
+            }
+            if k == j {
+                return look { code: PATHERROR }
+            }
+            key = slice(path, j, k)
+            j = k
+        }
+        if n.t != J_OBJECT {
+            return look { code: NOTFOUND }
+        }
+        k: int = 0
+        x: int = off + headsize(n)
+        while k + 1 < len(n.kids) {
+            if samelabel(key, rawkey, n.kids[k]) {
+                return lookup(n.kids[k + 1], path, j, n, k + 1, edit, ins, x + size(n.kids[k]), x)
+            }
+            x = x + size(n.kids[k]) + size(n.kids[k + 1])
+            k = k + 2
+        }
+        if edit >= E_INS {
+            sub: look = substructure(path, j, edit, ins)
+            if sub.code != FOUND {
+                return sub
+            }
+            lt: int = J_TEXTRAW
+            if !rawkey {
+                lt = J_TEXT5
+            }
+            n.kids[] = node { t: lt, s: key }
+            n.kids[] = sub.n
+            return look { code: FOUND, n: sub.n }
+        }
+        return look { code: NOTFOUND }
+    }
+    if c == 91 { // [N], [#], [#-N]
+        if n.t != J_ARRAY {
+            return look { code: NOTFOUND }
+        }
+        k: int = 0
+        j: int = i + 1
+        while isdigit(at(path, j)) {
+            k = k * 10 + at(path, j) - 48
+            j = j + 1
+        }
+        if j < i + 2 || at(path, j) != 93 {
+            if at(path, i + 1) == 35 { // #
+                k = len(n.kids)
+                j = i + 2
+                if at(path, i + 2) == 45 && isdigit(at(path, i + 3)) {
+                    nn: int = 0
+                    j = i + 3
+                    while isdigit(at(path, j)) {
+                        nn = nn * 10 + at(path, j) - 48
+                        j = j + 1
+                    }
+                    if nn > k {
+                        return look { code: NOTFOUND }
+                    }
+                    k = k - nn
+                }
+                if at(path, j) != 93 {
+                    return look { code: PATHERROR }
+                }
+            } else {
+                return look { code: PATHERROR }
+            }
+        }
+        if k < len(n.kids) {
+            x: int = off + headsize(n)
+            m: int = 0
+            while m < k {
+                x = x + size(n.kids[m])
+                m = m + 1
+            }
+            return lookup(n.kids[k], path, j + 1, n, k, edit, ins, x, -1)
+        }
+        if k > len(n.kids) {
+            return look { code: NOTFOUND }
+        }
+        if edit >= E_INS {
+            sub: look = substructure(path, j + 1, edit, ins)
+            if sub.code != FOUND {
+                return sub
+            }
+            n.kids[] = sub.n
+            return look { code: FOUND, n: sub.n }
+        }
+        return look { code: NOTFOUND }
+    }
+    return look { code: PATHERROR }
+}
+
+// substructure is what an insert adds for the rest of a path: the value,
+// or objects and arrays that lead to it
+fn substructure(path: [byte], i: int, edit: int, ins: node): look {
+    if i >= len(path) {
+        return look { code: FOUND, n: copy(ins) }
+    }
+    n: node = node { t: J_ARRAY }
+    if at(path, i) == 46 {
+        n.t = J_OBJECT
+    }
+    r: look = lookup(n, path, i, nil, -1, edit, ins, 0, -1)
+    if r.code != FOUND {
+        return r
+    }
+    return look { code: FOUND, n: n }
+}
+
+fn without(list: [node], from: int, count: int): [node] {
+    out: [node] = []
+    i: int = 0
+    while i < len(list) {
+        if i < from || i >= from + count {
+            out[] = list[i]
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn badpath(p: str) {
+    db.fail("sqlite: bad JSON path: ${eval.quote(record.text(p))}")
+}
+
+// ---- the functions ----
+
+// known: a JSON scalar function
+pub fn known(name: str): bool {
+    return name == "json" || name == "json_array" || name == "json_object" || name == "json_quote" || name == "json_array_length" || name == "json_extract" || name == "json_insert" || name == "json_replace" || name == "json_set" || name == "json_remove" || name == "json_patch" || name == "json_type" || name == "json_valid" || name == "json_error_position"
+}
+
+fn nargs(name: str, n: int, lo: int, hi: int) {
+    if n < lo || (hi >= 0 && n > hi) {
+        db.fail("sqlite: wrong number of arguments to function ${name}()")
+    }
+}
+
+// call runs a JSON function
+pub fn call(name: str, args: [record.value]): record.value {
+    n: int = len(args)
+    if name == "json" {
+        nargs(name, n, 1, 1)
+        j: ?node = arg(args[0])
+        if j == nil {
+            return record.none()
+        }
+        return jtext(text(j))
+    }
+    if name == "json_array" {
+        return jtext("[${args.map(fn(v: record.value): str => sqlvalue(v)).join(",")}]")
+    }
+    if name == "json_object" {
+        if n % 2 != 0 {
+            db.fail("sqlite: json_object() requires an even number of arguments")
+        }
+        parts: [str] = []
+        i: int = 0
+        while i < n {
+            if args[i].kind != record.TEXT {
+                db.fail("sqlite: json_object() labels must be TEXT")
+            }
+            parts[] = "${quotes(args[i].s)}:${sqlvalue(args[i + 1])}"
+            i = i + 2
+        }
+        return jtext("{${parts.join(",")}}")
+    }
+    if name == "json_quote" {
+        nargs(name, n, 1, 1)
+        return jtext(sqlvalue(args[0]))
+    }
+    if name == "json_array_length" {
+        nargs(name, n, 1, 2)
+        jn: ?node = arg(args[0])
+        if jn == nil {
+            return record.none()
+        }
+        j: node = jn
+        if n == 2 {
+            if args[1].kind == record.NULL {
+                return record.none()
+            }
+            p: str = eval.text(args[1])
+            path: [byte] = convert(p)
+            from: int = 1
+            if !p.starts("$") {
+                path = convert("@")
+                from = 0
+            }
+            r: look = lookup(j, path, from, nil, -1, 0, node {}, 0, -1)
+            if r.code == NOTFOUND {
+                return record.none()
+            }
+            if r.code == PATHERROR {
+                badpath(p)
+            }
+            if r.code == ERROR {
+                db.fail("sqlite: malformed JSON")
+            }
+            j = r.n
+        }
+        if j.t == J_ARRAY {
+            return record.integer(len(j.kids))
+        }
+        return record.integer(0)
+    }
+    if name == "json_extract" {
+        return extract(args, 0)
+    }
+    if name == "json_insert" || name == "json_replace" || name == "json_set" {
+        if n < 1 {
+            return record.none()
+        }
+        if n % 2 == 0 {
+            db.fail("sqlite: ${name}() needs an odd number of arguments")
+        }
+        edit: int = E_INS
+        if name == "json_replace" {
+            edit = E_REPL
+        } else if name == "json_set" {
+            edit = E_SET
+        }
+        jn: ?node = arg(args[0])
+        if jn == nil {
+            return record.none()
+        }
+        j: node = jn
+        i: int = 1
+        while i + 1 < n {
+            if args[i].kind == record.NULL {
+                i = i + 2
+                skip
+            }
+            p: str = eval.text(args[i])
+            if !p.starts("$") {
+                badpath(p)
+            }
+            ins: node = argnode(args[i + 1])
+            if p == "$" {
+                if edit == E_REPL || edit == E_SET {
+                    j = copy(ins)
+                }
+            } else {
+                r: look = lookup(j, convert(p), 1, nil, -1, edit, ins, 0, -1)
+                if r.code == ERROR {
+                    db.fail("sqlite: malformed JSON")
+                }
+                if r.code == PATHERROR {
+                    badpath(p)
+                }
+            }
+            i = i + 2
+        }
+        return jtext(text(j))
+    }
+    if name == "json_remove" {
+        if n < 1 {
+            return record.none()
+        }
+        jn: ?node = arg(args[0])
+        if jn == nil {
+            return record.none()
+        }
+        j: node = jn
+        i: int = 1
+        while i < n {
+            if args[i].kind == record.NULL {
+                return record.none()
+            }
+            p: str = eval.text(args[i])
+            if !p.starts("$") {
+                badpath(p)
+            }
+            if p == "$" {
+                return record.none()
+            }
+            r: look = lookup(j, convert(p), 1, nil, -1, E_DEL, node {}, 0, -1)
+            if r.code == PATHERROR {
+                badpath(p)
+            }
+            if r.code == ERROR {
+                db.fail("sqlite: malformed JSON")
+            }
+            i = i + 1
+        }
+        return jtext(text(j))
+    }
+    if name == "json_patch" {
+        nargs(name, n, 2, 2)
+        tn: ?node = arg(args[0])
+        if tn == nil {
+            return record.none()
+        }
+        pn: ?node = arg(args[1])
+        if pn == nil {
+            return record.none()
+        }
+        return jtext(text(patch(tn, pn)))
+    }
+    if name == "json_type" {
+        nargs(name, n, 1, 2)
+        jn: ?node = arg(args[0])
+        if jn == nil {
+            return record.none()
+        }
+        j: node = jn
+        if n == 2 {
+            if args[1].kind == record.NULL {
+                return record.none()
+            }
+            p: str = eval.text(args[1])
+            if !p.starts("$") {
+                badpath(p)
+            }
+            r: look = lookup(j, convert(p), 1, nil, -1, 0, node {}, 0, -1)
+            if r.code == NOTFOUND {
+                return record.none()
+            }
+            if r.code == PATHERROR {
+                badpath(p)
+            }
+            if r.code == ERROR {
+                db.fail("sqlite: malformed JSON")
+            }
+            j = r.n
+        }
+        return record.text(typename(j.t))
+    }
+    if name == "json_valid" {
+        nargs(name, n, 1, 2)
+        flags: int = 1
+        if n == 2 {
+            f: int = eval.inum(args[1])
+            if f < 1 || f > 15 {
+                db.fail("sqlite: FLAGS parameter to json_valid() must be between 1 and 15")
+            }
+            flags = f & 15
+        }
+        v: record.value = args[0]
+        if v.kind == record.NULL {
+            return record.none()
+        }
+        if v.kind == record.BLOB {
+            b: [byte] = convert(v.s)
+            if isjsonb(b) {
+                if (flags & 4) != 0 {
+                    return record.integer(1)
+                }
+                if (flags & 8) != 0 && decode(b, 0) != nil {
+                    return record.integer(1)
+                }
+                return record.integer(0)
+            }
+        }
+        if (flags & 3) == 0 {
+            return record.integer(0)
+        }
+        s: str = eval.text(v)
+        if s == "" {
+            return record.integer(0)
+        }
+        p: parser = parser { b: convert(s) }
+        if parsetext(p) == nil {
+            return record.integer(0)
+        }
+        if (flags & 2) != 0 || !p.nonstd {
+            return record.integer(1)
+        }
+        return record.integer(0)
+    }
+    // json_error_position
+    nargs(name, n, 1, 1)
+    v: record.value = args[0]
+    if v.kind == record.BLOB {
+        b: [byte] = convert(v.s)
+        if isjsonb(b) {
+            if decode(b, 0) != nil {
+                return record.integer(0)
+            }
+            return record.integer(1)
+        }
+    }
+    if v.kind == record.NULL {
+        return record.none()
+    }
+    s: str = eval.text(v)
+    b: [byte] = convert(s)
+    p: parser = parser { b: b }
+    if len(b) > 0 && parsetext(p) != nil {
+        return record.integer(0)
+    }
+    pos: int = 0
+    k: int = 0
+    while k < p.err && k < len(b) {
+        if (at(b, k) & 0xc0) != 0x80 {
+            pos = pos + 1
+        }
+        k = k + 1
+    }
+    return record.integer(pos + 1)
+}
+
+// extract is json_extract (how 0), -> (1: JSON) and ->> (2: SQL)
+pub fn extract(args: [record.value], how: int): record.value {
+    n: int = len(args)
+    if n < 2 {
+        return record.none()
+    }
+    jn: ?node = arg(args[0])
+    if jn == nil {
+        return record.none()
+    }
+    j: node = jn
+    parts: [str] = []
+    i: int = 1
+    while i < n {
+        if args[i].kind == record.NULL {
+            return record.none()
+        }
+        p: str = eval.text(args[i])
+        path: str = ""
+        if p.starts("$") {
+            path = p
+        } else if how > 0 { // -> and ->>: abbreviated paths
+            pb: [byte] = convert(p)
+            alldigits: bool = len(pb) > 0
+            allalnum: bool = len(pb) > 0
+            pb.walk(x) {
+                c: int = convert(x)
+                if !isdigit(c) {
+                    alldigits = false
+                }
+                if !isalnum(c) && c != 95 {
+                    allalnum = false
+                }
+            }
+            if alldigits {
+                path = "$[${p}]"
+            } else if allalnum {
+                path = "$.${p}"
+            } else if p.starts("[") && len(pb) >= 3 && p.ends("]") {
+                path = "$${p}"
+            } else {
+                path = "$.\"${p}\""
+            }
+        } else {
+            badpath(p)
+        }
+        r: look = lookup(j, convert(path), 1, nil, -1, 0, node {}, 0, -1)
+        if r.code == FOUND {
+            if n == 2 {
+                if how == 1 {
+                    return jtext(text(r.n))
+                }
+                v: record.value = sqlof(r.n)
+                if how == 2 && v.sub {
+                    v = record.text(v.s)
+                }
+                return v
+            }
+            parts[] = text(r.n)
+        } else if r.code == NOTFOUND {
+            if n == 2 {
+                return record.none()
+            }
+            parts[] = "null"
+        } else if r.code == ERROR {
+            db.fail("sqlite: malformed JSON")
+        } else {
+            badpath(p)
+        }
+        i = i + 1
+    }
+    return jtext("[${parts.join(",")}]")
+}
+
+// patch is json_patch: RFC 7396's merge patch (jsonMergePatch)
+fn patch(target: node, p: node): node {
+    if p.t != J_OBJECT {
+        return copy(p)
+    }
+    t: node = target
+    if t.t != J_OBJECT {
+        t = node { t: J_OBJECT }
+    }
+    i: int = 0
+    while i + 1 < len(p.kids) {
+        pl: node = p.kids[i]
+        pv: node = p.kids[i + 1]
+        found: int = -1
+        k: int = 0
+        while k + 1 < len(t.kids) {
+            tl: node = t.kids[k]
+            if samelabels(pl, tl) {
+                found = k
+                stop
+            }
+            k = k + 2
+        }
+        if found >= 0 {
+            if pv.t == J_NULL {
+                t.kids = without(t.kids, found, 2)
+            } else {
+                t.kids[found + 1] = patch(t.kids[found + 1], pv)
+            }
+        } else if pv.t != J_NULL {
+            t.kids[] = copy(pl)
+            if pv.t != J_OBJECT {
+                t.kids[] = copy(pv)
+            } else {
+                t.kids[] = patch(node { t: J_NULL }, pv)
+            }
+        }
+        i = i + 2
+    }
+    return t
+}
+
+// samelabels compares two labels of objects
+fn samelabels(a: node, b: node): bool {
+    rawa: bool = a.t == J_TEXT || a.t == J_TEXTRAW
+    return samelabel(a.s, rawa, b)
+}
+
+// ---- the aggregates ----
+
+pub fn isaggregate(name: str): bool {
+    return name == "json_group_array" || name == "json_group_object"
+}
+
+// gstep adds a row to json_group_array or json_group_object: an element's text
+pub fn gstep(name: str, args: [record.value]): str {
+    if name == "json_group_array" {
+        return sqlvalue(args[0])
+    }
+    k: record.value = args[0]
+    key: str = ""
+    if k.kind != record.NULL {
+        key = quotes(eval.cstr(eval.text(k)))
+    }
+    return "${key}:${sqlvalue(args[1])}"
+}
+
+// gfinal is the aggregate's value
+pub fn gfinal(name: str, parts: [str]): record.value {
+    if name == "json_group_array" {
+        return jtext("[${parts.join(",")}]")
+    }
+    return jtext("{${parts.join(",")}}")
+}
+
+// ---- json_each and json_tree ----
+
+// eachrow is a row of json_each or json_tree: key, value, type, atom,
+// id, parent, fullkey, path
+pub fn each(args: [record.value], tree: bool): [[record.value]] {
+    rows: [[record.value]] = []
+    if len(args) < 1 || len(args) > 2 {
+        db.fail("sqlite: wrong number of arguments to ${if_tree(tree)}")
+    }
+    v: record.value = args[0]
+    if v.kind == record.NULL {
+        return rows
+    }
+    j: node = node {}
+    if v.kind == record.BLOB && isjsonb(convert(v.s)) {
+        d: ?node = decode(convert(v.s), 0)
+        if d == nil {
+            db.fail("sqlite: malformed JSON")
+        }
+        j = d ?? node {}
+    } else {
+        s: str = eval.text(v)
+        p: parser = parser { b: convert(s) }
+        pn: ?node = parsetext(p)
+        if pn == nil {
+            db.fail("sqlite: malformed JSON")
+        }
+        j = pn ?? node {}
+    }
+    root: str = "$"
+    start: node = j
+    startid: int = 0   // its id: where it (or its label) is in JSONB
+    startoff: int = 0  // where it is
+    rootkey: record.value = record.none()
+    if len(args) == 2 {
+        if args[1].kind == record.NULL {
+            return rows
+        }
+        root = eval.text(args[1])
+        if !root.starts("$") {
+            badpath(root)
+        }
+        if root != "$" {
+            r: look = lookup(j, convert(root), 1, nil, -1, 0, node {}, 0, -1)
+            if r.code == NOTFOUND {
+                return rows
+            }
+            if r.code != FOUND {
+                badpath(root)
+            }
+            start = r.n
+            startoff = r.off
+            startid = r.off
+            pp: ?node = r.parent
+            if pp != nil {
+                par: node = pp
+                if par.t == J_OBJECT {
+                    startid = r.loff
+                    rootkey = sqlof(par.kids[r.at - 1])
+                } else {
+                    rootkey = record.integer(r.at)
+                }
+            }
+        }
+    }
+    if !tree {
+        if start.t == J_ARRAY || start.t == J_OBJECT {
+            id: int = startoff + headsize(start)
+            i: int = 0
+            k: int = 0
+            while i < len(start.kids) {
+                if start.t == J_OBJECT {
+                    label: node = start.kids[i]
+                    val: node = start.kids[i + 1]
+                    full: str = "${root}${pathname(label)}"
+                    rows[] = row(sqlof(label), val, id, record.none(), full, root)
+                    id = id + size(label) + size(val)
+                    i = i + 2
+                } else {
+                    val: node = start.kids[i]
+                    rows[] = row(record.integer(k), val, id, record.none(), "${root}[${k}]", root)
+                    id = id + size(val)
+                    i = i + 1
+                    k = k + 1
+                }
+            }
+        } else {
+            rows[] = row(record.none(), start, startid, record.none(), root, root)
+        }
+        return rows
+    }
+    // json_tree: the root, then everything under it, depth first; the
+    // root's key from its path's text, as SQLite takes it
+    if root != "$" {
+        rp: [byte] = convert(root)
+        rpb: [byte] = convert(rootpath(root))
+        jj: int = len(rpb)
+        nn: int = len(rp) - jj
+        if nn > 0 && at(rp, jj) == 91 {
+            digits: str = slice(rp, jj + 1, len(rp) - 1)
+            kv: ?record.value = eval.numeric(digits)
+            rootkey = kv ?? record.integer(0)
+        } else if nn > 1 && at(rp, jj + 1) == 34 {
+            rootkey = record.text(slice(rp, jj + 2, len(rp) - 1))
+        } else if nn > 0 {
+            rootkey = record.text(slice(rp, jj + 1, len(rp)))
+        }
+    }
+    walktree(start, startid, startoff, rootkey, record.none(), root, rootpath(root), rows)
+    return rows
+}
+
+fn if_tree(tree: bool): str {
+    if tree {
+        return "json_tree"
+    }
+    return "json_each"
+}
+
+// rootpath is the path of the root's container (json_tree's path column
+// of the first row)
+fn rootpath(root: str): str {
+    b: [byte] = convert(root)
+    n: int = len(b)
+    while n > 1 {
+        n = n - 1
+        if at(b, n) == 91 || at(b, n) == 46 {
+            return slice(b, 0, n)
+        }
+    }
+    return root
+}
+
+fn walktree(n: node, id: int, voff: int, key: record.value, parent: record.value, full: str, path: str, rows: [[record.value]]) {
+    rows[] = row(key, n, id, parent, full, path)
+    if n.t != J_ARRAY && n.t != J_OBJECT {
+        return
+    }
+    x: int = voff + headsize(n)
+    i: int = 0
+    k: int = 0
+    while i < len(n.kids) {
+        if n.t == J_OBJECT {
+            label: node = n.kids[i]
+            val: node = n.kids[i + 1]
+            walktree(val, x, x + size(label), sqlof(label), record.integer(id), "${full}${pathname(label)}", full, rows)
+            x = x + size(label) + size(val)
+            i = i + 2
+        } else {
+            val: node = n.kids[i]
+            walktree(val, x, x, record.integer(k), record.integer(id), "${full}[${k}]", full, rows)
+            x = x + size(val)
+            i = i + 1
+            k = k + 1
+        }
+    }
+}
+
+fn headsize(n: node): int {
+    return size(n) - payload(n)
+}
+
+// pathname is a label as part of a path: .name, or ."name"
+fn pathname(label: node): str {
+    b: [byte] = convert(label.s)
+    quote: bool = len(b) == 0 || !isalpha(at(b, 0))
+    b.walk(x) {
+        if !isalnum(convert(x)) {
+            quote = true
+        }
+    }
+    if quote {
+        return ".\"${label.s}\""
+    }
+    return ".${label.s}"
+}
+
+fn row(key: record.value, n: node, id: int, parent: record.value, full: str, path: str): [record.value] {
+    atom: record.value = record.none()
+    if n.t < J_ARRAY {
+        atom = sqlof(n)
+    }
+    return [key, sqlof(n), record.text(typename(n.t)), atom, record.integer(id), parent, record.text(full), record.text(path)]
+}

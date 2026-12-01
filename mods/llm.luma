@@ -1,0 +1,250 @@
+// llm: what Luma's AI mods share. The traits model and talk let a
+// program work with any of them, Claude (claude.luma) or the models
+// with OpenAI's API (openai.luma: OpenAI, Ollama, llama-server, ...):
+//
+//   import "llm"
+//   import "claude"
+//   import "openai"
+//   fn summary(ai: llm.model, text: str): str {
+//       return ai.ask("Summarize: ${text}")
+//   }
+//   print(summary(claude.connect(), text))
+//   print(summary(openai.ollama("qwen3:4b"), text))
+//
+// And their helpers for schemas (strict) and for date-times with a zone
+// in answers (local). Copy this file next to the mod that uses it.
+
+// the error a schema strict can't take raises (the mods' FAILED)
+pub lock FAILED: int = 104
+
+// A conversation: each say adds to its history.
+pub trait talk {
+    // say says text (with files) and gives the answer
+    fn say(text: str, files: [file] = []): str
+    // flow is say, with the answer going to part as it comes
+    fn flow(text: str, part: fn(str), files: [file] = []): str
+}
+
+// A model to ask: its settings, questions, tools and conversations.
+pub trait model {
+    // system sets the system prompt: who the model is and how to answer
+    fn system(text: str)
+    // ask asks one question and gives the answer
+    fn ask(text: str, files: [file] = []): str
+    // stream asks one question; each piece of the answer goes to part as it comes
+    fn stream(text: str, part: fn(str), files: [file] = []): str
+    // extract asks for an answer as JSON that fits a schema
+    fn extract(text: str, shape: json, files: [file] = []): json
+    // tool adds a tool the model may call
+    fn tool(name: str, about: str, input: json, run: fn(json): str)
+    // approve sets a function asked before each tool call
+    fn approve(check: fn(str, json): bool)
+    // chat starts a conversation that remembers what was said
+    fn chat(): talk
+}
+
+// ---- schemas ----
+
+// strict gives the schema as the APIs check it strictly (structured
+// outputs, strict tools): without limits on numbers and lengths, and
+// with ["T", "null"] as anyOf. A schema it can't take (a map, a type
+// that contains itself) raises FAILED (who: the mod, for the message)
+// if must, else gives null.
+pub fn strict(shape: json, must: bool, who: str): json {
+    why: str = unfit(shape)
+    if why != "" {
+        if must {
+            throw error(FAILED, "${who}: extract can't use this schema: ${why}")
+        }
+        return null
+    }
+    return tidy(shape)
+}
+
+// unfit says what in a schema strict checking can't take, or ""
+fn unfit(s: json): str {
+    if s.kind() == "object" {
+        if has(s, "$ref") || has(s, "$defs") {
+            return "a type that contains itself"
+        }
+        if has(s, "additionalProperties") && s["additionalProperties"].kind() == "object" {
+            return "a map ({str: T})"
+        }
+        why: str = ""
+        s.walk(k, v) {
+            if why == "" {
+                why = unfit(v)
+            }
+        }
+        return why
+    }
+    if s.kind() == "array" {
+        why: str = ""
+        s.walk(v) {
+            if why == "" {
+                why = unfit(v)
+            }
+        }
+        return why
+    }
+    return ""
+}
+
+fn tidy(s: json): json {
+    if s.kind() == "array" {
+        out: json = []
+        s.walk(v) {
+            out[] = tidy(v)
+        }
+        return out
+    }
+    if s.kind() != "object" {
+        return s
+    }
+    out: json = {}
+    dropped: [str] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "pattern", "minItems", "maxItems", "uniqueItems"]
+    s.walk(k, v) {
+        if !dropped.has(k) {
+            if k == "properties" {
+                props: json = {}
+                v.walk(name, p) {
+                    props[name] = tidy(p)
+                }
+                out[k] = props
+            } else {
+                out[k] = tidy(v)
+            }
+        }
+    }
+    if has(out, "type") && out["type"].kind() == "array" { // ["string", "null"]: anyOf
+        first: json = {}
+        out.walk(k, v) {
+            if k != "description" {
+                first[k] = v
+            }
+        }
+        first["type"] = out["type"][0]
+        either: json = {"anyOf": [first, {"type": "null"}]}
+        if has(out, "description") {
+            either["description"] = out["description"]
+        }
+        return either
+    }
+    return out
+}
+
+// ---- times with a zone ----
+
+// local puts the date-times and times in data that have a zone (by the
+// schema) on the local clock: the text convert reads
+pub fn local(data: json, s: json, root: json): json {
+    if s.kind() != "object" {
+        return data
+    }
+    shape: json = s
+    if has(shape, "$ref") {
+        ref: str = convert(shape["$ref"])
+        if ref == "#" {
+            shape = root
+        } else if ref.starts("#/$defs/") && has(root, "$defs") {
+            name: str = ref.part(8, len(ref))
+            if has(root["$defs"], name) {
+                shape = root["$defs"][name]
+            }
+        }
+    }
+    if data.kind() == "null" {
+        return data
+    }
+    if has(shape, "anyOf") {
+        out: json = data
+        shape["anyOf"].walk(alt) {
+            out = local(out, alt, root)
+        }
+        return out
+    }
+    kind: str = data.kind()
+    if kind == "string" && has(shape, "format") {
+        format: str = convert(shape["format"])
+        text: str = convert(data)
+        if format == "date-time" || format == "time" {
+            out: json = zoned(text, format == "time")
+            return out
+        }
+        return data
+    }
+    if kind == "object" {
+        out: json = data
+        if has(shape, "properties") {
+            shape["properties"].walk(name, p) {
+                if has(out, name) {
+                    out[name] = local(out[name], p, root)
+                }
+            }
+        }
+        if has(shape, "additionalProperties") && shape["additionalProperties"].kind() == "object" {
+            data.walk(name, v) {
+                out[name] = local(v, shape["additionalProperties"], root)
+            }
+        }
+        return out
+    }
+    if kind == "array" && has(shape, "items") {
+        out: json = []
+        data.walk(v) {
+            out[] = local(v, shape["items"], root)
+        }
+        return out
+    }
+    return data
+}
+
+// zoned turns a date-time or time with a zone (Z, +02:00, -05:30) into
+// the local clock's text; text without one stays as it is
+fn zoned(text: str, timeonly: bool): json {
+    t: str = text.trim()
+    n: int = len(t)
+    off: int = 0      // minutes east of UTC
+    rest: str = ""
+    if n > 1 && (t.ends("Z") || t.ends("z")) {
+        rest = t.part(0, n - 1)
+    } else if n > 6 && t.part(n - 3, n - 2) == ":" && (t.part(n - 6, n - 5) == "+" || t.part(n - 6, n - 5) == "-") && (timeonly || n > 16) {
+        hh: int = 0
+        mm: int = 0
+        err: error = nil
+        try err {
+            hh = convert(t.part(n - 5, n - 3))
+            mm = convert(t.part(n - 2, n))
+        }
+        if err != nil {
+            return text
+        }
+        off = hh * 60 + mm
+        if t.part(n - 6, n - 5) == "-" {
+            off = -off
+        }
+        rest = t.part(0, n - 6)
+    } else {
+        return text
+    }
+    err: error = nil
+    out: str = text
+    try err {
+        clock: datetime = datetime(1970, 1, 1, 0, 0)
+        if timeonly {
+            at: time = convert(rest)
+            clock = date.now().at(at)
+        } else {
+            clock = convert(rest)
+        }
+        secs: int = datetime(1970, 1, 1, 0, 0).until(clock).seconds() - off * 60
+        moment: datetime = convert(secs)
+        moment = moment.millis(clock.milli())
+        if timeonly {
+            out = convert(moment.time())
+        } else {
+            out = convert(moment)
+        }
+    }
+    return out
+}

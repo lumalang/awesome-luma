@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A problem with Luma itself
+    url: https://github.com/lumalang/luma/issues/new/choose
+    about: The language, the luma command, or the built-in libraries (http, json, html, ...).
+  - name: Security problem
+    url: https://github.com/lumalang/luma/security/advisories/new
+    about: Please report it privately, not in a public issue.
+  - name: The manual
+    url: https://luma-lang.com/docs/
+    about: Many questions are answered there, and by luma doc.

@@ -1,0 +1,558 @@
+// format: SQLite's printf() and format() (printf.c, sqlite3_str_vappendf
+// with SQL values for arguments): %d %i %u %x %X %o %c %s %z %q %Q %w %f
+// %e %E %g %G %n %r %% %p, the flags - + space # ! 0 and ",", widths and
+// precisions (also *), reals with SQLite's own digits (fp.luma).
+
+import "record"
+import "eval"
+import "fp"
+
+// the arguments, used one by one; missing ones are 0, 0.0 or NULL
+obj argq {
+    vals: [record.value] = []
+    used: int = 0
+
+    fn next(): record.value {
+        if self.used >= len(self.vals) {
+            return record.none()
+        }
+        v: record.value = self.vals[self.used]
+        self.used = self.used + 1
+        return v
+    }
+
+    // integer is sqlite3_value_int64
+    fn integer(): int {
+        return eval.inum(self.next())
+    }
+
+    // double is sqlite3_value_double
+    fn double(): float {
+        return eval.fnum(self.next())
+    }
+
+    // txt is sqlite3_value_text: nil for NULL, up to a 0 byte (a C string)
+    fn txt(): ?str {
+        v: record.value = self.next()
+        if v.kind == record.NULL {
+            return nil
+        }
+        return eval.cstr(eval.text(v))
+    }
+}
+
+// int32 is a 64-bit integer cut to C's int
+fn int32(v: int): int {
+    x: int = v & 0xFFFFFFFF
+    if x >= 0x80000000 {
+        return x - 0x100000000
+    }
+    return x
+}
+
+// digits writes an unsigned 64-bit integer (held in an int) in a base
+fn digits(v: int, base: int, upper: bool): str {
+    cset: str = "0123456789abcdef"
+    if upper {
+        cset = "0123456789ABCDEF"
+    }
+    out: [str] = []
+    x: int = v
+    if x < 0 { // above 2^63: the first division by halves
+        hi: int = (x >> 1) & 0x7FFFFFFFFFFFFFFF
+        q: int = (hi / base) * 2
+        r: int = (hi % base) * 2 + (x & 1)
+        if r >= base {
+            q = q + 1
+            r = r - base
+        }
+        out[] = cset.part(r, r + 1)
+        x = q
+    }
+    while true {
+        d: int = x % base
+        out[] = cset.part(d, d + 1)
+        x = x / base
+        if x == 0 {
+            stop
+        }
+    }
+    return out.reverse().join("")
+}
+
+// conts counts UTF-8 continuation bytes
+fn conts(b: [byte]): int {
+    n: int = 0
+    b.walk(x) {
+        if (x & 0xC0) == 0x80 {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+fn spaces(n: int): str {
+    return "".lpad(n, " ")
+}
+
+// printf formats as SQLite's printf(format, ...) does
+pub fn printf(format: str, args: [record.value]): str {
+    f: [byte] = convert(format)
+    a: argq = argq { vals: args }
+    out: [str] = []
+    n: int = len(f)
+    i: int = 0
+    at: fn(int): int = fn(k: int): int {
+        if k < n {
+            x: int = convert(f[k])
+            return x
+        }
+        return 0
+    }
+    while i < n {
+        c: int = at(i)
+        if c != 37 {
+            j: int = i
+            while j < n && f[j] != 37 {
+                j = j + 1
+            }
+            out[] = convert(f.part(i, j))
+            i = j
+            skip
+        }
+        i = i + 1
+        c = at(i)
+        if c == 0 {
+            out[] = "%"
+            stop
+        }
+        left: bool = false
+        prefix: str = ""
+        alt: bool = false
+        alt2: bool = false
+        zeropad: bool = false
+        thousand: bool = false
+        width: int = 0
+        precision: int = -1
+        done: bool = false
+        while true {
+            if c == 45 {
+                left = true
+            } else if c == 43 {
+                prefix = "+"
+            } else if c == 32 {
+                prefix = " "
+            } else if c == 35 {
+                alt = true
+            } else if c == 33 {
+                alt2 = true
+            } else if c == 48 {
+                zeropad = true
+            } else if c == 44 {
+                thousand = true
+            } else if c == 108 { // l, ll
+                i = i + 1
+                c = at(i)
+                if c == 108 {
+                    i = i + 1
+                    c = at(i)
+                }
+                done = true
+            } else if c >= 49 && c <= 57 {
+                wx: int = c - 48
+                i = i + 1
+                c = at(i)
+                while c >= 48 && c <= 57 {
+                    wx = (wx * 10 + c - 48) & 0xFFFFFFFF
+                    i = i + 1
+                    c = at(i)
+                }
+                width = wx & 0x7FFFFFFF
+                if c != 46 && c != 108 {
+                    done = true
+                } else {
+                    i = i - 1
+                }
+            } else if c == 42 { // *
+                width = int32(a.integer())
+                if width < 0 {
+                    left = true
+                    if width >= -2147483647 {
+                        width = 0 - width
+                    } else {
+                        width = 0
+                    }
+                }
+                nx: int = at(i + 1)
+                if nx != 46 && nx != 108 {
+                    i = i + 1
+                    c = at(i)
+                    done = true
+                }
+            } else if c == 46 { // .
+                i = i + 1
+                c = at(i)
+                if c == 42 {
+                    precision = int32(a.integer())
+                    if precision < 0 {
+                        if precision >= -2147483647 {
+                            precision = 0 - precision
+                        } else {
+                            precision = -1
+                        }
+                    }
+                    i = i + 1
+                    c = at(i)
+                } else {
+                    px: int = 0
+                    while c >= 48 && c <= 57 {
+                        px = (px * 10 + c - 48) & 0xFFFFFFFF
+                        i = i + 1
+                        c = at(i)
+                    }
+                    precision = px & 0x7FFFFFFF
+                }
+                if c == 108 {
+                    i = i - 1
+                } else {
+                    done = true
+                }
+            } else {
+                done = true
+            }
+            if done {
+                stop
+            }
+            i = i + 1
+            c = at(i)
+            if c == 0 {
+                stop
+            }
+        }
+        // the conversion
+        body: str = ""   // its text
+        if c == 100 || c == 105 || c == 117 || c == 120 || c == 88 || c == 111 || c == 112 || c == 114 {
+            base: int = 10
+            upper: bool = false
+            pre: str = ""
+            signed: bool = c == 100 || c == 105 || c == 114
+            if c == 120 {
+                base = 16
+                pre = "0x"
+            } else if c == 88 {
+                base = 16
+                upper = true
+                pre = "0X"
+            } else if c == 111 {
+                base = 8
+                pre = "0"
+            } else if c == 112 {
+                base = 16
+                upper = true
+                pre = "0x"
+            }
+            if c == 120 || c == 88 || c == 111 || c == 112 || c == 114 {
+                thousand = false
+            }
+            v: int = a.integer()
+            sign: str = ""
+            mag: int = v
+            if signed {
+                if v < 0 {
+                    if v != -9223372036854775807 - 1 {
+                        mag = 0 - v
+                    }
+                    sign = "-"
+                } else {
+                    sign = prefix
+                }
+            }
+            if mag == 0 {
+                alt = false
+            }
+            if zeropad {
+                withsign: int = 0
+                if sign != "" {
+                    withsign = 1
+                }
+                if precision < width - withsign {
+                    precision = width - withsign
+                }
+            }
+            ds: str = digits(mag, base, upper)
+            suffix: str = ""
+            if c == 114 { // ordinal: 1st, 2nd, 3rd, 4th, 11th (of the unsigned value)
+                x: int = convert(ds.part(len(ds) - 1, len(ds)))
+                tens: int = 0
+                if len(ds) > 1 {
+                    tens = convert(ds.part(len(ds) - 2, len(ds) - 1))
+                }
+                if x >= 4 || tens == 1 {
+                    x = 0
+                }
+                suffix = "thstndrd".part(x * 2, x * 2 + 2)
+            }
+            length: int = len(ds) + len(suffix)
+            if precision > length {
+                ds = "${"".lpad(precision - length, "0")}${ds}"
+            }
+            ds = "${ds}${suffix}"
+            if thousand {
+                k: int = len(ds)
+                grouped: [str] = []
+                first: int = (k - 1) % 3 + 1
+                grouped[] = ds.part(0, first)
+                j: int = first
+                while j < k {
+                    grouped[] = ds.part(j, j + 3)
+                    j = j + 3
+                }
+                ds = grouped.join(",")
+            }
+            ds = "${sign}${ds}"
+            if alt && pre != "" {
+                ds = "${pre}${ds}"
+            }
+            body = ds
+        } else if c == 102 || c == 101 || c == 69 || c == 103 || c == 71 {
+            r: float = a.double()
+            if precision < 0 {
+                precision = 6
+            }
+            iround: int = 0
+            generic: bool = c == 103 || c == 71
+            isfloat: bool = c == 102
+            if isfloat {
+                iround = 0 - precision
+            } else if generic {
+                if precision == 0 {
+                    precision = 1
+                }
+                iround = precision
+            } else {
+                iround = precision + 1
+            }
+            mx: int = 16
+            if alt2 {
+                mx = 26
+            }
+            sign: str = "+"
+            if r < 0.0 {
+                sign = "-"
+                r = 0.0 - r
+            }
+            d: fp.decimal = fp.decimal { digits: "0", exp: 0 }
+            special: bool = false
+            if r != r {
+                special = true
+                body = "NaN"
+                if zeropad {
+                    body = "null"
+                }
+            } else if r > 1.7976931348623157e308 {
+                if zeropad {
+                    d = fp.decimal { digits: "9", exp: 999 }
+                } else {
+                    special = true
+                    if sign == "-" {
+                        body = "-Inf"
+                    } else {
+                        body = "${prefix}Inf"
+                    }
+                }
+            } else if r != 0.0 {
+                d = fp.round(fp.decode(r), iround, mx)
+            }
+            if !special {
+                pfx: str = prefix
+                if sign == "-" {
+                    pfx = "-"
+                }
+                exp: int = d.exp
+                expform: bool = c == 101 || c == 69
+                rtz: bool = alt2
+                if generic {
+                    if precision > 0 {
+                        precision = precision - 1
+                    }
+                    rtz = !alt
+                    if exp < -4 || exp > precision {
+                        expform = true
+                    } else {
+                        precision = precision - exp
+                    }
+                }
+                e2: int = 0
+                if !expform {
+                    e2 = d.exp
+                }
+                dp: bool = precision > 0 || alt || alt2
+                z: [str] = d.digits.chars()
+                nd: int = len(z)
+                o: [str] = [pfx]
+                j: int = 0
+                if e2 < 0 {
+                    o[] = "0"
+                } else {
+                    while e2 >= 0 {
+                        if j < nd {
+                            o[] = z[j]
+                            j = j + 1
+                        } else {
+                            o[] = "0"
+                        }
+                        if thousand && e2 % 3 == 0 && e2 > 1 {
+                            o[] = ","
+                        }
+                        e2 = e2 - 1
+                    }
+                }
+                if dp {
+                    o[] = "."
+                }
+                e2 = e2 + 1
+                while e2 < 0 && precision > 0 {
+                    o[] = "0"
+                    precision = precision - 1
+                    e2 = e2 + 1
+                }
+                while precision > 0 {
+                    if j < nd {
+                        o[] = z[j]
+                        j = j + 1
+                    } else {
+                        o[] = "0"
+                    }
+                    precision = precision - 1
+                }
+                s: str = o.join("")
+                if rtz && dp {
+                    while s.ends("0") {
+                        s = s.part(0, len(s) - 1)
+                    }
+                    if s.ends(".") {
+                        if alt2 {
+                            s = "${s}0"
+                        } else {
+                            s = s.part(0, len(s) - 1)
+                        }
+                    }
+                }
+                if expform {
+                    x: int = d.exp
+                    es: str = "e"
+                    if c == 69 || c == 71 {
+                        es = "E"
+                    }
+                    if x < 0 {
+                        es = "${es}-"
+                        x = 0 - x
+                    } else {
+                        es = "${es}+"
+                    }
+                    if x >= 100 {
+                        es = "${es}${x / 100}"
+                        x = x % 100
+                    }
+                    s = "${s}${es}${x / 10}${x % 10}"
+                }
+                if zeropad && !left && len(s) < width {
+                    k: int = 0
+                    if pfx != "" {
+                        k = 1
+                    }
+                    s = "${s.part(0, k)}${"".lpad(width - len(s), "0")}${s.part(k, len(s))}"
+                }
+                body = s
+            }
+        } else if c == 110 { // %n: nothing
+            width = 0
+        } else if c == 37 {
+            body = "%"
+        } else if c == 99 { // %c: the first character, precision times
+            t: ?str = a.txt()
+            ch: str = record.zero()
+            if t != nil {
+                cs: [str] = t.chars()
+                if len(cs) > 0 {
+                    ch = cs[0]
+                }
+            }
+            if precision > 1 {
+                width = width - (precision - 1)
+                if width > 1 && !left {
+                    out[] = spaces(width - 1)
+                    width = 0
+                }
+                out[] = "".lpad(precision - 1, ch)
+            }
+            body = ch
+            alt2 = true
+        } else if c == 115 || c == 122 { // %s, %z
+            t: ?str = a.txt()
+            s: str = ""
+            if t != nil {
+                s = t
+            }
+            if precision >= 0 {
+                if alt2 {
+                    s = s.part(0, precision)
+                } else {
+                    b: [byte] = convert(s)
+                    if len(b) > precision {
+                        s = convert(b.part(0, precision))
+                    }
+                }
+            }
+            body = s
+        } else if c == 113 || c == 81 || c == 119 { // %q, %Q, %w
+            q: str = "'"
+            if c == 119 {
+                q = "\""
+            }
+            t: ?str = a.txt()
+            s: str = ""
+            isnull: bool = t == nil
+            if t != nil {
+                s = t
+            } else if c == 81 {
+                s = "NULL"
+            } else {
+                s = "(NULL)"
+            }
+            if precision >= 0 { // so many bytes (characters with !)
+                if alt2 {
+                    s = s.part(0, precision)
+                } else {
+                    b: [byte] = convert(s)
+                    if len(b) > precision {
+                        s = convert(b.part(0, precision))
+                    }
+                }
+            }
+            s = s.replace(q, "${q}${q}")
+            if !isnull && c == 81 {
+                s = "${q}${s}${q}"
+            }
+            body = s
+        } else { // unknown, or SQLite's internal %T and %S: the end
+            stop
+        }
+        // the width, in bytes (characters with !)
+        bb: [byte] = convert(body)
+        length: int = len(bb)
+        if alt2 && width > 0 && (c == 115 || c == 122 || c == 99 || c == 113 || c == 81 || c == 119) {
+            width = width + conts(bb)
+        }
+        width = width - length
+        if width > 0 && !left {
+            out[] = spaces(width)
+        }
+        out[] = body
+        if width > 0 && left {
+            out[] = spaces(width)
+        }
+        i = i + 1
+    }
+    return out.join("")
+}

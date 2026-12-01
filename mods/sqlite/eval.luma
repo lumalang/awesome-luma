@@ -1,0 +1,1682 @@
+// eval: SQLite's values at work (https://www.sqlite.org/datatype3.html):
+// affinity, conversions between text and numbers, comparisons with
+// collations, arithmetic, LIKE and GLOB, and the functions.
+
+import "record"
+import "parse"
+import "fp"
+
+// affinities
+pub lock A_BLOB: int = 0 // none
+pub lock A_TEXT: int = 1
+pub lock A_NUMERIC: int = 2
+pub lock A_INTEGER: int = 3
+pub lock A_REAL: int = 4
+
+// collations
+pub lock BINARY: int = 0
+pub lock NOCASE: int = 1
+pub lock RTRIM: int = 2
+
+// affinity is a declared type's affinity, by SQLite's rules
+pub fn affinity(t: str): int {
+    u: str = t.upper()
+    if u.contains("INT") {
+        return A_INTEGER
+    }
+    if u.contains("CHAR") || u.contains("CLOB") || u.contains("TEXT") {
+        return A_TEXT
+    }
+    if u.contains("BLOB") || u.trim() == "" {
+        return A_BLOB
+    }
+    if u.contains("REAL") || u.contains("FLOA") || u.contains("DOUB") {
+        return A_REAL
+    }
+    return A_NUMERIC
+}
+
+// collation is a collation's number, by its name
+pub fn collation(name: str): int {
+    u: str = name.upper()
+    if u == "NOCASE" {
+        return NOCASE
+    }
+    if u == "RTRIM" {
+        return RTRIM
+    }
+    if u == "BINARY" || u == "" {
+        return BINARY
+    }
+    db.fail("sqlite: no such collation sequence: ${name}")
+    return BINARY
+}
+
+// ---- numbers and text ----
+
+// scan reads a number at the start of text: how many bytes it takes (0
+// if none), and whether it is a whole number
+obj scanned {
+    used: int = 0
+    whole: bool = true
+    v: record.value = record.value {}
+}
+
+fn scan(s: str): scanned {
+    b: [byte] = convert(s)
+    n: int = len(b)
+    i: int = 0
+    while i < n && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) {
+        i = i + 1
+    }
+    start: int = i
+    if i < n && (b[i] == 43 || b[i] == 45) {
+        i = i + 1
+    }
+    digits: int = 0
+    while i < n && b[i] >= 48 && b[i] <= 57 {
+        i = i + 1
+        digits = digits + 1
+    }
+    whole: bool = true
+    if i < n && b[i] == 46 {
+        j: int = i + 1
+        frac: int = 0
+        while j < n && b[j] >= 48 && b[j] <= 57 {
+            j = j + 1
+            frac = frac + 1
+        }
+        if digits + frac > 0 {
+            i = j
+            digits = digits + frac
+            whole = false
+        }
+    }
+    r: scanned = scanned {}
+    if digits == 0 {
+        return r
+    }
+    if i < n && (b[i] == 101 || b[i] == 69) {
+        j: int = i + 1
+        if j < n && (b[j] == 43 || b[j] == 45) {
+            j = j + 1
+        }
+        if j < n && b[j] >= 48 && b[j] <= 57 {
+            while j < n && b[j] >= 48 && b[j] <= 57 {
+                j = j + 1
+            }
+            i = j
+            whole = false
+        }
+    }
+    lit: str = convert(b.part(start, i))
+    r.used = i
+    r.whole = whole
+    if whole {
+        err: error = nil
+        k: int = 0
+        try err {
+            k = convert(lit)
+        }
+        if err == nil {
+            r.v = record.integer(k)
+            return r
+        }
+        r.whole = false
+    }
+    r.v = record.real(fp.atof(lit))
+    return r
+}
+
+// numeric is a text as a number, if all of it (spaces aside) is one
+pub fn numeric(s: str): ?record.value {
+    r: scanned = scan(s)
+    if r.used == 0 {
+        return nil
+    }
+    b: [byte] = convert(s)
+    i: int = r.used
+    while i < len(b) && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) {
+        i = i + 1
+    }
+    if i < len(b) {
+        return nil
+    }
+    return r.v
+}
+
+// prefix is the number at the start of a text (0 if there is none)
+fn prefix(s: str): record.value {
+    r: scanned = scan(s)
+    if r.used == 0 {
+        return record.integer(0)
+    }
+    return r.v
+}
+
+// integral is a real as an integer, if it is one that fits
+fn integral(f: float): ?int {
+    if f > -9223372036854775808.0 && f < 9223372036854775807.0 {
+        i: int = convert(f)
+        g: float = convert(i)
+        if g == f {
+            return i
+        }
+    }
+    return nil
+}
+
+// text is a value as text (numbers as SQLite writes them)
+pub fn text(v: record.value): str {
+    if v.kind == record.INTEGER {
+        return "${v.i}"
+    }
+    if v.kind == record.REAL {
+        return realtext(v.f)
+    }
+    return v.s
+}
+
+// realtext writes a real as SQLite does ("%!.15g"): 15 significant
+// digits, with a .0 on whole numbers
+pub fn realtext(f: float): str {
+    if f != f {
+        return ""
+    }
+    if f == 1.0 / 0.0 {
+        return "Inf"
+    }
+    if f == -1.0 / 0.0 {
+        return "-Inf"
+    }
+    sign: str = ""
+    if f < 0.0 {
+        sign = "-"
+        f = 0.0 - f
+    }
+    if f == 0.0 {
+        return "${sign}0.0"
+    }
+    // its first 15 digits, as SQLite's "%!.15g" gets them
+    r: fp.decimal = fp.roundto(fp.decode(f), 15)
+    digits: str = r.digits
+    exp: int = r.exp
+    while len(digits) > 1 && digits.ends("0") {
+        digits = digits.part(0, len(digits) - 1)
+    }
+    if exp < -4 || exp >= 15 {
+        m: str = digits.part(0, 1)
+        if len(digits) > 1 {
+            m = "${m}.${digits.part(1, len(digits))}"
+        } else {
+            m = "${m}.0"
+        }
+        es: str = "+"
+        e: int = exp
+        if e < 0 {
+            es = "-"
+            e = 0 - e
+        }
+        return "${sign}${m}e${es}${"${e}".lpad(2, "0")}"
+    }
+    if exp < 0 {
+        return "${sign}0.${"".lpad(0 - exp - 1, "0")}${digits}"
+    }
+    if len(digits) <= exp + 1 {
+        return "${sign}${digits}${"".lpad(exp + 1 - len(digits), "0")}.0"
+    }
+    return "${sign}${digits.part(0, exp + 1)}.${digits.part(exp + 1, len(digits))}"
+}
+
+// number is a value as a number (text by its numeric prefix; NULL stays)
+pub fn number(v: record.value): record.value {
+    if v.kind == record.INTEGER || v.kind == record.REAL || v.kind == record.NULL {
+        return v
+    }
+    return prefix(v.s)
+}
+
+pub fn fnum(v: record.value): float {
+    n: record.value = number(v)
+    if n.kind == record.INTEGER {
+        f: float = convert(n.i)
+        return f
+    }
+    return n.f
+}
+
+// inum is a value as an integer, as SQLite takes one (sqlite3VdbeIntValue):
+// a real cut off, text by the integer it starts with ('1e2' is 1)
+pub fn inum(v: record.value): int {
+    if v.kind == record.INTEGER {
+        return v.i
+    }
+    if v.kind == record.REAL {
+        return truncate(v.f)
+    }
+    if v.kind == record.NULL {
+        return 0
+    }
+    return cast(v, "INTEGER").i
+}
+
+fn truncate(f: float): int {
+    if f != f {
+        return 0
+    }
+    if f >= 9223372036854775807.0 {
+        return 9223372036854775807
+    }
+    if f <= -9223372036854775808.0 {
+        return -9223372036854775807 - 1
+    }
+    i: int = convert(f)
+    return i
+}
+
+// apply gives a value the affinity of the column it goes into
+pub fn apply(v: record.value, aff: int): record.value {
+    if aff == A_TEXT {
+        if v.kind == record.INTEGER || v.kind == record.REAL {
+            return record.text(text(v))
+        }
+        return v
+    }
+    if aff == A_NUMERIC || aff == A_INTEGER || aff == A_REAL {
+        out: record.value = v
+        if v.kind == record.TEXT {
+            n: ?record.value = numeric(v.s)
+            if n != nil {
+                out = n
+            }
+        }
+        if out.kind == record.REAL && aff != A_REAL {
+            i: ?int = integral(out.f)
+            if i != nil {
+                return record.integer(i)
+            }
+        }
+        if out.kind == record.INTEGER && aff == A_REAL {
+            f: float = convert(out.i)
+            return record.real(f)
+        }
+        return out
+    }
+    return v
+}
+
+// cast is CAST(v AS type)
+pub fn cast(v: record.value, type: str): record.value {
+    if v.kind == record.NULL {
+        return v
+    }
+    aff: int = affinity(type)
+    if aff == A_BLOB {
+        if v.kind == record.BLOB {
+            return v
+        }
+        return record.blob(text(v))
+    }
+    if aff == A_TEXT {
+        return record.text(text(v))
+    }
+    if aff == A_INTEGER {
+        if v.kind == record.INTEGER {
+            return v
+        }
+        if v.kind == record.REAL {
+            return record.integer(truncate(v.f))
+        }
+        r: scanned = scan(v.s)
+        if r.used == 0 {
+            return record.integer(0)
+        }
+        if r.v.kind == record.REAL { // only its integer part
+            b: [byte] = convert(v.s)
+            i: int = 0
+            while i < len(b) && (b[i] == 32 || b[i] == 9) {
+                i = i + 1
+            }
+            j: int = i
+            if j < len(b) && (b[j] == 43 || b[j] == 45) {
+                j = j + 1
+            }
+            while j < len(b) && b[j] >= 48 && b[j] <= 57 {
+                j = j + 1
+            }
+            digits: str = convert(b.part(i, j))
+            if digits == "" || digits == "-" || digits == "+" {
+                return record.integer(0)
+            }
+            err: error = nil
+            k: int = 0
+            try err {
+                k = convert(digits)
+            }
+            if err != nil {
+                return record.integer(truncate(r.v.f))
+            }
+            return record.integer(k)
+        }
+        return r.v
+    }
+    if aff == A_REAL {
+        return record.real(fnum(v))
+    }
+    // NUMERIC: a real stays one; text becomes an integer if it is one,
+    // or a whole real within 2^51 (sqlite3RealSameAsInt)
+    if v.kind == record.INTEGER || v.kind == record.REAL {
+        return v
+    }
+    n: record.value = number(v)
+    if n.kind == record.REAL {
+        if n.f == 0.0 {
+            return record.integer(0)
+        }
+        i: ?int = integral(n.f)
+        if i != nil && i >= -2251799813685248 && i < 2251799813685248 {
+            return record.integer(i)
+        }
+    }
+    return n
+}
+
+// truth is a value as a condition: 1 true, 0 false, -1 NULL
+pub fn truth(v: record.value): int {
+    if v.kind == record.NULL {
+        return -1
+    }
+    if v.kind == record.INTEGER {
+        if v.i != 0 {
+            return 1
+        }
+        return 0
+    }
+    if fnum(v) != 0.0 {
+        return 1
+    }
+    return 0
+}
+
+pub fn truthy(b: bool): record.value {
+    if b {
+        return record.integer(1)
+    }
+    return record.integer(0)
+}
+
+// ---- comparisons ----
+
+// order compares two values with a collation: -1, 0 or 1
+pub fn order(a: record.value, b: record.value, coll: int): int {
+    if coll != BINARY && a.kind == record.TEXT && b.kind == record.TEXT {
+        x: str = a.s
+        y: str = b.s
+        if coll == NOCASE {
+            x = lower(x)
+            y = lower(y)
+        } else {
+            x = rstrip(x)
+            y = rstrip(y)
+        }
+        return record.compare(record.text(x), record.text(y))
+    }
+    return record.compare(a, b)
+}
+
+fn rstrip(s: str): str {
+    while s.ends(" ") {
+        s = s.part(0, len(s) - 1)
+    }
+    return s
+}
+
+// lower and upper change ASCII letters only, as SQLite does
+pub fn lower(s: str): str {
+    b: [byte] = convert(s)
+    changed: bool = false
+    i: int = 0
+    while i < len(b) {
+        if b[i] >= 65 && b[i] <= 90 {
+            b[i] = b[i] + 32
+            changed = true
+        }
+        i = i + 1
+    }
+    if !changed {
+        return s
+    }
+    out: str = convert(b)
+    return out
+}
+
+pub fn upper(s: str): str {
+    b: [byte] = convert(s)
+    i: int = 0
+    while i < len(b) {
+        if b[i] >= 97 && b[i] <= 122 {
+            b[i] = b[i] - 32
+        }
+        i = i + 1
+    }
+    out: str = convert(b)
+    return out
+}
+
+// affinityof is an expression's affinity, for comparisons
+pub fn affinityof(e: parse.expr): int {
+    if e.op == parse.E_COL || e.op == parse.E_KEY {
+        return e.aff
+    }
+    if e.op == parse.E_CAST {
+        return affinity(e.name)
+    }
+    if e.op == parse.E_COLLATE {
+        return affinityof(e.kids[0])
+    }
+    return -1 // none
+}
+
+// explicit: a COLLATE is in the expression (through its operands, as
+// SQLite's EP_Collate goes up; not into subqueries)
+pub fn explicit(e: parse.expr): bool {
+    if e.op == parse.E_COLLATE {
+        return true
+    }
+    if e.op == parse.E_KEY {
+        return e.flag
+    }
+    found: bool = false
+    e.kids.walk(k) {
+        if explicit(k) {
+            found = true
+            stop
+        }
+    }
+    return found
+}
+
+// collationof is an expression's collation as SQLite finds it
+// (sqlite3ExprCollSeq): a COLLATE, a column's, through CAST and unary +,
+// and down the first operand with a COLLATE in it; -1 if none
+pub fn collationof(e: parse.expr): int {
+    x: parse.expr = e
+    while true {
+        if x.op == parse.E_COLLATE {
+            return collation(x.name)
+        }
+        if x.op == parse.E_COL || x.op == parse.E_KEY {
+            return x.coll
+        }
+        if x.op == parse.E_CAST || (x.op == parse.E_UNARY && x.name == "+") {
+            x = x.kids[0]
+            skip
+        }
+        if !explicit(x) {
+            return -1
+        }
+        next: ?parse.expr = nil
+        x.kids.walk(k) {
+            if explicit(k) {
+                next = k
+                stop
+            }
+        }
+        if next == nil {
+            return -1
+        }
+        x = next
+    }
+    return -1
+}
+
+// compared is the collation a comparison of x and y uses: an explicit one
+// first (x's, then y's), then a column's (x's, then y's), else BINARY
+pub fn compared(x: parse.expr, y: parse.expr): int {
+    c: int = -1
+    if explicit(x) {
+        c = collationof(x)
+    } else if explicit(y) {
+        c = collationof(y)
+    } else {
+        c = collationof(x)
+        if c < 0 {
+            c = collationof(y)
+        }
+    }
+    if c < 0 {
+        return BINARY
+    }
+    return c
+}
+
+// prepare gives two values to be compared the affinity SQLite gives them
+// (x and y are their expressions); the collation in coll
+pub obj pair {
+    a: record.value = record.value {}
+    b: record.value = record.value {}
+    coll: int = 0
+}
+
+pub fn prepare(a: record.value, b: record.value, x: parse.expr, y: parse.expr): pair {
+    ax: int = affinityof(x)
+    ay: int = affinityof(y)
+    p: pair = pair { a: a, b: b }
+    xnum: bool = ax == A_NUMERIC || ax == A_INTEGER || ax == A_REAL
+    ynum: bool = ay == A_NUMERIC || ay == A_INTEGER || ay == A_REAL
+    if xnum && !ynum {
+        p.b = apply(b, A_NUMERIC)
+    } else if ynum && !xnum {
+        p.a = apply(a, A_NUMERIC)
+    } else if ax == A_TEXT && ay == -1 {
+        p.b = apply(b, A_TEXT)
+    } else if ay == A_TEXT && ax == -1 {
+        p.a = apply(a, A_TEXT)
+    }
+    p.coll = compared(x, y)
+    return p
+}
+
+// inpair prepares x IN (..., y, ...): the left side's affinity, for both
+// (SQLite's exprINAffinity)
+pub fn inpair(a: record.value, b: record.value, x: parse.expr, y: parse.expr): pair {
+    ax: int = affinityof(x)
+    p: pair = pair { a: a, b: b }
+    if ax == A_NUMERIC || ax == A_INTEGER || ax == A_REAL {
+        p.a = apply(a, A_NUMERIC)
+        p.b = apply(b, A_NUMERIC)
+    } else if ax == A_TEXT {
+        p.a = apply(a, A_TEXT)
+        p.b = apply(b, A_TEXT)
+    }
+    p.coll = compared(x, y)
+    return p
+}
+
+// ---- arithmetic ----
+
+pub fn arith(op: str, a: record.value, b: record.value): record.value {
+    if a.kind == record.NULL || b.kind == record.NULL {
+        return record.none()
+    }
+    x: record.value = number(a)
+    y: record.value = number(b)
+    if x.kind == record.INTEGER && y.kind == record.INTEGER {
+        i: int = x.i
+        j: int = y.i
+        if op == "+" {
+            r: int = i + j
+            if (i >= 0) == (j >= 0) && (r >= 0) != (i >= 0) { // overflow: a real
+                return record.real(fnum(x) + fnum(y))
+            }
+            return record.integer(r)
+        }
+        if op == "-" {
+            r: int = i - j
+            if (i >= 0) != (j >= 0) && (r >= 0) != (i >= 0) {
+                return record.real(fnum(x) - fnum(y))
+            }
+            return record.integer(r)
+        }
+        if op == "*" {
+            if i != 0 && j != 0 {
+                r: int = i * j
+                if r / j != i || (i == -1 && j == -9223372036854775807 - 1) || (j == -1 && i == -9223372036854775807 - 1) {
+                    return record.real(fnum(x) * fnum(y))
+                }
+                return record.integer(r)
+            }
+            return record.integer(0)
+        }
+        if op == "/" {
+            if j == 0 {
+                return record.none()
+            }
+            if i == -9223372036854775807 - 1 && j == -1 {
+                return record.real(9223372036854775808.0)
+            }
+            return record.integer(i / j)
+        }
+        if j == 0 { // %
+            return record.none()
+        }
+        if j == -1 {
+            return record.integer(0)
+        }
+        return record.integer(i % j)
+    }
+    f: float = fnum(x)
+    g: float = fnum(y)
+    if op == "+" {
+        return finite(f + g)
+    }
+    if op == "-" {
+        return finite(f - g)
+    }
+    if op == "*" {
+        return finite(f * g)
+    }
+    if op == "/" {
+        if g == 0.0 {
+            return record.none()
+        }
+        return finite(f / g)
+    }
+    // % of reals: as integers (text by the integer it starts with)
+    m: int = inum(a)
+    n: int = inum(b)
+    if n == 0 {
+        return record.none()
+    }
+    if n == -1 {
+        return record.real(0.0)
+    }
+    r: int = m % n
+    rf: float = convert(r)
+    return record.real(rf)
+}
+
+// finite: NaN becomes NULL
+fn finite(f: float): record.value {
+    if f != f {
+        return record.none()
+    }
+    return record.real(f)
+}
+
+pub fn bitwise(op: str, a: record.value, b: record.value): record.value {
+    if a.kind == record.NULL || b.kind == record.NULL {
+        return record.none()
+    }
+    i: int = inum(a)
+    j: int = inum(b)
+    if op == "&" {
+        return record.integer(i & j)
+    }
+    if op == "|" {
+        return record.integer(i | j)
+    }
+    if j <= -64 { // shifting the other way by 64 or more
+        if op == ">>" {
+            return record.integer(0)
+        }
+        if i < 0 {
+            return record.integer(-1)
+        }
+        return record.integer(0)
+    }
+    if op == ">>" {
+        if j < 0 {
+            return shl(i, 0 - j)
+        }
+        if j >= 64 {
+            if i < 0 {
+                return record.integer(-1)
+            }
+            return record.integer(0)
+        }
+        return record.integer(i >> j)
+    }
+    if j < 0 {
+        if 0 - j >= 64 {
+            if i < 0 {
+                return record.integer(-1)
+            }
+            return record.integer(0)
+        }
+        return record.integer(i >> (0 - j))
+    }
+    return shl(i, j)
+}
+
+fn shl(i: int, j: int): record.value {
+    if j >= 64 {
+        return record.integer(0)
+    }
+    return record.integer(i << j)
+}
+
+// ---- LIKE and GLOB ----
+
+// cstr is text up to its first 0 byte
+pub fn cstr(s: str): str {
+    z: int = s.index(record.zero())
+    if z < 0 {
+        return s
+    }
+    return s.part(0, z)
+}
+
+// like matches text against a LIKE pattern: % any characters, _ one; ASCII
+// letters in any case; esc ("" for none) makes the next character itself
+pub fn like(pattern: str, s: str, esc: str): bool {
+    return likeat(lower(pattern).chars(), 0, lower(s).chars(), 0, lower(esc))
+}
+
+fn likeat(p: [str], i: int, s: [str], j: int, esc: str): bool {
+    while i < len(p) {
+        c: str = p[i]
+        if c == esc && esc != "" {
+            i = i + 1
+            if i >= len(p) {
+                return false
+            }
+            if j >= len(s) || s[j] != p[i] {
+                return false
+            }
+            i = i + 1
+            j = j + 1
+            skip
+        }
+        if c == "%" {
+            while i < len(p) && (p[i] == "%" || p[i] == "_") { // a run of them
+                if p[i] == "_" {
+                    if j >= len(s) {
+                        return false
+                    }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            if i == len(p) {
+                return true
+            }
+            while j <= len(s) {
+                if likeat(p, i, s, j, esc) {
+                    return true
+                }
+                j = j + 1
+            }
+            return false
+        }
+        if j >= len(s) {
+            return false
+        }
+        if c != "_" && c != s[j] {
+            return false
+        }
+        i = i + 1
+        j = j + 1
+    }
+    return j == len(s)
+}
+
+// glob matches text against a GLOB pattern: * ? [...] [^...], in case
+pub fn glob(pattern: str, s: str): bool {
+    return globat(pattern.chars(), 0, s.chars(), 0)
+}
+
+fn globat(p: [str], i: int, s: [str], j: int): bool {
+    while i < len(p) {
+        c: str = p[i]
+        if c == "*" {
+            while i < len(p) && (p[i] == "*" || p[i] == "?") {
+                if p[i] == "?" {
+                    if j >= len(s) {
+                        return false
+                    }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            if i == len(p) {
+                return true
+            }
+            while j <= len(s) {
+                if globat(p, i, s, j) {
+                    return true
+                }
+                j = j + 1
+            }
+            return false
+        }
+        if j >= len(s) {
+            return false
+        }
+        if c == "?" {
+            i = i + 1
+            j = j + 1
+            skip
+        }
+        if c == "[" {
+            k: int = i + 1
+            invert: bool = false
+            if k < len(p) && p[k] == "^" {
+                invert = true
+                k = k + 1
+            }
+            found: bool = false
+            first: bool = true
+            while k < len(p) && (p[k] != "]" || first) {
+                if k + 2 < len(p) && p[k + 1] == "-" && p[k + 2] != "]" {
+                    if s[j] >= p[k] && s[j] <= p[k + 2] {
+                        found = true
+                    }
+                    k = k + 3
+                } else {
+                    if s[j] == p[k] {
+                        found = true
+                    }
+                    k = k + 1
+                }
+                first = false
+            }
+            if k >= len(p) { // no ]: no match
+                return false
+            }
+            if found == invert {
+                return false
+            }
+            i = k + 1
+            j = j + 1
+            skip
+        }
+        if c != s[j] {
+            return false
+        }
+        i = i + 1
+        j = j + 1
+    }
+    return j == len(s)
+}
+
+// ---- functions ----
+
+pub fn isaggregate(name: str, args: int, star: bool): bool {
+    if name == "count" || name == "sum" || name == "total" || name == "avg" || name == "group_concat" {
+        return true
+    }
+    if (name == "json_group_array" && args == 1) || (name == "json_group_object" && args == 2) {
+        return true
+    }
+    return (name == "min" || name == "max") && args == 1
+}
+
+// substr is SQLite's substr(x, from, count): characters of text, bytes of
+// a BLOB
+fn substr(v: record.value, p1: int, p2: int, counted: bool): record.value {
+    blob: bool = v.kind == record.BLOB
+    chars: [str] = []
+    bytes: [byte] = []
+    n: int = 0
+    if blob {
+        bytes = convert(v.s)
+        n = len(bytes)
+        if n == 0 { // (SQLite: an empty BLOB has no bytes to take from)
+            return record.none()
+        }
+    } else {
+        chars = cstr(text(v)).chars() // (text: up to a 0 byte)
+        n = len(chars)
+    }
+    neg: bool = false
+    if !counted {
+        p2 = n + 1
+    } else if p2 < 0 {
+        p2 = 0 - p2
+        neg = true
+    }
+    if p1 < 0 {
+        p1 = p1 + n
+        if p1 < 0 {
+            p2 = p2 + p1
+            if p2 < 0 {
+                p2 = 0
+            }
+            p1 = 0
+        }
+    } else if p1 > 0 {
+        p1 = p1 - 1
+    } else if p2 > 0 {
+        p2 = p2 - 1
+    }
+    if neg {
+        p1 = p1 - p2
+        if p1 < 0 {
+            p2 = p2 + p1
+            p1 = 0
+        }
+    }
+    if p1 > n {
+        p1 = n
+    }
+    end: int = p1 + p2
+    if end > n {
+        end = n
+    }
+    if end < p1 {
+        end = p1
+    }
+    if blob {
+        s: str = convert(bytes.part(p1, end))
+        return record.blob(s)
+    }
+    return record.text(chars.part(p1, end).join(""))
+}
+
+fn trimset(s: str, chars: str, left: bool, right: bool): str {
+    cs: [str] = s.chars()
+    drop: [str] = chars.chars()
+    i: int = 0
+    j: int = len(cs)
+    if left {
+        while i < j && drop.has(cs[i]) {
+            i = i + 1
+        }
+    }
+    if right {
+        while j > i && drop.has(cs[j - 1]) {
+            j = j - 1
+        }
+    }
+    return cs.part(i, j).join("")
+}
+
+// quote is a value as an SQL literal
+pub fn quote(v: record.value): str {
+    if v.kind == record.NULL {
+        return "NULL"
+    }
+    if v.kind == record.INTEGER {
+        return text(v)
+    }
+    if v.kind == record.REAL { // 15 digits if they read back as it, else 17
+        t: str = realtext(v.f)
+        back: float = 0.0
+        err: error = nil
+        try err {
+            back = convert(t)
+        }
+        if err == nil && back == v.f {
+            return t
+        }
+        return expform(v.f)
+    }
+    if v.kind == record.BLOB {
+        return "X'${v.s.hex().upper()}'"
+    }
+    return "'${cstr(v.s).replace("'", "''")}'" // (up to a 0 byte)
+}
+
+// expform writes a real with all the digits SQLite gets for it and an
+// exponent, as its "%!0.20e" (-6.66666666666666657e-02)
+fn expform(f: float): str {
+    sign: str = ""
+    if f < 0.0 {
+        sign = "-"
+        f = 0.0 - f
+    }
+    r: fp.decimal = fp.decode(f)
+    digits: str = r.digits
+    while len(digits) > 1 && digits.ends("0") {
+        digits = digits.part(0, len(digits) - 1)
+    }
+    if len(digits) == 1 {
+        digits = "${digits}0"
+    }
+    exp: int = r.exp
+    es: str = "+"
+    if exp < 0 {
+        es = "-"
+        exp = 0 - exp
+    }
+    return "${sign}${digits.part(0, 1)}.${digits.part(1, len(digits))}e${es}${"${exp}".lpad(2, "0")}"
+}
+
+// call calls a scalar function
+pub fn call(name: str, args: [record.value]): record.value {
+    n: int = len(args)
+    if name == "length" {
+        want(name, n, 1, 1)
+        v: record.value = args[0]
+        if v.kind == record.NULL {
+            return v
+        }
+        if v.kind == record.BLOB {
+            return record.integer(record.bytesize(v.s))
+        }
+        return record.integer(len(cstr(text(v)))) // (characters up to a 0 byte)
+    }
+    if name == "lower" || name == "upper" {
+        want(name, n, 1, 1)
+        if args[0].kind == record.NULL {
+            return args[0]
+        }
+        if name == "lower" {
+            return record.text(lower(text(args[0])))
+        }
+        return record.text(upper(text(args[0])))
+    }
+    if name == "substr" || name == "substring" {
+        want(name, n, 2, 3)
+        if args[0].kind == record.NULL || args[1].kind == record.NULL || (n == 3 && args[2].kind == record.NULL) {
+            return record.none()
+        }
+        count: int = 0
+        if n == 3 {
+            count = inum(args[2])
+        }
+        return substr(args[0], inum(args[1]), count, n == 3)
+    }
+    if name == "trim" || name == "ltrim" || name == "rtrim" {
+        want(name, n, 1, 2)
+        if args[0].kind == record.NULL || (n == 2 && args[1].kind == record.NULL) {
+            return record.none()
+        }
+        chars: str = " "
+        if n == 2 {
+            chars = text(args[1])
+        }
+        return record.text(trimset(text(args[0]), chars, name != "rtrim", name != "ltrim"))
+    }
+    if name == "replace" {
+        want(name, n, 3, 3)
+        if args[0].kind == record.NULL || args[1].kind == record.NULL {
+            return record.none()
+        }
+        what: str = text(args[1])
+        if what == "" || what.starts(record.zero()) { // the text as it is (SQLite: a pattern that starts with a 0 byte is empty)
+            return record.text(text(args[0]))
+        }
+        if args[2].kind == record.NULL {
+            return record.none()
+        }
+        return record.text(text(args[0]).replace(what, text(args[2])))
+    }
+    if name == "instr" {
+        want(name, n, 2, 2)
+        if args[0].kind == record.NULL || args[1].kind == record.NULL {
+            return record.none()
+        }
+        return record.integer(text(args[0]).index(text(args[1])) + 1)
+    }
+    if name == "abs" {
+        want(name, n, 1, 1)
+        v: record.value = args[0]
+        if v.kind == record.NULL {
+            return v
+        }
+        if v.kind == record.TEXT || v.kind == record.BLOB { // as a real, always
+            f: float = fnum(v)
+            if f < 0.0 {
+                f = 0.0 - f
+            }
+            return record.real(f)
+        }
+        if v.kind == record.INTEGER {
+            if v.i == -9223372036854775807 - 1 {
+                db.fail("sqlite: integer overflow")
+            }
+            if v.i < 0 {
+                return record.integer(0 - v.i)
+            }
+            return v
+        }
+        if v.f < 0.0 {
+            return record.real(0.0 - v.f)
+        }
+        return v
+    }
+    if name == "round" {
+        want(name, n, 1, 2)
+        if args[0].kind == record.NULL || (n == 2 && args[1].kind == record.NULL) {
+            return record.none()
+        }
+        digits: int = 0
+        if n == 2 {
+            digits = inum(args[1])
+        }
+        if digits < 0 {
+            digits = 0
+        }
+        if digits > 30 {
+            digits = 30
+        }
+        f: float = fnum(args[0])
+        if f < -4503599627370496.0 || f > 4503599627370496.0 {
+            return record.real(f)
+        }
+        if digits == 0 {
+            if f < 0.0 {
+                k: int = truncate(f - 0.5)
+                kf: float = convert(k)
+                return record.real(kf)
+            }
+            k: int = truncate(f + 0.5)
+            kf: float = convert(k)
+            return record.real(kf)
+        }
+        scale: float = 1.0
+        i: int = 0
+        while i < digits {
+            scale = scale * 10.0
+            i = i + 1
+        }
+        x: float = f * scale
+        if x < -4503599627370496.0 || x > 4503599627370496.0 {
+            return record.real(f)
+        }
+        k: int = 0
+        if x < 0.0 {
+            k = truncate(x - 0.5)
+        } else {
+            k = truncate(x + 0.5)
+        }
+        kf: float = convert(k)
+        return record.real(kf / scale)
+    }
+    if name == "coalesce" || name == "ifnull" {
+        if name == "ifnull" {
+            want(name, n, 2, 2)
+        } else if n < 2 {
+            db.fail("sqlite: wrong number of arguments to function coalesce()")
+        }
+        found: record.value = record.none()
+        args.walk(a) {
+            if a.kind != record.NULL {
+                found = a
+                stop
+            }
+        }
+        return found
+    }
+    if name == "nullif" {
+        want(name, n, 2, 2)
+        if record.compare(args[0], args[1]) == 0 {
+            return record.none()
+        }
+        return args[0]
+    }
+    if name == "typeof" {
+        want(name, n, 1, 1)
+        names: [str] = ["null", "integer", "real", "text", "blob"]
+        return record.text(names[args[0].kind])
+    }
+    if name == "hex" {
+        want(name, n, 1, 1)
+        if args[0].kind == record.BLOB {
+            return record.text(args[0].s.hex().upper())
+        }
+        return record.text(text(args[0]).hex().upper())
+    }
+    if name == "quote" {
+        want(name, n, 1, 1)
+        return record.text(quote(args[0]))
+    }
+    if name == "min" || name == "max" {
+        if n < 2 {
+            db.fail("sqlite: wrong number of arguments to function ${name}()")
+        }
+        best: record.value = args[0]
+        hasnull: bool = false
+        i: int = 0
+        while i < n {
+            a: record.value = args[i]
+            if a.kind == record.NULL {
+                hasnull = true
+            }
+            if i > 0 {
+                c: int = record.compare(best, a)
+                // (SQLite: min takes the last of equal values, max the first)
+                if (name == "min" && c >= 0) || (name == "max" && c < 0) {
+                    best = a
+                }
+            }
+            i = i + 1
+        }
+        if hasnull {
+            return record.none()
+        }
+        return best
+    }
+    if name == "char" {
+        out: str = ""
+        args.walk(a) {
+            if a.kind != record.NULL {
+                out = "${out}${codepoint(inum(a))}"
+            }
+        }
+        return record.text(out)
+    }
+    if name == "unicode" {
+        want(name, n, 1, 1)
+        if args[0].kind == record.NULL {
+            return args[0]
+        }
+        b: [byte] = convert(text(args[0]))
+        if len(b) == 0 || b[0] == 0 {
+            return record.none()
+        }
+        return record.integer(decode(b))
+    }
+    if name == "sign" {
+        want(name, n, 1, 1)
+        v: record.value = args[0]
+        if v.kind == record.NULL || (v.kind == record.TEXT && numeric(v.s) == nil) || v.kind == record.BLOB {
+            return record.none()
+        }
+        f: float = fnum(v)
+        if f > 0.0 {
+            return record.integer(1)
+        }
+        if f < 0.0 {
+            return record.integer(-1)
+        }
+        return record.integer(0)
+    }
+    if name == "zeroblob" {
+        want(name, n, 1, 1)
+        k: int = inum(args[0])
+        b: buffer = buffer()
+        i: int = 0
+        while i < k {
+            b.write(0)
+            i = i + 1
+        }
+        s: str = convert(b)
+        return record.blob(s)
+    }
+    if name == "random" {
+        want(name, n, 0, 0)
+        return record.integer(random.int(-9223372036854775807, 9223372036854775807))
+    }
+    if name == "concat" || name == "concat_ws" {
+        if n == 0 || (name == "concat_ws" && n < 2) {
+            db.fail("sqlite: wrong number of arguments to function ${name}()")
+        }
+        sep: str = ""
+        from: int = 0
+        if name == "concat_ws" {
+            if args[0].kind == record.NULL {
+                return record.none()
+            }
+            sep = text(args[0])
+            from = 1
+        }
+        parts: [str] = []
+        args.part(from, n).walk(v) {
+            if v.kind != record.NULL {
+                t: str = text(v)
+                if t != "" { // (an empty value adds no separator)
+                    parts[] = t
+                }
+            }
+        }
+        return record.text(parts.join(sep))
+    }
+    if name == "octet_length" {
+        want(name, n, 1, 1)
+        if args[0].kind == record.NULL {
+            return args[0]
+        }
+        return record.integer(record.bytesize(text(args[0])))
+    }
+    if name == "likely" || name == "unlikely" {
+        want(name, n, 1, 1)
+        return args[0]
+    }
+    if name == "likelihood" {
+        want(name, n, 2, 2)
+        return args[0]
+    }
+    if name == "sqlite_version" {
+        want(name, n, 0, 0)
+        return record.text("3.45.3")
+    }
+    db.fail("sqlite: no such function: ${name}")
+    return record.none()
+}
+
+fn want(name: str, n: int, least: int, most: int) {
+    if n < least || n > most {
+        db.fail("sqlite: wrong number of arguments to function ${name}()")
+    }
+}
+
+// codepoint is the character with that code
+fn codepoint(c: int): str {
+    b: buffer = buffer()
+    if c < 0x80 {
+        b.write(c, 1)
+    } else if c < 0x800 {
+        b.write(0xC0 | (c >> 6), 1)
+        b.write(0x80 | (c & 0x3F), 1)
+    } else if c < 0x10000 {
+        b.write(0xE0 | (c >> 12), 1)
+        b.write(0x80 | ((c >> 6) & 0x3F), 1)
+        b.write(0x80 | (c & 0x3F), 1)
+    } else {
+        b.write(0xF0 | ((c >> 18) & 0x07), 1)
+        b.write(0x80 | ((c >> 12) & 0x3F), 1)
+        b.write(0x80 | ((c >> 6) & 0x3F), 1)
+        b.write(0x80 | (c & 0x3F), 1)
+    }
+    s: str = convert(b)
+    return s
+}
+
+// decode is the code of the first character of UTF-8 bytes, as SQLite
+// reads it (sqlite3Utf8Read): a broken one is U+FFFD
+fn decode(b: [byte]): int {
+    c: int = convert(b[0])
+    if c < 0xC0 {
+        return c
+    }
+    // the lead byte's bits (sqlite3Utf8Trans1)
+    if c < 0xE0 {
+        c = c - 0xC0
+    } else if c < 0xF0 {
+        c = c - 0xE0
+    } else if c < 0xF8 {
+        c = c - 0xF0
+    } else if c < 0xFC {
+        c = c - 0xF8
+    } else if c < 0xFE {
+        c = c - 0xFC
+    } else {
+        c = 0
+    }
+    i: int = 1
+    while i < len(b) && (b[i] & 0xC0) == 0x80 {
+        x: int = convert(b[i])
+        c = (c << 6) + (x & 0x3F)
+        i = i + 1
+    }
+    if c < 0x80 || (c & 0xFFFFF800) == 0xD800 || (c & 0xFFFFFFFE) == 0xFFFE {
+        return 0xFFFD
+    }
+    return c
+}
+
+// ---- aggregates ----
+
+// acc is an aggregate's state for one group
+pub obj acc {
+    count: int = 0
+    isum: int = 0          // sum, total, avg: as SQLite's sumStep does it
+    rsum: float = 0.0
+    rerr: float = 0.0      // the error, for Kahan-Babuska-Neumaier summation
+    approx: bool = false   // a real was added (or the integers overflowed)
+    overflow: bool = false
+    best: record.value = record.value {}
+    any: bool = false
+    parts: [str] = []
+    sep: str = ","
+    seen: {str} = {}       // DISTINCT: the values so far
+}
+
+// key is a value as a key for DISTINCT (numbers equal by value)
+pub fn key(v: record.value): str {
+    if v.kind == record.REAL {
+        i: ?int = integral(v.f)
+        if i != nil {
+            return "n${i}"
+        }
+        if v.f == -9223372036854775808.0 { // (-2^63: the smallest integer)
+            return "n-9223372036854775808"
+        }
+        return "r${v.f}"
+    }
+    if v.kind == record.INTEGER {
+        return "n${v.i}"
+    }
+    if v.kind == record.NULL {
+        return "z"
+    }
+    if v.kind == record.TEXT {
+        return "t${v.s}"
+    }
+    return "b${v.s}"
+}
+
+// rowkey is a value as a key for SELECT DISTINCT, which keeps 1 and 1.0
+// apart (GROUP BY and count(DISTINCT x) don't)
+pub fn rowkey(v: record.value): str {
+    if v.kind == record.REAL {
+        f: float = v.f
+        if f == 0.0 {
+            return "r0"
+        }
+        return "r${f}"
+    }
+    return key(v)
+}
+
+// step adds a row's value to an aggregate; false if DISTINCT dropped it
+pub fn step(name: str, a: acc, args: [record.value], distinct: bool, star: bool, coll: int): bool {
+    if star {
+        a.count = a.count + 1
+        return true
+    }
+    v: record.value = record.none()
+    if len(args) > 0 {
+        v = args[0]
+    }
+    if v.kind == record.NULL {
+        return false
+    }
+    if distinct {
+        k: str = key(v)
+        if coll == NOCASE && v.kind == record.TEXT {
+            k = "t${lower(v.s)}"
+        }
+        if has(a.seen, k) {
+            return false
+        }
+        a.seen[] = k
+    }
+    a.count = a.count + 1
+    if name == "sum" || name == "total" || name == "avg" {
+        // an integer, or text that is one, adds as an integer; anything
+        // else as a real (text that isn't a number as 0.0)
+        n: record.value = v
+        if v.kind == record.TEXT {
+            x: ?record.value = numeric(v.s)
+            if x != nil {
+                n = x
+            } else {
+                n = record.real(fnum(v))
+            }
+        } else if v.kind == record.BLOB { // a BLOB adds as a real
+            n = record.real(fnum(v))
+        }
+        if !a.approx {
+            if n.kind != record.INTEGER {
+                kbninit(a, a.isum)
+                a.approx = true
+                kbn(a, fnum(n))
+            } else {
+                r: int = a.isum + n.i
+                if (a.isum >= 0) == (n.i >= 0) && (r >= 0) != (a.isum >= 0) {
+                    a.overflow = true
+                    kbninit(a, a.isum)
+                    a.approx = true
+                    kbnint(a, n.i)
+                } else {
+                    a.isum = r
+                }
+            }
+        } else if n.kind == record.INTEGER {
+            kbnint(a, n.i)
+        } else {
+            a.overflow = false
+            kbn(a, fnum(n))
+        }
+    } else if name == "min" || name == "max" {
+        c: int = 0
+        if a.any {
+            c = order(v, a.best, coll)
+        }
+        if !a.any || (name == "min" && c < 0) || (name == "max" && c > 0) {
+            a.best = v
+            a.any = true
+            return true
+        }
+        return false
+    } else if name == "group_concat" {
+        if len(args) > 1 && len(a.parts) > 0 {
+            a.parts[] = text(args[1])
+        } else if len(a.parts) > 0 {
+            a.parts[] = ","
+        }
+        a.parts[] = text(v)
+    }
+    return true
+}
+
+// kbn adds r to a sum with Kahan-Babuska-Neumaier summation, as SQLite
+// does (kahanBabuskaNeumaierStep)
+fn kbn(a: acc, r: float) {
+    s: float = a.rsum
+    t: float = s + r
+    if abs(s) > abs(r) {
+        a.rerr = a.rerr + ((s - t) + r)
+    } else {
+        a.rerr = a.rerr + ((r - t) + s)
+    }
+    a.rsum = t
+}
+
+fn abs(f: float): float {
+    if f < 0.0 {
+        return 0.0 - f
+    }
+    return f
+}
+
+// kbnint adds an integer: a large one in two parts
+fn kbnint(a: acc, i: int) {
+    if i <= -4503599627370496 || i >= 4503599627370496 {
+        small: int = i % 16384
+        big: float = convert(i - small)
+        part: float = convert(small)
+        kbn(a, big)
+        kbn(a, part)
+        return
+    }
+    f: float = convert(i)
+    kbn(a, f)
+}
+
+// kbninit starts the real sum at an integer
+fn kbninit(a: acc, i: int) {
+    if i <= -4503599627370496 || i >= 4503599627370496 {
+        small: int = i % 16384
+        big: float = convert(i - small)
+        part: float = convert(small)
+        a.rsum = big
+        a.rerr = part
+        return
+    }
+    f: float = convert(i)
+    a.rsum = f
+    a.rerr = 0.0
+}
+
+// kbnsum is the sum: with its error, unless that is infinite or NaN
+fn kbnsum(a: acc): float {
+    e: float = a.rerr
+    if e != e || e > 1.7976931348623157e308 || e < -1.7976931348623157e308 {
+        return a.rsum
+    }
+    return a.rsum + e
+}
+
+// final is an aggregate's result
+// unstep takes a row's values out of an aggregate, as SQLite's xInverse
+// functions do for a window's frame (count, sum, total, avg, group_concat)
+pub fn unstep(name: str, a: acc, args: [record.value], star: bool) {
+    if star {
+        a.count = a.count - 1
+        return
+    }
+    v: record.value = record.none()
+    if len(args) > 0 {
+        v = args[0]
+    }
+    if v.kind == record.NULL {
+        return
+    }
+    if name == "count" {
+        a.count = a.count - 1
+        return
+    }
+    if name == "sum" || name == "total" || name == "avg" {
+        a.count = a.count - 1
+        n: record.value = v // sqlite3_value_numeric_type: text that is a number is one
+        if v.kind == record.TEXT {
+            x: ?record.value = numeric(v.s)
+            if x != nil {
+                n = x
+            }
+        }
+        if !a.approx {
+            a.isum = a.isum - inum(n)
+        } else if n.kind == record.INTEGER {
+            if n.i != -9223372036854775807 - 1 {
+                kbnint(a, 0 - n.i)
+            } else {
+                kbnint(a, 9223372036854775807)
+                kbnint(a, 1)
+            }
+        } else {
+            kbn(a, 0.0 - fnum(n))
+        }
+        return
+    }
+    if name == "group_concat" {
+        if len(a.parts) > 2 {
+            a.parts = a.parts.part(2, len(a.parts))
+        } else {
+            a.parts = []
+        }
+    }
+}
+
+pub fn final(name: str, a: acc): record.value {
+    if name == "count" {
+        return record.integer(a.count)
+    }
+    if name == "sum" {
+        if a.count == 0 {
+            return record.none()
+        }
+        if a.approx {
+            if a.overflow {
+                db.fail("sqlite: integer overflow")
+            }
+            return record.real(kbnsum(a))
+        }
+        return record.integer(a.isum)
+    }
+    if name == "total" {
+        if a.approx {
+            return record.real(kbnsum(a))
+        }
+        f: float = convert(a.isum)
+        return record.real(f)
+    }
+    if name == "avg" {
+        if a.count == 0 {
+            return record.none()
+        }
+        r: float = 0.0
+        if a.approx {
+            r = kbnsum(a)
+        } else {
+            r = convert(a.isum)
+        }
+        c: float = convert(a.count)
+        return record.real(r / c)
+    }
+    if name == "min" || name == "max" {
+        if !a.any {
+            return record.none()
+        }
+        return a.best
+    }
+    if len(a.parts) == 0 {
+        return record.none()
+    }
+    return record.text(a.parts.join(""))
+}

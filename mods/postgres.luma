@@ -1,0 +1,646 @@
+// postgres: a driver for PostgreSQL, for Luma's db layer.
+//
+//   import "postgres"
+//   conn: db = db.open(postgres.connect("user:password@localhost:5432/shop"))
+//
+// connect takes user:password@host:port/database?options:
+//   - the host is localhost, the port 5432, and the database the user's
+//     name when left out ("ann@/shop", "ann:secret@db.example.com");
+//   - the password can hold @ and : (the text splits at the last @);
+//   - it can start with postgres:// or postgresql://, as URLs do; then
+//     %40 and the like in the user, password and database are decoded;
+//   - options: tls=true (encrypted, the certificate checked as https
+//     does), tls=insecure (encrypted, the certificate not checked),
+//     ca=file.pem (encrypted, trusting that authority as well),
+//     timeout=seconds (to connect, and for each answer; none by default
+//     for answers).
+//
+// Logins: SCRAM-SHA-256 (the default), md5, and the password itself
+// (only over tls).
+//
+// Statements go by the extended protocol: one statement each, its values
+// apart from the SQL as text, which the server reads as the types the SQL
+// needs. Each connection keeps up to 64 statements prepared, by their SQL.
+//
+// Rows: integers, float4 and float8 are numbers (NaN and Infinity are
+// str); bool is true or false; NULL is null; json and jsonb are json;
+// numeric is a str (no digits are lost); dates and times are str
+// ("2024-12-25 14:30:00", DateStyle ISO); bytea is a str of its bytes;
+// arrays, uuid and the rest are str as PostgreSQL writes them.
+//
+// exec gives the rows changed; with RETURNING, its first column of the
+// first row (a number) is the id that inserted() gives.
+
+lock KEEP: int = 64 // prepared statements kept per connection
+
+// type numbers (OIDs)
+lock T_BOOL: int = 16
+lock T_BYTEA: int = 17
+lock T_INT8: int = 20
+lock T_INT2: int = 21
+lock T_INT4: int = 23
+lock T_OID: int = 26
+lock T_JSON: int = 114
+lock T_FLOAT4: int = 700
+lock T_FLOAT8: int = 701
+lock T_JSONB: int = 3802
+
+// column is what a result says about one of its columns
+obj column {
+    name: str = ""
+    kind: int = 0
+}
+
+// answer is a statement's result: its rows, or what it changed
+obj answer {
+    rows: [json] = []
+    changed: int = 0
+    id: int = 0
+}
+
+pub obj conn: db.driver {
+    sock: tcp
+    host: str = ""
+    secure: bool = false
+    stmts: {str: str} = {}   // SQL -> the name of its prepared statement
+    count: int = 0           // statements prepared so far, for their names
+    idle: bool = true        // not in a transaction
+    failed: str = ""         // the last statement's error, and its code
+    code: str = ""
+
+    fn query(sql: str, params: [json]): [json] {
+        return self.run(sql, params).rows
+    }
+
+    fn exec(sql: str, params: [json]): db.result {
+        a: answer = self.run(sql, params)
+        return db.result { changed: a.changed, id: a.id }
+    }
+
+    fn mark(n: int): str {
+        return "$${n}"
+    }
+
+    fn close() {
+        err: error = nil
+        try err {
+            self.send(88, buffer()) // Terminate
+        }
+        self.sock.close()
+    }
+
+    // run sends a statement and its values, and reads its answer. A
+    // prepared statement that no longer fits (the table changed) is
+    // prepared again, outside a transaction (in one, the error ended it).
+    fn run(sql: str, params: [json]): answer {
+        a: answer = self.once(sql, params)
+        if self.failed != "" && (self.code == "0A000" || self.code == "26000") && self.idle {
+            a = self.once(sql, params)
+        }
+        if self.failed != "" {
+            db.fail(self.failed)
+        }
+        return a
+    }
+
+    // once sends a statement: Parse (the first time), Bind, Describe,
+    // Execute and Sync go together
+    fn once(sql: str, params: [json]): answer {
+        out: buffer = buffer()
+        out.big()
+        name: str = ""
+        fresh: bool = !has(self.stmts, sql)
+        if fresh {
+            if len(self.stmts) >= KEEP { // let go of the oldest
+                old: str = ""
+                self.stmts.walk(k, n) {
+                    old = k
+                    stop
+                }
+                c: buffer = buffer()
+                c.write(83) // S: a statement
+                c.write(self.stmts[old])
+                c.write(0)
+                put(out, 67, c) // Close
+                remove(self.stmts, old)
+            }
+            self.count = self.count + 1
+            name = "luma${self.count}"
+            p: buffer = buffer()
+            p.big()
+            p.write(name)
+            p.write(0)
+            p.write(sql)
+            p.write(0)
+            p.write(0, 2) // the server works out the values' types
+            put(out, 80, p) // Parse
+        } else {
+            name = self.stmts[sql]
+        }
+        b: buffer = buffer()
+        b.big()
+        b.write(0) // the unnamed portal
+        b.write(name)
+        b.write(0)
+        b.write(0, 2) // the values as text
+        b.write(len(params), 2)
+        params.walk(v) {
+            if v is null {
+                b.write(0xFFFFFFFF, 4) // -1: NULL
+                skip
+            }
+            text: str = ""
+            if v is bool {
+                yes: bool = convert(v)
+                if yes {
+                    text = "true"
+                } else {
+                    text = "false"
+                }
+            } else {
+                text = convert(v) // a str; a number, array or object as its JSON
+            }
+            data: buffer = buffer(text)
+            b.write(len(data), 4)
+            b.write(data)
+        }
+        b.write(0, 2) // the results as text
+        put(out, 66, b) // Bind
+        d: buffer = buffer([80, 0]) // the unnamed portal
+        put(out, 68, d) // Describe
+        e: buffer = buffer()
+        e.big()
+        e.write(0)
+        e.write(0, 4) // all its rows
+        put(out, 69, e) // Execute
+        put(out, 83, buffer()) // Sync
+        self.sock.write(out)
+        return self.result(sql, name, fresh)
+    }
+
+    // result reads the answer, up to ReadyForQuery; an error is left in
+    // failed and code
+    fn result(sql: str, name: str, fresh: bool): answer {
+        a: answer = answer {}
+        cols: [column] = []
+        self.failed = ""
+        self.code = ""
+        while true {
+            m: buffer = self.next()
+            t: int = m.read(1)
+            if t == 49 { // ParseComplete: keep the statement
+                self.stmts[sql] = name
+            } else if t == 84 { // RowDescription
+                cols = describe(m)
+            } else if t == 68 { // DataRow
+                a.rows[] = row(m, cols)
+            } else if t == 67 { // CommandComplete
+                tag: str = m.until(0)
+                parts: [str] = tag.split(" ")
+                err: error = nil
+                try err {
+                    a.changed = convert(parts[len(parts) - 1])
+                }
+                if len(a.rows) > 0 && len(cols) > 0 && (parts[0] == "INSERT" || parts[0] == "UPDATE" || parts[0] == "DELETE" || parts[0] == "MERGE") {
+                    first: json = a.rows[0][cols[0].name] // RETURNING id
+                    if first is int {
+                        a.id = convert(first)
+                    }
+                }
+            } else if t == 69 { // ErrorResponse: the rest is skipped up to ReadyForQuery
+                fields: {str: str} = errors(m)
+                self.code = fields["C"]
+                self.failed = "postgres: ${self.code} ${fields["M"]}"
+            } else if t == 90 { // ReadyForQuery: I idle, T in a transaction, E in a failed one
+                status: str = m.read(1)
+                self.idle = status == "I"
+                stop
+            }
+            // BindComplete, NoData, CloseComplete, EmptyQueryResponse: nothing to do
+        }
+        if self.code == "0A000" || self.code == "26000" { // a plan that no longer fits, a statement gone
+            remove(self.stmts, sql)
+        }
+        return a
+    }
+
+    // send writes one message
+    fn send(t: int, body: buffer) {
+        out: buffer = buffer()
+        out.big()
+        put(out, t, body)
+        self.sock.write(out)
+    }
+
+    // next reads the next message (after its type and length), but not
+    // notices, notifications and parameters, which it skips
+    fn next(): buffer {
+        while true {
+            h: buffer = self.sock.read(5)
+            h.big()
+            t: int = h.read(1)
+            n: int = h.read(4)
+            m: buffer = buffer()
+            m.write(t, 1)
+            if n > 4 {
+                body: buffer = self.sock.read(n - 4)
+                m.write(body)
+            }
+            m.big()
+            if t != 78 && t != 65 && t != 83 { // NoticeResponse, NotificationResponse, ParameterStatus
+                return m
+            }
+        }
+        return buffer()
+    }
+
+    // login starts the session and logs in
+    fn login(user: str, password: str, database: str, tls: str, ca: str) {
+        if tls != "" {
+            ask: buffer = buffer()
+            ask.big()
+            ask.write(8, 4)
+            ask.write(80877103, 4) // SSLRequest
+            self.sock.write(ask)
+            yes: str = self.sock.read(1)
+            if yes != "S" {
+                db.fail("postgres: ${self.host} doesn't offer TLS")
+            }
+            if tls == "insecure" {
+                self.sock.insecure()
+            } else if ca != "" {
+                self.sock.trust(ca)
+            }
+            self.sock.secure(self.host)
+            self.secure = true
+        }
+        s: buffer = buffer()
+        s.big()
+        s.write(196608, 4) // protocol 3.0
+        pairs: [str] = ["user", user, "database", database, "client_encoding", "UTF8", "DateStyle", "ISO", "application_name", "luma"]
+        pairs.walk(p) {
+            s.write(p)
+            s.write(0)
+        }
+        s.write(0)
+        start: buffer = buffer()
+        start.big()
+        start.write(len(s) + 4, 4)
+        start.write(s)
+        self.sock.write(start)
+        scram: scram_state = scram_state {}
+        while true {
+            m: buffer = self.next()
+            t: int = m.read(1)
+            if t == 69 {
+                fields: {str: str} = errors(m)
+                db.fail("postgres: ${fields["C"]} ${fields["M"]}")
+            }
+            if t == 90 { // ReadyForQuery: logged in
+                return
+            }
+            if t != 82 { // BackendKeyData and the like
+                skip
+            }
+            how: int = m.read(4)
+            if how == 0 { // AuthenticationOk
+                skip
+            }
+            if how == 3 { // the password itself
+                if !self.secure {
+                    db.fail("postgres: the server wants the password itself, which needs TLS: add ?tls=true")
+                }
+                p: buffer = buffer(password)
+                p.write(0)
+                self.send(112, p)
+            } else if how == 5 { // md5
+                salt: [byte] = m.read(4)
+                inner: str = crypto.md5("${password}${user}")
+                b: buffer = buffer(inner)
+                b.write(salt)
+                outer: str = crypto.md5(b)
+                p: buffer = buffer("md5${outer}")
+                p.write(0)
+                self.send(112, p)
+            } else if how == 10 { // SASL: the methods the server has
+                offered: [str] = []
+                while m.remaining() > 1 {
+                    offered[] = m.until(0)
+                }
+                if !offered.has("SCRAM-SHA-256") {
+                    db.fail("postgres: the server wants a login method this driver doesn't have (${offered.join(", ")})")
+                }
+                scram.nonce = crypto.random(18).base64()
+                scram.first = "n=,r=${scram.nonce}"
+                p: buffer = buffer()
+                p.big()
+                p.write("SCRAM-SHA-256")
+                p.write(0)
+                data: buffer = buffer("n,,${scram.first}")
+                p.write(len(data), 4)
+                p.write(data)
+                self.send(112, p)
+            } else if how == 11 { // SASLContinue: the server's salt and rounds
+                server: str = m.read()
+                self.send(112, buffer(scram.answer(password, server)))
+            } else if how == 12 { // SASLFinal: the server's proof
+                final: str = m.read()
+                if !scram.check(final) {
+                    db.fail("postgres: the server's SCRAM proof is wrong")
+                }
+            } else {
+                db.fail("postgres: the server wants login method ${how}, which this driver doesn't have")
+            }
+        }
+    }
+}
+
+// scram_state is a SCRAM-SHA-256 login on its way (RFC 5802, 7677)
+obj scram_state {
+    nonce: str = ""
+    first: str = ""       // client-first-message-bare
+    signature: str = ""   // the server's, expected (base64)
+
+    // answer is the client-final-message to the server-first-message
+    fn answer(password: str, server: str): str {
+        parts: {str: str} = {}
+        server.split(",").walk(p) {
+            if len(p) > 2 {
+                parts[p.part(0, 1)] = p.part(2, len(p))
+            }
+        }
+        if !has(parts, "r") || !has(parts, "s") || !has(parts, "i") || !parts["r"].starts(self.nonce) {
+            db.fail("postgres: an invalid SCRAM answer from the server")
+        }
+        rounds: int = convert(parts["i"])
+        salted: [byte] = hi(password, parts["s"].unbase64(), rounds)
+        client: [byte] = crypto.sha256("Client Key", salted)
+        stored: [byte] = crypto.sha256(client)
+        bare: str = "c=biws,r=${parts["r"]}"
+        auth: str = "${self.first},${server},${bare}"
+        proof: [byte] = xor(client, crypto.sha256(auth, stored))
+        key: [byte] = crypto.sha256("Server Key", salted)
+        mine: [byte] = crypto.sha256(auth, key)
+        self.signature = mine.base64()
+        return "${bare},p=${proof.base64()}"
+    }
+
+    fn check(final: str): bool {
+        return crypto.equal(final, "v=${self.signature}")
+    }
+}
+
+// hi is SCRAM's Hi: PBKDF2 with HMAC-SHA-256, one block
+fn hi(password: str, s: [byte], rounds: int): [byte] {
+    b: buffer = buffer(s)
+    b.big()
+    b.write(1, 4)
+    u: [byte] = crypto.sha256(b, password)
+    out: [byte] = u
+    i: int = 1
+    while i < rounds {
+        u = crypto.sha256(u, password)
+        out = xor(out, u)
+        i = i + 1
+    }
+    return out
+}
+
+fn xor(a: [byte], b: [byte]): [byte] {
+    out: [byte] = []
+    i: int = 0
+    while i < len(a) {
+        out[] = a[i] ^ b[i]
+        i = i + 1
+    }
+    return out
+}
+
+// put adds a message to out: its type, its length, its body
+fn put(out: buffer, t: int, body: buffer) {
+    out.write(t, 1)
+    out.write(len(body) + 4, 4)
+    out.write(body)
+}
+
+// errors reads an ErrorResponse's fields, by their letter
+fn errors(m: buffer): {str: str} {
+    fields: {str: str} = {"C": "", "M": ""}
+    while m.remaining() > 1 {
+        kind: str = m.read(1)
+        fields[kind] = m.until(0)
+    }
+    return fields
+}
+
+// describe reads a RowDescription
+fn describe(m: buffer): [column] {
+    cols: [column] = []
+    n: int = m.read(2)
+    i: int = 0
+    while i < n {
+        c: column = column {}
+        c.name = m.until(0)
+        m.skip(6) // the table, the column's number in it
+        c.kind = m.read(4)
+        m.skip(8) // size, modifier, format
+        cols[] = c
+        i = i + 1
+    }
+    return cols
+}
+
+// row reads a DataRow, and gives the values their types
+fn row(m: buffer, cols: [column]): json {
+    r: json = {}
+    n: int = m.read(2)
+    i: int = 0
+    while i < n {
+        c: column = cols[i]
+        size: int = m.signed(4)
+        i = i + 1
+        if size < 0 {
+            r[c.name] = null
+            skip
+        }
+        s: str = m.read(size)
+        k: int = c.kind
+        if k == T_INT2 || k == T_INT4 || k == T_INT8 || k == T_OID {
+            v: int = convert(s)
+            r[c.name] = v
+        } else if k == T_FLOAT4 || k == T_FLOAT8 {
+            err: error = nil
+            f: float = 0.0
+            try err {
+                f = convert(s)
+            }
+            if err == nil {
+                r[c.name] = f
+            } else {
+                r[c.name] = s // NaN, Infinity
+            }
+        } else if k == T_BOOL {
+            r[c.name] = s == "t"
+        } else if k == T_JSON || k == T_JSONB {
+            j: json = convert(s)
+            r[c.name] = j
+        } else if k == T_BYTEA && s.starts("\\x") {
+            raw: buffer = s.part(2, len(s)).unhex()
+            bytes: str = convert(raw)
+            r[c.name] = bytes
+        } else {
+            r[c.name] = s
+        }
+    }
+    return r
+}
+
+// connect logs in: user:password@host:port/database?options
+pub fn connect(address: str): conn {
+    rest: str = address
+    url: bool = false
+    if rest.starts("postgres://") {
+        rest = rest.part(11, len(rest))
+        url = true
+    } else if rest.starts("postgresql://") {
+        rest = rest.part(13, len(rest))
+        url = true
+    }
+    user: str = ""
+    password: str = ""
+    at: int = last(rest, "@")
+    if at >= 0 {
+        user = rest.part(0, at)
+        rest = rest.part(at + 1, len(rest))
+        colon: int = user.index(":")
+        if colon >= 0 {
+            password = user.part(colon + 1, len(user))
+            user = user.part(0, colon)
+        }
+    }
+    options: {str: str} = {}
+    q: int = rest.index("?")
+    if q >= 0 {
+        rest.part(q + 1, len(rest)).split("&").walk(o) {
+            eq: int = o.index("=")
+            if eq < 0 {
+                options[o] = "true"
+            } else {
+                options[o.part(0, eq)] = o.part(eq + 1, len(o))
+            }
+        }
+        rest = rest.part(0, q)
+    }
+    database: str = ""
+    slash: int = rest.index("/")
+    if slash >= 0 {
+        database = rest.part(slash + 1, len(rest))
+        rest = rest.part(0, slash)
+    }
+    if url {
+        user = unescape(user)
+        password = unescape(password)
+        database = unescape(database)
+    }
+    if database == "" {
+        database = user
+    }
+    host: str = "localhost"
+    port: int = 5432
+    if rest != "" {
+        host = rest
+        colon: int = rest.index(":")
+        if colon >= 0 {
+            host = rest.part(0, colon)
+            err: error = nil
+            try err {
+                port = convert(rest.part(colon + 1, len(rest)))
+            }
+            if err != nil {
+                db.fail("postgres: the port in ${rest} isn't a number")
+            }
+        }
+    }
+    if host == "" {
+        host = "localhost"
+    }
+    tls: str = ""
+    ca: str = ""
+    timeout: float = 0.0
+    options.walk(k, v) {
+        if k == "tls" {
+            if v == "true" || v == "insecure" {
+                tls = v
+            } else if v != "false" {
+                db.fail("postgres: tls is true, insecure or false, not ${v}")
+            }
+        } else if k == "ca" {
+            ca = v
+            tls = "true"
+        } else if k == "timeout" {
+            err: error = nil
+            try err {
+                timeout = convert(v)
+            }
+            if err != nil || timeout < 0.0 {
+                db.fail("postgres: the timeout is seconds, not ${v}")
+            }
+        } else {
+            db.fail("postgres: no option ${k} (there are tls, ca and timeout)")
+        }
+    }
+    if user == "" {
+        db.fail("postgres: the address needs a user: user:password@host/database")
+    }
+    limit: float = timeout
+    if limit == 0.0 {
+        limit = 10.0
+    }
+    sock: tcp = tcp.connect(host, port, limit)
+    sock.timeout(limit)
+    c: conn = conn { sock: sock, host: host }
+    c.login(user, password, database, tls, ca)
+    sock.timeout(timeout)
+    return c
+}
+
+// last is the position of the last s in text, or -1
+fn last(text: str, s: str): int {
+    found: int = -1
+    from: int = 0
+    while true {
+        i: int = text.part(from, len(text)).index(s)
+        if i < 0 {
+            return found
+        }
+        found = from + i
+        from = found + 1
+    }
+}
+
+// unescape decodes a URL's %XX
+fn unescape(s: str): str {
+    if !s.contains("%") {
+        return s
+    }
+    out: buffer = buffer()
+    b: buffer = buffer(s)
+    while b.remaining() > 0 {
+        c: byte = b.read()
+        if c == 37 && b.remaining() >= 2 {
+            hex: str = b.read(2)
+            err: error = nil
+            try err {
+                raw: buffer = hex.unhex()
+                out.write(raw)
+            }
+            if err != nil {
+                out.write("%${hex}")
+            }
+        } else {
+            out.write(c)
+        }
+    }
+    text: str = convert(out)
+    return text
+}
