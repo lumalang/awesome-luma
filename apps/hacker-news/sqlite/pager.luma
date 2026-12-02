@@ -1,0 +1,1025 @@
+// pager: a database file's pages, through a handle, and its 100-byte
+// header (https://www.sqlite.org/fileformat2.html#the_database_header).
+// Pages are numbered from 1; page 1 starts with the header. Pages read
+// are kept in memory, and so are pages changed, until commit writes them;
+// so a rollback only forgets them. Freed pages go to SQLite's free list
+// (trunk pages: the next trunk, how many leaves, the leaves' numbers),
+// and new pages come from it first.
+//
+// Programs share the file by SQLite's locks (byte ranges past the first
+// GiB): SHARED to read, RESERVED to write, PENDING and EXCLUSIVE to
+// commit. A commit first writes the original of every page it changes to
+// the rollback journal (path-journal), syncs it, then writes the pages
+// and syncs the database; deleting the journal is the moment the commit
+// counts. A journal left by a program that stopped before that (a hot
+// journal) is rolled back by the next program that reads the database,
+// Luma or SQLite (https://www.sqlite.org/fileformat2.html#the_rollback_journal,
+// https://www.sqlite.org/lockingv3.html).
+//
+// A database in WAL mode (its header's bytes 18 and 19 are 2) is read and
+// written through its log instead (wal.luma); the program then keeps its
+// SHARED lock until it closes the database, as SQLite does, so that the
+// last program to close it can tell it is the last: it copies the log to
+// the database and deletes it.
+
+import "tree"
+import "wal"
+
+lock PENDING: int = 0x40000000
+lock RESERVED: int = 0x40000001
+lock SHARED: int = 0x40000002
+lock SPAN: int = 510        // the shared range's bytes
+lock SECTOR: int = 512      // the journal header's room
+lock MAGIC: str = "d9d505f920a163d7"
+
+// mark is the state of a transaction at a moment, to go back to (a
+// statement that fails in BEGIN ... COMMIT undoes only its own changes)
+pub obj mark {
+    dirty: {int: str} = {}
+    count: int = 0
+    freehead: int = 0
+    freecount: int = 0
+    cookie: int = 0
+}
+
+pub obj pager {
+    h: ?handle = nil    // the file (nil: a database in memory, ":memory:")
+    path: str = ""
+    memory: bool = false
+    orig: {int: str} = {} // in memory: the pages as the transaction found them
+    first: mark = mark {} // in memory: the transaction's start
+
+    // disk is the file's handle
+    fn disk(): handle {
+        h: ?handle = self.h
+        if h != nil {
+            return h
+        }
+        db.fail("sqlite: internal error: a database in memory has no file")
+        return self.disk()
+    }
+    size: int = 4096    // the page size
+    usable: int = 4096  // without the bytes reserved at each page's end
+    count: int = 0      // how many pages the database has
+    cache: {int: str} = {}
+    nodes: {int: tree.node} = {} // B-tree pages, as read (btree.load)
+    dirty: {int: bool} = {} // pages changed since the last commit
+    freehead: int = 0   // the free list's first trunk page
+    freecount: int = 0  // how many pages it has
+    cookie: int = 0     // the schema cookie: changed with the schema
+    changes: int = 0    // the file change counter
+    vacuum: int = 0     // the largest root page, in auto-vacuum databases
+    zeros: buffer = buffer()  // a page of 0 bytes, for padding
+    started: int = 0    // the page count when the transaction started
+    level: int = 0      // the lock held: 0 none, 1 shared, 2 reserved, 4 exclusive
+    stale: bool = false // another program changed the database since it was last read
+    timeout: float = 5.0 // seconds to wait for another program's lock
+    crash: int = 0      // tests: stop a commit after step 1 (journal), 2 (half the pages), 3 (all)
+    log: ?wal.log = nil // in WAL mode: the log
+    wver: int = 1       // the header's write and read versions: 2 in WAL mode
+    rver: int = 1
+    sync: int = 2       // PRAGMA synchronous
+    autockpt: int = 1000 // PRAGMA wal_autocheckpoint: a checkpoint after a commit leaves this many frames
+
+    // wl is the log
+    fn wl(): wal.log {
+        l: ?wal.log = self.log
+        if l != nil {
+            return l
+        }
+        db.fail("sqlite: internal error: ${self.path} isn't in WAL mode")
+        return self.wl()
+    }
+
+    // journal is the rollback journal's path
+    fn journal(): str {
+        return "${self.path}-journal"
+    }
+
+    // pause waits a moment for another program's lock, failing after the
+    // timeout; waited is how long it waited so far
+    fn pause(waited: float): float {
+        if waited >= self.timeout {
+            db.fail("sqlite: ${self.path} is locked by another program (it waited ${self.timeout} seconds)")
+        }
+        wait(0.01)
+        return waited + 0.01
+    }
+
+    // shared takes a SHARED lock to read, if it has none: then it rolls
+    // back a hot journal, and forgets the pages if another program
+    // changed the database
+    fn shared() {
+        if self.level > 0 {
+            return
+        }
+        if self.memory {
+            self.level = 1
+            return
+        }
+        if self.log == nil {
+            waited: float = 0.0
+            while true {
+                if self.disk().share(PENDING, 1) { // no writer waits to commit
+                    got: bool = self.disk().share(SHARED, SPAN)
+                    self.disk().release(PENDING, 1)
+                    if got {
+                        stop
+                    }
+                }
+                waited = self.pause(waited)
+            }
+            self.level = 1
+            self.hot()
+            if self.inwal() {
+                self.level = 0
+                self.log = wal.open(self.path, self.disk(), self.timeout, self.sync)
+                self.cache = {}
+                self.nodes = {}
+                self.stale = true
+            }
+        }
+        if self.log != nil {
+            changed: bool = self.wl().begin()
+            self.level = 1
+            if changed || self.stale || self.count == 0 {
+                self.cache = {}
+                self.nodes = {}
+                self.header()
+                self.stale = true
+            }
+            return
+        }
+        if self.disk().size() >= 100 {
+            b: buffer = self.disk().read(24, 4)
+            b.big()
+            changes: int = b.read(4)
+            if changes != self.changes || self.count == 0 || self.stale {
+                self.cache = {}
+        self.nodes = {}
+                self.header()
+                self.stale = true
+            }
+        }
+    }
+
+    // inwal says whether the database is in WAL mode: its header says
+    // so, or there is a log (SQLite deletes the log of an empty database)
+    fn inwal(): bool {
+        j: file = file("${self.path}-wal")
+        total: int = self.disk().size()
+        if total == 0 {
+            if j.exists() {
+                j.delete()
+            }
+            return false
+        }
+        if total >= 100 {
+            b: buffer = self.disk().read(19, 1)
+            v: int = b.read(1)
+            if v == 2 {
+                return true
+            }
+        }
+        return j.exists()
+    }
+
+    // reserve takes a RESERVED lock to write, if it has none (in WAL
+    // mode, the log's writer lock)
+    fn reserve() {
+        if self.level >= 2 {
+            return
+        }
+        if self.memory {
+            self.level = 2
+            self.started = self.count
+            self.first = self.save()
+            self.orig = {}
+            return
+        }
+        reading: bool = self.level == 1
+        self.shared()
+        waited: float = 0.0
+        if self.log != nil {
+            while true {
+                r: int = self.wl().beginwrite()
+                if r == 0 {
+                    stop
+                }
+                if reading { // (the transaction keeps what it read, as in SQLite)
+                    if r == 2 {
+                        db.fail("sqlite: ${self.path} was changed by another program since this transaction read it")
+                    }
+                    db.fail("sqlite: ${self.path} is locked by another program that is writing")
+                }
+                if r == 2 { // another program committed meanwhile: read again
+                    self.unlock()
+                    self.shared()
+                } else {
+                    if waited >= self.timeout {
+                        self.unlock()
+                    }
+                    waited = self.pause(waited)
+                }
+            }
+            self.level = 2
+            self.started = self.count
+            return
+        }
+        while !self.disk().own(RESERVED, 1) {
+            if reading { // waiting could deadlock: the writer waits for this reader to finish
+                self.unlock()
+                db.fail("sqlite: ${self.path} is locked by another program that is writing")
+            }
+            waited = self.pause(waited)
+        }
+        self.level = 2
+        self.started = self.count
+    }
+
+    // exclusive takes the EXCLUSIVE lock: PENDING keeps new readers out,
+    // then it waits for the others to finish
+    fn exclusive() {
+        if self.memory || self.log != nil { // (in WAL mode, the writer lock is all)
+            self.level = 4
+            return
+        }
+        waited: float = 0.0
+        while !self.disk().own(PENDING, 1) {
+            waited = self.pause(waited)
+        }
+        self.disk().release(SHARED, SPAN)
+        while !self.disk().own(SHARED, SPAN) {
+            waited = self.pause(waited)
+        }
+        self.level = 4
+    }
+
+    // unlock lets every lock go
+    fn unlock() {
+        if self.level == 0 {
+            return
+        }
+        if self.memory {
+            self.level = 0
+            return
+        }
+        if self.log != nil { // (the SHARED lock stays)
+            self.wl().end()
+            self.level = 0
+            return
+        }
+        self.disk().release(SHARED, SPAN)
+        self.disk().release(RESERVED, 1)
+        self.disk().release(PENDING, 1)
+        self.level = 0
+    }
+
+    // end ends reading: the lock goes, unless it is writing
+    fn end() {
+        if self.level == 1 {
+            self.unlock()
+        }
+    }
+
+    // hot rolls back a journal that no program is writing (it stopped
+    // before its commit counted)
+    fn hot() {
+        j: file = file(self.journal())
+        if !j.exists() {
+            return
+        }
+        if j.size() == 0 {
+            return
+        }
+        if !self.disk().own(RESERVED, 1) { // another program is writing: its journal
+            return
+        }
+        waited: float = 0.0
+        while !self.disk().own(PENDING, 1) {
+            waited = self.pause(waited)
+        }
+        self.disk().release(SHARED, SPAN)
+        while !self.disk().own(SHARED, SPAN) {
+            waited = self.pause(waited)
+        }
+        self.playback()
+        self.disk().release(SHARED, SPAN)
+        back: bool = self.disk().share(SHARED, SPAN) // (from its own exclusive lock: always)
+        self.disk().release(PENDING, 1)
+        self.disk().release(RESERVED, 1)
+    }
+
+    // playback writes the journal's pages back, and deletes it. A
+    // journal can have several parts, each with its header (SQLite starts
+    // another after syncing one, in a long transaction); a part's header
+    // and records take whole sectors.
+    fn playback() {
+        j: handle = file(self.journal()).open()
+        total: int = j.size()
+        initial: int = -1
+        size: int = self.size
+        at: int = 0
+        going: bool = true
+        while going && at + 28 <= total {
+            head: buffer = j.read(at, 28)
+            head.big()
+            magic: str = head.read(8)
+            if magic.hex() != MAGIC {
+                stop
+            }
+            count: int = head.read(4)
+            nonce: int = head.read(4)
+            pages: int = head.read(4)
+            sector: int = head.read(4)
+            size = head.read(4)
+            if sector < 512 || sector > 65536 || (sector & (sector - 1)) != 0 {
+                sector = 512
+            }
+            if initial < 0 {
+                initial = pages
+            }
+            if count == 0xFFFFFFFF {
+                count = (total - at - sector) / (size + 8)
+            }
+            if count == 0 { // never synced: the database wasn't changed for it
+                stop
+            }
+            at = at + sector
+            i: int = 0
+            while i < count {
+                if at + size + 8 > total {
+                    going = false
+                    stop
+                }
+                rec: buffer = j.read(at, size + 8)
+                rec.big()
+                num: int = rec.read(4)
+                data: str = rec.read(size)
+                sum: int = rec.read(4)
+                if sum != checksum(nonce, data, size) {
+                    going = false
+                    stop
+                }
+                if num <= initial {
+                    self.disk().write((num - 1) * size, data)
+                }
+                at = at + size + 8
+                i = i + 1
+            }
+            at = (at + sector - 1) / sector * sector
+        }
+        if initial >= 0 {
+            if self.disk().size() > initial * size {
+                self.disk().cut(initial * size)
+            }
+            self.disk().sync()
+        }
+        j.close()
+        file(self.journal()).delete()
+        self.cache = {}
+        self.nodes = {}
+        self.dirty = {}
+        self.header()
+    }
+
+    // put sets page n's bytes (all of them)
+    fn put(n: int, data: str) {
+        self.writable()
+        if has(self.nodes, n) {
+            remove(self.nodes, n)
+        }
+        if self.memory && n <= self.started && !has(self.orig, n) && has(self.cache, n) {
+            self.orig[n] = self.cache[n]
+        }
+        self.cache[n] = data
+        self.dirty[n] = true
+    }
+
+    // writable says whether the database can be written (and fails if
+    // not)
+    fn writable(): bool {
+        self.reserve()
+        if self.vacuum != 0 {
+            db.fail("sqlite: ${self.path} uses auto-vacuum, which Luma can't write yet: in sqlite3, PRAGMA auto_vacuum=NONE and VACUUM change it")
+        }
+        if self.count == 0 {
+            self.fresh()
+        }
+        return true
+    }
+
+    // pad is n 0 bytes
+    fn pad(n: int): str {
+        if n <= 0 {
+            return ""
+        }
+        if len(self.zeros) < n {
+            self.zeros = buffer()
+            i: int = 0
+            while i < self.size {
+                self.zeros.write(0)
+                i = i + 1
+            }
+        }
+        self.zeros.reset()
+        s: str = self.zeros.read(n)
+        return s
+    }
+
+    // fresh makes a new database's first page: the header and the empty
+    // schema table
+    fn fresh() {
+        self.count = 1
+        self.started = 0
+        b: buffer = buffer()
+        b.big()
+        b.write(self.pad(100)) // the header: written at commit
+        b.write(13)            // a table leaf
+        b.write(0, 2)
+        b.write(0, 2)
+        b.write(self.usable & 0xFFFF, 2) // the content starts at the end (65536: 0)
+        b.write(0)
+        b.write(self.pad(self.size - 108))
+        s: str = convert(b)
+        self.cache[1] = s
+        self.dirty[1] = true
+    }
+
+    // alloc gives a page for new content: from the free list, or a new
+    // one at the end
+    fn alloc(): int {
+        self.writable()
+        if self.freehead == 0 {
+            self.count = self.count + 1
+            if has(self.nodes, self.count) {
+                remove(self.nodes, self.count)
+            }
+            self.cache[self.count] = self.pad(self.size)
+            self.dirty[self.count] = true
+            return self.count
+        }
+        trunk: str = self.page(self.freehead)
+        next: int = u32(trunk, 0)
+        leaves: int = u32(trunk, 4)
+        self.freecount = self.freecount - 1
+        if leaves == 0 { // the trunk itself
+            n: int = self.freehead
+            self.freehead = next
+            return n
+        }
+        n: int = u32(trunk, 8 + 4 * (leaves - 1))
+        b: buffer = buffer()
+        b.big()
+        b.write(next, 4)
+        b.write(leaves - 1, 4)
+        t: buffer = buffer(trunk)
+        t.skip(8)
+        if leaves > 1 {
+            kept: str = t.read(4 * (leaves - 1))
+            b.write(kept)
+        }
+        b.write(self.pad(self.size - len(b)))
+        s: str = convert(b)
+        self.put(self.freehead, s)
+        return n
+    }
+
+    // free puts page n on the free list
+    fn free(n: int) {
+        self.writable()
+        self.freecount = self.freecount + 1
+        if self.freehead != 0 {
+            trunk: str = self.page(self.freehead)
+            leaves: int = u32(trunk, 4)
+            if leaves < self.usable / 4 - 8 { // a leaf of the first trunk
+                b: buffer = buffer()
+                b.big()
+                t: buffer = buffer(trunk)
+                b.write(u32(trunk, 0), 4)
+                b.write(leaves + 1, 4)
+                t.skip(8)
+                if leaves > 0 {
+                    kept: str = t.read(4 * leaves)
+                    b.write(kept)
+                }
+                b.write(n, 4)
+                b.write(self.pad(self.size - len(b)))
+                s: str = convert(b)
+                self.put(self.freehead, s)
+                return
+            }
+        }
+        b: buffer = buffer() // a new trunk, in front
+        b.big()
+        b.write(self.freehead, 4)
+        b.write(0, 4)
+        b.write(self.pad(self.size - 8))
+        s: str = convert(b)
+        self.put(n, s)
+        self.freehead = n
+    }
+
+    // head is the 100-byte header as it is now
+    fn head(): str {
+        b: buffer = buffer()
+        b.big()
+        b.write("SQLite format 3")
+        b.write(0)
+        if self.size == 65536 {
+            b.write(1, 2)
+        } else {
+            b.write(self.size, 2)
+        }
+        b.write(self.wver, 1)
+        b.write(self.rver, 1)
+        b.write(self.size - self.usable, 1)
+        b.write(64)
+        b.write(32)
+        b.write(32)
+        b.write(self.changes, 4)
+        b.write(self.count, 4)
+        b.write(self.freehead, 4)
+        b.write(self.freecount, 4)
+        b.write(self.cookie, 4)
+        b.write(4, 4)  // the schema format
+        old: buffer = buffer(self.page(1))
+        old.skip(48)
+        kept: str = old.read(8) // the cache size; the largest root page (0)
+        b.write(kept)
+        b.write(1, 4)  // UTF-8
+        old.skip(4)
+        kept = old.read(32) // the user version, incremental vacuum, the application id, 20 reserved bytes
+        b.write(kept)
+        b.write(self.changes, 4) // the version the page count is valid for
+        b.write(3045003, 4)      // SQLite 3.45.3's format
+        s: str = convert(b)
+        return s
+    }
+
+    // commit writes the changed pages and the header: through the
+    // journal
+    fn commit() {
+        if len(self.dirty) == 0 {
+            self.unlock()
+            return
+        }
+        if self.log != nil {
+            self.commitwal()
+            return
+        }
+        self.changes = self.changes + 1
+        one: buffer = buffer(self.head())
+        page1: buffer = buffer(self.page(1))
+        page1.skip(100)
+        rest: str = page1.read()
+        one.write(rest)
+        s: str = convert(one)
+        self.cache[1] = s
+        self.dirty[1] = true
+        if self.memory {
+            self.dirty = {}
+            self.orig = {}
+            self.started = self.count
+            self.unlock()
+            return
+        }
+        // the journal: the pages as they are in the file (it isn't changed
+        // until the journal is safe)
+        j: handle = file(self.journal()).open()
+        j.cut(0)
+        nonce: int = random.int(0, 0x7FFFFFFF)
+        olds: [int] = []
+        self.dirty.walk(n, yes) {
+            if n <= self.started {
+                olds[] = n
+            }
+        }
+        b: buffer = buffer()
+        b.big()
+        magic: buffer = MAGIC.unhex()
+        b.write(magic)
+        b.write(len(olds), 4)
+        b.write(nonce, 4)
+        b.write(self.started, 4)
+        b.write(SECTOR, 4)
+        b.write(self.size, 4)
+        b.write(self.pad(SECTOR - 28))
+        j.write(0, b)
+        at: int = SECTOR
+        olds.walk(n) {
+            data: str = self.disk().read((n - 1) * self.size, self.size)
+            r: buffer = buffer()
+            r.big()
+            r.write(n, 4)
+            r.write(data)
+            r.write(checksum(nonce, data, self.size), 4)
+            j.write(at, r)
+            at = at + self.size + 8
+        }
+        j.sync()
+        if self.crash == 1 { // (a program that stops lets go of its files, and so of its locks)
+            j.close()
+            self.disk().close()
+            return
+        }
+        self.exclusive()
+        written: int = 0
+        self.dirty.walk(n, yes) {
+            if self.crash == 2 && written * 2 >= len(self.dirty) {
+                stop
+            }
+            self.disk().write((n - 1) * self.size, self.cache[n])
+            written = written + 1
+        }
+        if self.crash == 2 {
+            j.close()
+            self.disk().close()
+            return
+        }
+        if self.disk().size() > self.count * self.size {
+            self.disk().cut(self.count * self.size)
+        }
+        self.disk().sync()
+        j.close()
+        if self.crash == 3 {
+            self.disk().close()
+            return
+        }
+        file(self.journal()).delete() // the commit counts
+        self.dirty = {}
+        self.started = self.count
+        self.unlock()
+    }
+
+    // commitwal commits to the log: the changed pages in order, the
+    // last marked as a commit (page 1 only if it changed, with the change
+    // counter, as SQLite does)
+    fn commitwal() {
+        p1: buffer = buffer(self.page(1))
+        old: str = p1.read(100)
+        rest: str = p1.read()
+        if has(self.dirty, 1) || !samehead(old, self.head()) {
+            self.changes = self.changes + 1
+            s: str = "${self.head()}${rest}"
+            self.cache[1] = s
+            self.dirty[1] = true
+        }
+        pages: [int] = []
+        self.dirty.walk(n, yes) {
+            if n <= self.count {
+                pages[] = n
+            }
+        }
+        pages = pages.sort()
+        if len(pages) == 0 {
+            pages = [1]
+        }
+        data: [str] = []
+        pages.walk(n) {
+            data[] = self.page(n)
+        }
+        lg: wal.log = self.wl()
+        lg.write(pages, data, self.count, self.size)
+        self.dirty = {}
+        self.started = self.count
+        self.unlock()
+        if self.autockpt > 0 && lg.mxframe >= self.autockpt {
+            done: [int] = lg.checkpoint(0)
+        }
+    }
+
+    // setmode writes the header's versions: 2 (WAL mode) or 1, in a
+    // transaction of its own (SQLite's sqlite3BtreeSetVersion)
+    fn setmode(v: int) {
+        self.reserve()
+        if self.count == 0 {
+            self.writable()
+        }
+        if self.wver == v && self.rver == v && !has(self.dirty, 1) {
+            self.unlock()
+            return
+        }
+        self.wver = v
+        self.rver = v
+        self.put(1, self.page(1))
+        self.commit()
+    }
+
+    // leavewal copies the log to the database and deletes it, with the
+    // EXCLUSIVE lock (no other program may be using the database), which
+    // it keeps for setmode
+    fn leavewal() {
+        self.unlock()
+        if !self.disk().own(PENDING, 1) {
+            db.fail("sqlite: ${self.path} is locked by another program")
+        }
+        self.disk().release(SHARED, SPAN)
+        if !self.disk().own(SHARED, SPAN) {
+            back: bool = self.disk().share(SHARED, SPAN) // (others only read: always)
+            self.disk().release(PENDING, 1)
+            db.fail("sqlite: ${self.path} is locked by another program")
+        }
+        lg: wal.log = self.wl()
+        lg.lonely = true
+        done: [int] = lg.checkpoint(0)
+        lg.close(true)
+        self.log = nil
+        got: bool = self.disk().own(RESERVED, 1)
+        self.cache = {}
+        self.nodes = {}
+        self.dirty = {}
+        self.header()
+        self.stale = true
+        self.level = 4
+        self.started = self.count
+    }
+
+    // close closes the database: the last program to use its log copies
+    // it to the database and deletes it (sqlite3WalClose)
+    fn close() {
+        self.rollback()
+        if self.memory {
+            return
+        }
+        l: ?wal.log = self.log
+        if l != nil {
+            gone: bool = false
+            if self.disk().own(PENDING, 1) {
+                self.disk().release(SHARED, SPAN)
+                if self.disk().own(SHARED, SPAN) {
+                    l.lonely = true
+                    err: error = nil
+                    try err {
+                        done: [int] = l.checkpoint(0)
+                    }
+                    gone = err == nil
+                } else {
+                    back: bool = self.disk().share(SHARED, SPAN)
+                }
+            }
+            l.close(gone)
+            self.log = nil
+            self.disk().release(SHARED, SPAN)
+            self.disk().release(PENDING, 1)
+        }
+        self.disk().close()
+    }
+
+    // save marks the changes so far
+    fn save(): mark {
+        m: mark = mark { count: self.count, freehead: self.freehead, freecount: self.freecount, cookie: self.cookie }
+        self.dirty.walk(n, yes) {
+            m.dirty[n] = self.cache[n]
+        }
+        return m
+    }
+
+    // undo goes back to a mark: pages changed since are as they were then
+    fn undo(m: mark) {
+        later: [int] = []
+        self.dirty.walk(n, yes) {
+            if !has(m.dirty, n) {
+                later[] = n
+            }
+        }
+        later.walk(n) {
+            if self.memory && has(self.orig, n) {
+                self.cache[n] = self.orig[n]
+            } else {
+                remove(self.cache, n)
+            }
+        }
+        self.dirty = {}
+        m.dirty.walk(n, data) {
+            self.cache[n] = data
+            self.dirty[n] = true
+        }
+        self.nodes = {}
+        self.count = m.count
+        self.freehead = m.freehead
+        self.freecount = m.freecount
+        self.cookie = m.cookie
+    }
+
+    // rollback forgets the changes since the last commit (the file is
+    // read again when it is next used)
+    fn rollback() {
+        if self.memory {
+            if self.level >= 2 {
+                self.undo(self.first)
+                self.orig.walk(n, data) {
+                    self.cache[n] = data
+                }
+                self.orig = {}
+                self.dirty = {}
+                self.stale = true
+            }
+            self.unlock()
+            return
+        }
+        self.cache = {}
+        self.nodes = {}
+        self.dirty = {}
+        self.stale = true
+        self.unlock()
+    }
+
+    // page gives page n's bytes
+    // version is the user version (PRAGMA user_version)
+    fn version(): int {
+        b: buffer = buffer(self.page(1))
+        b.big()
+        b.skip(60)
+        v: int = b.read(4)
+        if v >= 0x80000000 {
+            v = v - 0x100000000
+        }
+        return v
+    }
+
+    // setversion sets the user version
+    fn setversion(v: int) {
+        pb: [byte] = convert(self.page(1))
+        nb: buffer = buffer()
+        nb.big()
+        head: str = convert(pb.part(0, 60))
+        nb.write(head)
+        nb.write(v & 0xFFFFFFFF, 4)
+        tail: str = convert(pb.part(64, len(pb)))
+        nb.write(tail)
+        out: str = convert(nb)
+        self.put(1, out)
+    }
+
+    fn page(n: int): str {
+        self.shared()
+        if has(self.cache, n) {
+            return self.cache[n]
+        }
+        if n < 1 || n > self.count {
+            db.fail("sqlite: ${self.path} is broken: page ${n} is beyond its ${self.count} pages")
+        }
+        if self.memory {
+            return self.pad(self.size)
+        }
+        l: ?wal.log = self.log
+        if l != nil {
+            f: int = l.frame(n)
+            if f > 0 {
+                s: str = l.page(f)
+                self.cache[n] = s
+                return s
+            }
+        }
+        data: str = self.disk().read((n - 1) * self.size, self.size)
+        self.cache[n] = data
+        return data
+    }
+
+    // forget drops the pages kept in memory (another program may have
+    // changed the file)
+    fn forget() {
+        self.cache = {}
+        self.nodes = {}
+    }
+
+    // header reads the header again: the page size, the page count
+    fn header() {
+        if self.memory {
+            return
+        }
+        total: int = self.disk().size()
+        if total == 0 {
+            self.count = 0
+            return
+        }
+        if total < 100 {
+            db.fail("sqlite: ${self.path} isn't an SQLite database (it is too short)")
+        }
+        b: buffer = self.disk().read(0, 100)
+        b.big()
+        magic: str = b.read(16)
+        if magic != "SQLite format 3${zero()}" {
+            db.fail("sqlite: ${self.path} isn't an SQLite database")
+        }
+        size: int = b.read(2)
+        if size == 1 {
+            size = 65536
+        }
+        if size < 512 || (size & (size - 1)) != 0 {
+            db.fail("sqlite: ${self.path} is broken: its page size is ${size}")
+        }
+        l: ?wal.log = self.log
+        if l != nil { // page 1 may be in the log; the database's size is the log's
+            f: int = l.frame(1)
+            if f > 0 {
+                b = buffer(l.page(f))
+                b.big()
+                b.skip(18)
+            }
+            if l.npage > 0 {
+                total = l.npage * size
+            }
+        }
+        writes: int = b.read(1)
+        reads: int = b.read(1)
+        self.wver = writes
+        self.rver = reads
+        if reads > 2 {
+            db.fail("sqlite: ${self.path} needs a newer SQLite (read version ${reads})")
+        }
+        reserved: int = b.read(1)
+        b.reset()
+        b.skip(24)
+        changes: int = b.read(4)
+        pages: int = b.read(4)
+        self.freehead = b.read(4)
+        self.freecount = b.read(4)
+        self.cookie = b.read(4)
+        b.skip(8)
+        self.vacuum = b.read(4)
+        self.changes = changes
+        b.reset()
+        b.skip(56)
+        encoding: int = b.read(4)
+        if encoding != 1 && encoding != 0 {
+            db.fail("sqlite: ${self.path} is in UTF-16, which Luma can't use yet")
+        }
+        b.reset()
+        b.skip(92)
+        valid: int = b.read(4)
+        self.size = size
+        self.usable = size - reserved
+        if pages > 0 && valid == changes {
+            self.count = pages
+        } else { // written by an old SQLite: the file's size says
+            self.count = total / size
+        }
+        self.started = self.count
+    }
+}
+
+// open opens a database file (made empty if it isn't there); it is read
+// when it is first used
+pub fn open(path: str): pager {
+    if path == ":memory:" {
+        return pager { path: path, memory: true }
+    }
+    h: handle = file(path).open()
+    return pager { h: h, path: path, stale: true }
+}
+
+// checksum is a journal record's: the nonce, and every 200th byte of the
+// page from the end
+pub fn checksum(nonce: int, data: str, size: int): int {
+    b: buffer = buffer(data)
+    sum: int = nonce
+    i: int = size - 200
+    while i > 0 {
+        b.reset()
+        b.skip(i)
+        c: int = b.read(1)
+        sum = sum + c
+        i = i - 200
+    }
+    return sum & 0xFFFFFFFF
+}
+
+// samehead says whether two headers are the same but for the change
+// counter and the SQLite version that wrote them
+fn samehead(a: str, b: str): bool {
+    x: buffer = buffer(a)
+    y: buffer = buffer(b)
+    x1: str = x.read(24)
+    y1: str = y.read(24)
+    x.skip(4)
+    y.skip(4)
+    x2: str = x.read(64)
+    y2: str = y.read(64)
+    return x1 == y1 && x2 == y2
+}
+
+// zero is a str of one 0 byte
+pub fn zero(): str {
+    b: buffer = buffer([0])
+    s: str = convert(b)
+    return s
+}
+
+// u16 and u32 read a big-endian number at a position of a page
+pub fn u16(data: str, at: int): int {
+    b: buffer = buffer(data)
+    b.big()
+    b.skip(at)
+    n: int = b.read(2)
+    return n
+}
+
+pub fn u32(data: str, at: int): int {
+    b: buffer = buffer(data)
+    b.big()
+    b.skip(at)
+    n: int = b.read(4)
+    return n
+}

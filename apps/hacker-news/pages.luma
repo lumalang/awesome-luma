@@ -1,0 +1,206 @@
+// pages: turns Luma News' data into HTML pages, from the templates in
+// templates/. A template is plain HTML with sample content; these
+// functions find its parts with CSS selectors and fill them in. Text goes
+// in with text() and set(), which escape it, so nothing a visitor writes
+// can become HTML.
+
+import "news"
+
+// View is what every page needs to know about the request: who's
+// looking, the time, and what they've voted for.
+pub obj View {
+    me: ?news.User
+    now: int
+    voted_stories: {int: bool} = {}
+    voted_comments: {int: bool} = {}
+}
+
+// load reads a template from templates/.
+pub fn load(name: str): html => html.load(file("templates/${name}.html"))
+
+// sample gives a copy of the first element a selector finds in a template.
+pub fn sample(t: html, selector: str): html {
+    found: ?html = t.first(selector)
+    if found == nil {
+        throw error(500, "the template has no ${selector}")
+    }
+    return found.copy()
+}
+
+// The small jobs: put text in, set an attribute, take parts out.
+pub fn put(h: html, selector: str, text: str) {
+    h.find(selector).walk(e) {
+        e.text(text)
+    }
+}
+
+pub fn set(h: html, selector: str, name: str, value: str) {
+    h.find(selector).walk(e) {
+        e.set(name, value)
+    }
+}
+
+pub fn drop(h: html, selector: str) {
+    h.find(selector).walk(e) {
+        e.remove()
+    }
+}
+
+pub fn add_class(h: html, selector: str, name: str) {
+    h.find(selector).walk(e) {
+        e.set("class", "${e.attr("class")} ${name}".trim())
+    }
+}
+
+// page puts a template's content into the layout, with the header for
+// the visitor, and gives the response. nav is the menu item to mark.
+pub fn page(v: View, nav: str, title: str, content: html): http.response {
+    layout: html = load("layout")
+    if title == "" {
+        put(layout, "title", "Luma News")
+    } else {
+        put(layout, "title", "${title} | Luma News")
+    }
+    me: ?news.User = v.me
+    if me != nil {
+        put(layout, ".me-name", me.name)
+        set(layout, ".me-name", "href", "/user?id=${me.name}")
+        put(layout, ".me-karma", "(${me.karma})")
+        drop(layout, ".login")
+    } else {
+        drop(layout, ".me")
+    }
+    if nav != "" {
+        add_class(layout, "[data-nav=${nav}]", "on")
+    }
+    main: ?html = layout.first("#content")
+    body: ?html = content.first("body")
+    if main != nil && body != nil {
+        body.children().walk(part) {
+            main.add(part)
+        }
+    }
+    return http.html(layout)
+}
+
+// message is a page with a heading and a sentence: not found, and such.
+pub fn message(v: View, status: int, heading: str, text: str): http.response {
+    content: html = load("message")
+    put(content, ".heading", heading)
+    put(content, ".message", text)
+    res: http.response = page(v, "", heading, content)
+    res.status = status
+    return res
+}
+
+// story_row fills in a story. rank 0 leaves the number out (on the
+// story's own page); goto is where a vote comes back to.
+pub fn story_row(parts: html, s: news.Story, rank: int, v: View, goto: str): html {
+    row: html = sample(parts, ".story")
+    if rank == 0 {
+        drop(row, ".rank")
+    } else {
+        put(row, ".rank", "${rank}.")
+    }
+    vote_arrow(row, "story", s.id, has(v.voted_stories, s.id), goto)
+    put(row, ".title", s.title)
+    if s.url == "" {
+        set(row, ".title", "href", "/item?id=${s.id}")
+        drop(row, ".site")
+    } else {
+        set(row, ".title", "href", s.url)
+        set(row, ".title", "rel", "nofollow noopener")
+        put(row, ".site", "(${news.domain(s.url)})")
+    }
+    put(row, ".points", count(s.points, "point"))
+    put(row, ".by", s.by)
+    set(row, ".by", "href", "/user?id=${s.by}")
+    put(row, ".age", news.ago(s.created, v.now))
+    set(row, ".age", "href", "/item?id=${s.id}")
+    if s.comments == 0 {
+        put(row, ".discuss", "discuss")
+    } else {
+        put(row, ".discuss", count(s.comments, "comment"))
+    }
+    set(row, ".discuss", "href", "/item?id=${s.id}")
+    return row
+}
+
+// comment_row fills in a comment. In a thread it's indented by its depth
+// and has a reply link; in a list it says which story it's on.
+pub fn comment_row(parts: html, c: news.Comment, v: View, goto: str, in_thread: bool): html {
+    row: html = sample(parts, ".comment")
+    row.set("id", "c${c.id}")
+    vote_arrow(row, "comment", c.id, has(v.voted_comments, c.id), goto)
+    put(row, ".by", c.by)
+    set(row, ".by", "href", "/user?id=${c.by}")
+    put(row, ".age", news.ago(c.created, v.now))
+    set(row, ".age", "href", "/item?id=${c.story}#c${c.id}")
+    if in_thread {
+        depth: int = c.depth
+        if depth > 10 {
+            depth = 10
+        }
+        row.set("class", "comment depth-${depth}")
+        drop(row, ".context")
+        set(row, ".reply", "href", "/reply?id=${c.id}")
+    } else {
+        if c.parent == 0 {
+            set(row, ".parent", "href", "/item?id=${c.story}")
+        } else {
+            set(row, ".parent", "href", "/item?id=${c.story}#c${c.parent}")
+        }
+        put(row, ".on", c.title)
+        set(row, ".on", "href", "/item?id=${c.story}")
+        drop(row, ".reply")
+    }
+    row.find(".text").walk(t) {
+        paragraphs(t, c.text)
+    }
+    return row
+}
+
+fn vote_arrow(row: html, kind: str, id: int, voted: bool, goto: str) {
+    set(row, ".vote [name=id]", "value", "${id}")
+    set(row, ".vote [name=goto]", "value", goto)
+    if voted {
+        add_class(row, ".vote", "voted")
+    }
+}
+
+fn count(n: int, unit: str): str {
+    if n == 1 {
+        return "1 ${unit}"
+    }
+    return "${n} ${unit}s"
+}
+
+// paragraphs puts text into an element as paragraphs (a blank line
+// between them), with its links made into links.
+pub fn paragraphs(e: html, text: str) {
+    e.clear()
+    text.replace("\r\n", "\n").split("\n\n").walk(para) {
+        para = para.trim()
+        if para != "" {
+            p: html = html.make("p")
+            words: str = ""     // the text since the last link
+            sep: str = ""       // a space between words, after the first
+            para.split(" ").walk(word) {
+                if (word.starts("https://") || word.starts("http://")) && !word.contains("\n") && news.domain(word) != "" {
+                    p.add("${words}${sep}")
+                    a: html = html.make("a")
+                    a.text(word)
+                    a.set("href", word)
+                    a.set("rel", "nofollow noopener")
+                    p.add(a)
+                    words = ""
+                } else {
+                    words = "${words}${sep}${word}"
+                }
+                sep = " "
+            }
+            p.add(words)
+            e.add(p)
+        }
+    }
+}

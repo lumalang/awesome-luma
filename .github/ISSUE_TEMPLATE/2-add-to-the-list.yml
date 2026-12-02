@@ -1,0 +1,60 @@
+name: Add to the list
+description: Suggest an app or a mod made with Luma, yours or someone else's.
+labels: ["add to the list"]
+title: "Add: "
+body:
+  - type: markdown
+    attributes:
+      value: Please read [CONTRIBUTING.md](https://github.com/lumalang/awesome-luma/blob/main/CONTRIBUTING.md) first; it says what a listed app or mod needs.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is it
+      options:
+        - An app
+        - A mod
+    validations:
+      required: true
+  - type: input
+    id: name
+    attributes:
+      label: Name
+    validations:
+      required: true
+  - type: input
+    id: repo
+    attributes:
+      label: Repository
+      placeholder: https://github.com/you/your-project
+    validations:
+      required: true
+  - type: input
+    id: about
+    attributes:
+      label: What it is, in one sentence
+    validations:
+      required: true
+  - type: input
+    id: shows
+    attributes:
+      label: What Luma features it shows (an app)
+      placeholder: web server, sqlite, HTML templates
+  - type: input
+    id: get
+    attributes:
+      label: Address for luma get (a mod)
+      placeholder: https://raw.githubusercontent.com/you/your-mod/main/name.luma
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: It works with Luma 0.2, with luma run and luma build
+          required: true
+        - label: It has tests that luma test runs
+          required: true
+        - label: Its README says whether it uses the network, files or other programs
+          required: true
+        - label: It has a license
+          required: true
+        - label: For a mod, luma get fetches it into an empty folder

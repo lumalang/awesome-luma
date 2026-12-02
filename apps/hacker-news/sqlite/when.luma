@@ -1,0 +1,1116 @@
+// when: SQLite's date and time functions (date.c of SQLite 3.45): date,
+// time, datetime, julianday, unixepoch, strftime, timediff, and
+// CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP. A moment is a Julian day
+// number in milliseconds; texts, numbers and modifiers are read as
+// date.c reads them, step by step, so results match to the millisecond.
+// 'now' is the statement's time (the same in all of a statement);
+// 'localtime' and 'utc' use the local time zone, as Luma's dates do.
+
+import "record"
+import "eval"
+import "format"
+
+// moment is date.c's DateTime
+obj moment {
+    jd: int = 0          // the Julian day times 86400000
+    y: int = 0
+    mo: int = 0
+    dd: int = 0
+    h: int = 0
+    mi: int = 0
+    tz: int = 0          // minutes
+    s: float = 0.0       // seconds
+    validjd: bool = false
+    raws: bool = false   // s holds a raw number
+    validymd: bool = false
+    validhms: bool = false
+    validtz: bool = false
+    tzset: bool = false
+    err: bool = false
+    subsec: bool = false
+}
+
+fn copy(p: moment): moment {
+    return moment { jd: p.jd, y: p.y, mo: p.mo, dd: p.dd, h: p.h, mi: p.mi, tz: p.tz, s: p.s, validjd: p.validjd, raws: p.raws, validymd: p.validymd, validhms: p.validhms, validtz: p.validtz, tzset: p.tzset, err: p.err, subsec: p.subsec }
+}
+
+// clean sets p to all zero (memset)
+fn clean(p: moment) {
+    p.jd = 0
+    p.y = 0
+    p.mo = 0
+    p.dd = 0
+    p.h = 0
+    p.mi = 0
+    p.tz = 0
+    p.s = 0.0
+    p.validjd = false
+    p.raws = false
+    p.validymd = false
+    p.validhms = false
+    p.validtz = false
+    p.tzset = false
+    p.err = false
+    p.subsec = false
+}
+
+fn fail(p: moment) {
+    clean(p)
+    p.err = true
+}
+
+// at is the byte at i of a C string (0 past its end)
+fn at(b: [byte], i: int): int {
+    if i < len(b) {
+        x: int = convert(b[i])
+        return x
+    }
+    return 0
+}
+
+fn space(c: int): bool {
+    return c == 32 || (c >= 9 && c <= 13)
+}
+
+fn digit(c: int): bool {
+    return c >= 48 && c <= 57
+}
+
+fn lowerc(c: int): int {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+// getd reads n digits at i, between lo and hi: -1 if they aren't
+fn getd(b: [byte], i: int, n: int, lo: int, hi: int): int {
+    v: int = 0
+    k: int = 0
+    while k < n {
+        c: int = at(b, i + k)
+        if !digit(c) {
+            return -1
+        }
+        v = v * 10 + c - 48
+        k = k + 1
+    }
+    if v < lo || v > hi {
+        return -1
+    }
+    return v
+}
+
+// tail is a C string's bytes from i, as text
+fn tail(b: [byte], i: int): str {
+    if i >= len(b) {
+        return ""
+    }
+    s: str = convert(b.part(i, len(b)))
+    return s
+}
+
+// prefix is the first n characters of s (all of it if shorter)
+fn prefix(s: str, n: int): str {
+    if len(s) <= n {
+        return s
+    }
+    return s.part(0, n)
+}
+
+// named: a C string from i is word, in any case
+fn named(b: [byte], i: int, word: str): bool {
+    return tail(b, i).lower() == word
+}
+
+// number is sqlite3AtoF(...) > 0: the text is a number, all of it
+fn number(s: str): ?float {
+    v: ?record.value = eval.numeric(s)
+    if v == nil {
+        return nil
+    }
+    x: record.value = v
+    return eval.fnum(x)
+}
+
+// trunc is C's (sqlite3_int64) of a double
+fn trunc(f: float): int {
+    i: int = convert(f)
+    return i
+}
+
+// ---- reading ----
+
+fn parsetz(b: [byte], i: int, p: moment): bool {
+    j: int = i
+    while space(at(b, j)) {
+        j = j + 1
+    }
+    p.tz = 0
+    c: int = at(b, j)
+    sgn: int = 0
+    if c == 45 {
+        sgn = -1
+    } else if c == 43 {
+        sgn = 1
+    } else if c == 90 || c == 122 {
+        j = j + 1
+        while space(at(b, j)) {
+            j = j + 1
+        }
+        p.tzset = true
+        return at(b, j) != 0
+    } else {
+        return c != 0
+    }
+    j = j + 1
+    hr: int = getd(b, j, 2, 0, 14)
+    if hr < 0 || at(b, j + 2) != 58 {
+        return true
+    }
+    mn: int = getd(b, j + 3, 2, 0, 59)
+    if mn < 0 {
+        return true
+    }
+    j = j + 5
+    p.tz = sgn * (mn + hr * 60)
+    while space(at(b, j)) {
+        j = j + 1
+    }
+    p.tzset = true
+    return at(b, j) != 0
+}
+
+fn parsehms(b: [byte], i: int, p: moment): bool {
+    hh: int = getd(b, i, 2, 0, 24)
+    if hh < 0 || at(b, i + 2) != 58 {
+        return true
+    }
+    mm: int = getd(b, i + 3, 2, 0, 59)
+    if mm < 0 {
+        return true
+    }
+    j: int = i + 5
+    ss: int = 0
+    ms: float = 0.0
+    if at(b, j) == 58 {
+        j = j + 1
+        ss = getd(b, j, 2, 0, 59)
+        if ss < 0 {
+            return true
+        }
+        j = j + 2
+        if at(b, j) == 46 && digit(at(b, j + 1)) {
+            scale: float = 1.0
+            j = j + 1
+            while digit(at(b, j)) {
+                d: float = convert(at(b, j) - 48)
+                ms = ms * 10.0 + d
+                scale = scale * 10.0
+                j = j + 1
+            }
+            ms = ms / scale
+        }
+    }
+    p.validjd = false
+    p.raws = false
+    p.validhms = true
+    p.h = hh
+    p.mi = mm
+    sf: float = convert(ss)
+    p.s = sf + ms
+    if parsetz(b, j, p) {
+        return true
+    }
+    p.validtz = p.tz != 0
+    return false
+}
+
+fn computejd(p: moment) {
+    if p.validjd {
+        return
+    }
+    yy: int = 2000
+    mm: int = 1
+    dd: int = 1
+    if p.validymd {
+        yy = p.y
+        mm = p.mo
+        dd = p.dd
+    }
+    if yy < -4713 || yy > 9999 || p.raws {
+        fail(p)
+        return
+    }
+    if mm <= 2 {
+        yy = yy - 1
+        mm = mm + 12
+    }
+    a: int = yy / 100
+    bb: int = 2 - a + a / 4
+    x1: int = 36525 * (yy + 4716) / 100
+    x2: int = 306001 * (mm + 1) / 10000
+    sum: float = convert(x1 + x2 + dd + bb)
+    p.jd = trunc((sum - 1524.5) * 86400000.0)
+    p.validjd = true
+    if p.validhms {
+        p.jd = p.jd + p.h * 3600000 + p.mi * 60000 + trunc(p.s * 1000.0 + 0.5)
+        if p.validtz {
+            p.jd = p.jd - p.tz * 60000
+            p.validymd = false
+            p.validhms = false
+            p.validtz = false
+        }
+    }
+}
+
+fn parseymd(b: [byte], p: moment): bool {
+    i: int = 0
+    neg: bool = false
+    if at(b, 0) == 45 {
+        i = 1
+        neg = true
+    }
+    yy: int = getd(b, i, 4, 0, 14712)
+    if yy < 0 || at(b, i + 4) != 45 {
+        return true
+    }
+    mm: int = getd(b, i + 5, 2, 1, 12)
+    if mm < 0 || at(b, i + 7) != 45 {
+        return true
+    }
+    dd: int = getd(b, i + 8, 2, 1, 31)
+    if dd < 0 {
+        return true
+    }
+    j: int = i + 10
+    while space(at(b, j)) || at(b, j) == 84 {
+        j = j + 1
+    }
+    if !parsehms(b, j, p) {
+    } else if at(b, j) == 0 {
+        p.validhms = false
+    } else {
+        return true
+    }
+    p.validjd = false
+    p.validymd = true
+    if neg {
+        p.y = 0 - yy
+    } else {
+        p.y = yy
+    }
+    p.mo = mm
+    p.dd = dd
+    if p.validtz {
+        computejd(p)
+    }
+    return false
+}
+
+fn setnow(p: moment, now: int): bool {
+    p.jd = now
+    if now > 0 {
+        p.validjd = true
+        return false
+    }
+    return true
+}
+
+fn setraw(p: moment, r: float) {
+    p.s = r
+    p.raws = true
+    if r >= 0.0 && r < 5373484.5 {
+        p.jd = trunc(r * 86400000.0 + 0.5)
+        p.validjd = true
+    }
+}
+
+fn parsedt(b: [byte], p: moment, now: int): bool {
+    if !parseymd(b, p) {
+        return false
+    }
+    if !parsehms(b, 0, p) {
+        return false
+    }
+    if named(b, 0, "now") {
+        return setnow(p, now)
+    }
+    r: ?float = number(tail(b, 0))
+    if r != nil {
+        setraw(p, r)
+        return false
+    }
+    if named(b, 0, "subsec") || named(b, 0, "subsecond") {
+        p.subsec = true
+        return setnow(p, now)
+    }
+    return true
+}
+
+fn validjd(jd: int): bool {
+    return jd >= 0 && jd <= 464269060799999
+}
+
+fn computeymd(p: moment) {
+    if p.validymd {
+        return
+    }
+    if !p.validjd {
+        p.y = 2000
+        p.mo = 1
+        p.dd = 1
+    } else if !validjd(p.jd) {
+        fail(p)
+        return
+    } else {
+        z: int = (p.jd + 43200000) / 86400000
+        zf: float = convert(z)
+        a: int = trunc((zf - 1867216.25) / 36524.25)
+        a = z + 1 + a - a / 4
+        bb: int = a + 1524
+        bf: float = convert(bb)
+        c: int = trunc((bf - 122.1) / 365.25)
+        d: int = (36525 * (c & 32767)) / 100
+        df: float = convert(bb - d)
+        e: int = trunc(df / 30.6001)
+        ef: float = convert(e)
+        x1: int = trunc(30.6001 * ef)
+        p.dd = bb - d - x1
+        if e < 14 {
+            p.mo = e - 1
+        } else {
+            p.mo = e - 13
+        }
+        if p.mo > 2 {
+            p.y = c - 4716
+        } else {
+            p.y = c - 4715
+        }
+    }
+    p.validymd = true
+}
+
+fn computehms(p: moment) {
+    if p.validhms {
+        return
+    }
+    computejd(p)
+    dayms: int = (p.jd + 43200000) % 86400000
+    sf: float = convert(dayms % 60000)
+    p.s = sf / 1000.0
+    daymin: int = dayms / 60000
+    p.mi = daymin % 60
+    p.h = daymin / 60
+    p.raws = false
+    p.validhms = true
+}
+
+fn ymdhms(p: moment) {
+    computeymd(p)
+    computehms(p)
+}
+
+fn clear(p: moment) {
+    p.validymd = false
+    p.validhms = false
+    p.validtz = false
+}
+
+// tolocal is toLocaltime: the moment on the local clock (years outside
+// 1970-2037 by a year in 2000-2003 with the same calendar)
+fn tolocal(p: moment) {
+    computejd(p)
+    ydiff: int = 0
+    t: int = 0
+    if p.jd < 210866760000000 || p.jd > 213014145600000 {
+        x: moment = copy(p)
+        ymdhms(x)
+        ydiff = (2000 + x.y % 4) - x.y
+        x.y = x.y + ydiff
+        x.validjd = false
+        computejd(x)
+        t = x.jd / 1000 - 210866760000
+    } else {
+        t = p.jd / 1000 - 210866760000
+    }
+    local: datetime = convert(t)
+    p.y = local.year() - ydiff
+    p.mo = local.month()
+    p.dd = local.day()
+    p.h = local.hour()
+    p.mi = local.minute()
+    sec: float = convert(local.second())
+    frac: float = convert(p.jd % 1000)
+    p.s = sec + frac * 0.001
+    p.validymd = true
+    p.validhms = true
+    p.validjd = false
+    p.raws = false
+    p.validtz = false
+    p.err = false
+}
+
+fn autoadjust(p: moment) {
+    if !p.raws || p.validjd {
+        p.raws = false
+    } else if p.s >= -210866760000.0 && p.s <= 253402300799.0 {
+        r: float = p.s * 1000.0 + 210866760000000.0
+        clear(p)
+        p.jd = trunc(r + 0.5)
+        p.validjd = true
+        p.raws = false
+    }
+}
+
+// modifier applies a modifier: true if it is wrong
+fn modifier(z: [byte], p: moment, idx: int, now: int): bool {
+    c: int = lowerc(at(z, 0))
+    if c == 97 { // auto
+        if named(z, 0, "auto") {
+            if idx > 1 {
+                return true
+            }
+            autoadjust(p)
+            return false
+        }
+        return true
+    }
+    if c == 106 { // julianday
+        if named(z, 0, "julianday") {
+            if idx > 1 {
+                return true
+            }
+            if p.validjd && p.raws {
+                p.raws = false
+                return false
+            }
+        }
+        return true
+    }
+    if c == 108 { // localtime
+        if named(z, 0, "localtime") {
+            tolocal(p)
+            return false
+        }
+        return true
+    }
+    if c == 117 { // unixepoch, utc
+        if named(z, 0, "unixepoch") && p.raws {
+            if idx > 1 {
+                return true
+            }
+            r: float = p.s * 1000.0 + 210866760000000.0
+            if r >= 0.0 && r < 464269060800000.0 {
+                clear(p)
+                p.jd = trunc(r + 0.5)
+                p.validjd = true
+                p.raws = false
+                return false
+            }
+            return true
+        }
+        if named(z, 0, "utc") {
+            if !p.tzset {
+                computejd(p)
+                orig: int = p.jd
+                guess: int = orig
+                e: int = 0
+                cnt: int = 0
+                while true {
+                    guess = guess - e
+                    x: moment = moment { jd: guess, validjd: true }
+                    tolocal(x)
+                    computejd(x)
+                    e = x.jd - orig
+                    if e == 0 || cnt >= 3 {
+                        stop
+                    }
+                    cnt = cnt + 1
+                }
+                clean(p)
+                p.jd = guess
+                p.validjd = true
+                p.tzset = true
+            }
+            return false
+        }
+        return true
+    }
+    if c == 119 { // weekday N
+        if prefix(tail(z, 0), 8).lower() == "weekday " {
+            r: ?float = number(tail(z, 8))
+            if r != nil {
+                rf: float = r
+                tf: float = -1.0
+                if rf >= 0.0 && rf < 7.0 {
+                    tf = convert(trunc(rf))
+                }
+                if tf == rf {
+                    n: int = trunc(rf)
+                    ymdhms(p)
+                    p.validtz = false
+                    p.validjd = false
+                    computejd(p)
+                    zz: int = ((p.jd + 129600000) / 86400000) % 7
+                    if zz > n {
+                        zz = zz - 7
+                    }
+                    p.jd = p.jd + (n - zz) * 86400000
+                    clear(p)
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if c == 115 { // start of ..., subsec
+        if prefix(tail(z, 0), 9).lower() != "start of " {
+            if named(z, 0, "subsec") || named(z, 0, "subsecond") {
+                p.subsec = true
+                return false
+            }
+            return true
+        }
+        if !p.validjd && !p.validymd && !p.validhms {
+            return true
+        }
+        computeymd(p)
+        p.validhms = true
+        p.h = 0
+        p.mi = 0
+        p.s = 0.0
+        p.raws = false
+        p.validtz = false
+        p.validjd = false
+        what: str = tail(z, 9).lower()
+        if what == "month" {
+            p.dd = 1
+            return false
+        }
+        if what == "year" {
+            p.mo = 1
+            p.dd = 1
+            return false
+        }
+        return what != "day"
+    }
+    if c == 43 || c == 45 || digit(c) {
+        return shift(z, p)
+    }
+    return true
+}
+
+// shift is a modifier of a number: NNN units, (+|-)HH:MM[:SS[.FFF]], or
+// (+|-)YYYY-MM-DD[ HH:MM[:SS[.FFF]]]
+fn shift(z0: [byte], p: moment): bool {
+    z: [byte] = z0
+    first: int = at(z, 0)
+    n: int = 1
+    while at(z, n) != 0 {
+        c: int = at(z, n)
+        if c == 58 || space(c) {
+            stop
+        }
+        if c == 45 {
+            if n == 5 && getd(z, 1, 4, 0, 14712) >= 0 {
+                stop
+            }
+            if n == 6 && getd(z, 1, 5, 0, 14712) >= 0 {
+                stop
+            }
+        }
+        n = n + 1
+    }
+    rv: ?float = number(convert(z.part(0, n)))
+    if rv == nil {
+        return true
+    }
+    r: float = rv
+    z2: [byte] = z
+    if at(z, n) == 45 { // (+|-)YYYY-MM-DD
+        if first != 43 && first != 45 {
+            return true
+        }
+        yy: int = 0
+        mm: int = 0
+        dd: int = 0
+        if n == 5 {
+            yy = getd(z, 1, 4, 0, 14712)
+            if yy < 0 || at(z, 5) != 45 {
+                return true
+            }
+            mm = getd(z, 6, 2, 0, 12)
+            if mm < 0 || at(z, 8) != 45 {
+                return true
+            }
+            dd = getd(z, 9, 2, 0, 31)
+            if dd < 0 {
+                return true
+            }
+        } else {
+            yy = getd(z, 1, 5, 0, 14712)
+            if yy < 0 || at(z, 6) != 45 {
+                return true
+            }
+            mm = getd(z, 7, 2, 0, 12)
+            if mm < 0 || at(z, 9) != 45 {
+                return true
+            }
+            dd = getd(z, 10, 2, 0, 31)
+            if dd < 0 {
+                return true
+            }
+            z = z.part(1, len(z))
+        }
+        if mm >= 12 || dd >= 31 {
+            return true
+        }
+        ymdhms(p)
+        p.validjd = false
+        if first == 45 {
+            p.y = p.y - yy
+            p.mo = p.mo - mm
+            dd = 0 - dd
+        } else {
+            p.y = p.y + yy
+            p.mo = p.mo + mm
+        }
+        x: int = 0
+        if p.mo > 0 {
+            x = (p.mo - 1) / 12
+        } else {
+            x = (p.mo - 12) / 12
+        }
+        p.y = p.y + x
+        p.mo = p.mo - x * 12
+        computejd(p)
+        p.validhms = false
+        p.validymd = false
+        p.jd = p.jd + dd * 86400000
+        if at(z, 11) == 0 {
+            return false
+        }
+        if space(at(z, 11)) && getd(z, 12, 2, 0, 24) >= 0 && at(z, 14) == 58 && getd(z, 15, 2, 0, 59) >= 0 {
+            z2 = z.part(12, len(z))
+            n = 2
+        } else {
+            return true
+        }
+    }
+    if at(z2, n) == 58 { // (+|-)HH:MM:SS.FFF
+        if !digit(at(z2, 0)) {
+            z2 = z2.part(1, len(z2))
+        }
+        tx: moment = moment {}
+        if parsehms(z2, 0, tx) {
+            return true
+        }
+        computejd(tx)
+        tx.jd = tx.jd - 43200000
+        day: int = tx.jd / 86400000
+        tx.jd = tx.jd - day * 86400000
+        if first == 45 {
+            tx.jd = 0 - tx.jd
+        }
+        computejd(p)
+        clear(p)
+        p.jd = p.jd + tx.jd
+        return false
+    }
+    // NNN units
+    i: int = n
+    while space(at(z, i)) {
+        i = i + 1
+    }
+    unit: str = tail(z, i)
+    ub: [byte] = convert(unit)
+    k: int = len(ub)
+    if k > 10 || k < 3 {
+        return true
+    }
+    if lowerc(convert(ub[k - 1])) == 115 {
+        k = k - 1
+    }
+    computejd(p)
+    rounder: float = 0.5
+    if r < 0.0 {
+        rounder = -0.5
+    }
+    names: [str] = ["second", "minute", "hour", "day", "month", "year"]
+    limits: [float] = [464269992787968.0, 7737900007424.0, 128969998336.0, 5373485.0, 176546.0, 14713.0]
+    xforms: [float] = [1.0, 60.0, 3600.0, 86400.0, 2592000.0, 31536000.0]
+    word: str = convert(ub.part(0, k))
+    wrong: bool = true
+    j: int = 0
+    while j < 6 {
+        if names[j] == word.lower() && r > 0.0 - limits[j] && r < limits[j] {
+            if j == 4 {
+                ymdhms(p)
+                p.mo = p.mo + trunc(r)
+                x: int = 0
+                if p.mo > 0 {
+                    x = (p.mo - 1) / 12
+                } else {
+                    x = (p.mo - 12) / 12
+                }
+                p.y = p.y + x
+                p.mo = p.mo - x * 12
+                p.validjd = false
+                rt: float = convert(trunc(r))
+                r = r - rt
+            } else if j == 5 {
+                ymdhms(p)
+                p.y = p.y + trunc(r)
+                p.validjd = false
+                rt: float = convert(trunc(r))
+                r = r - rt
+            }
+            computejd(p)
+            p.jd = p.jd + trunc(r * 1000.0 * xforms[j] + rounder)
+            wrong = false
+            stop
+        }
+        j = j + 1
+    }
+    clear(p)
+    return wrong
+}
+
+// isdate reads a moment from a function's arguments (isDate): nil if
+// they aren't one
+fn isdate(args: [record.value], now: int): ?moment {
+    p: moment = moment {}
+    if len(args) == 0 {
+        if setnow(p, now) {
+            return nil
+        }
+    } else {
+        v: record.value = args[0]
+        if v.kind == record.INTEGER || v.kind == record.REAL {
+            setraw(p, eval.fnum(v))
+        } else {
+            if v.kind == record.NULL {
+                return nil
+            }
+            if parsedt(convert(eval.cstr(eval.text(v))), p, now) {
+                return nil
+            }
+        }
+    }
+    i: int = 1
+    while i < len(args) {
+        m: record.value = args[i]
+        if m.kind == record.NULL {
+            return nil
+        }
+        if modifier(convert(eval.cstr(eval.text(m))), p, i, now) {
+            return nil
+        }
+        i = i + 1
+    }
+    computejd(p)
+    if p.err || !validjd(p.jd) {
+        return nil
+    }
+    if len(args) == 1 && p.validymd && p.dd > 28 {
+        p.validymd = false
+    }
+    return p
+}
+
+// ---- writing ----
+
+fn two(n: int): str {
+    return "${n % 100}".lpad(2, "0")
+}
+
+fn ymd(p: moment): str {
+    yy: int = p.y
+    if yy < 0 {
+        yy = 0 - yy
+    }
+    s: str = "${"${yy % 10000}".lpad(4, "0")}-${two(p.mo)}-${two(p.dd)}"
+    if p.y < 0 {
+        return "-${s}"
+    }
+    return s
+}
+
+fn hms(p: moment): str {
+    s: str = "${two(p.h)}:${two(p.mi)}:"
+    if p.subsec {
+        ms: int = trunc(1000.0 * p.s + 0.5)
+        return "${s}${two(ms / 1000)}.${"${ms % 1000}".lpad(3, "0")}"
+    }
+    return "${s}${two(trunc(p.s))}"
+}
+
+fn pf(f: str, args: [record.value]): str {
+    return format.printf(f, args)
+}
+
+fn strftime(args: [record.value], now: int): record.value {
+    if len(args) == 0 || args[0].kind == record.NULL {
+        return record.none()
+    }
+    fmt: [byte] = convert(eval.cstr(eval.text(args[0])))
+    pp: ?moment = isdate(args.part(1, len(args)), now)
+    if pp == nil {
+        return record.none()
+    }
+    x: moment = pp
+    computejd(x)
+    ymdhms(x)
+    out: [str] = []
+    n: int = len(fmt)
+    i: int = 0
+    j: int = 0
+    while i < n {
+        if fmt[i] != 37 {
+            i = i + 1
+            skip
+        }
+        if j < i {
+            out[] = convert(fmt.part(j, i))
+        }
+        i = i + 1
+        j = i + 1
+        cf: int = at(fmt, i)
+        if cf == 100 { // d
+            out[] = two(x.dd)
+        } else if cf == 101 { // e
+            out[] = "${x.dd}".lpad(2, " ")
+        } else if cf == 102 { // f
+            sec: float = x.s
+            if sec > 59.999 {
+                sec = 59.999
+            }
+            out[] = pf("%06.3f", [record.real(sec)])
+        } else if cf == 70 { // F
+            out[] = pf("%04d-%02d-%02d", [record.integer(x.y), record.integer(x.mo), record.integer(x.dd)])
+        } else if cf == 72 { // H
+            out[] = two(x.h)
+        } else if cf == 107 { // k
+            out[] = "${x.h}".lpad(2, " ")
+        } else if cf == 73 || cf == 108 { // I, l
+            hh: int = x.h
+            if hh > 12 {
+                hh = hh - 12
+            }
+            if hh == 0 {
+                hh = 12
+            }
+            if cf == 73 {
+                out[] = two(hh)
+            } else {
+                out[] = "${hh}".lpad(2, " ")
+            }
+        } else if cf == 87 || cf == 106 { // W, j
+            yd: moment = copy(x)
+            yd.validjd = false
+            yd.mo = 1
+            yd.dd = 1
+            computejd(yd)
+            nday: int = (x.jd - yd.jd + 43200000) / 86400000
+            if cf == 87 {
+                wd: int = ((x.jd + 43200000) / 86400000) % 7
+                out[] = pf("%02d", [record.integer((nday + 7 - wd) / 7)])
+            } else {
+                out[] = pf("%03d", [record.integer(nday + 1)])
+            }
+        } else if cf == 74 { // J
+            jf: float = convert(x.jd)
+            out[] = pf("%.16g", [record.real(jf / 86400000.0)])
+        } else if cf == 109 { // m
+            out[] = two(x.mo)
+        } else if cf == 77 { // M
+            out[] = two(x.mi)
+        } else if cf == 112 || cf == 80 { // p, P
+            if x.h >= 12 {
+                if cf == 112 {
+                    out[] = "PM"
+                } else {
+                    out[] = "pm"
+                }
+            } else if cf == 112 {
+                out[] = "AM"
+            } else {
+                out[] = "am"
+            }
+        } else if cf == 82 { // R
+            out[] = "${two(x.h)}:${two(x.mi)}"
+        } else if cf == 115 { // s
+            if x.subsec {
+                jf: float = convert(x.jd - 210866760000000)
+                out[] = pf("%.3f", [record.real(jf / 1000.0)])
+            } else {
+                out[] = "${x.jd / 1000 - 210866760000}"
+            }
+        } else if cf == 83 { // S
+            out[] = two(trunc(x.s))
+        } else if cf == 84 { // T
+            out[] = "${two(x.h)}:${two(x.mi)}:${two(trunc(x.s))}"
+        } else if cf == 117 || cf == 119 { // u, w
+            wd: int = ((x.jd + 129600000) / 86400000) % 7
+            if wd == 0 && cf == 117 {
+                wd = 7
+            }
+            out[] = "${wd}"
+        } else if cf == 89 { // Y
+            out[] = pf("%04d", [record.integer(x.y)])
+        } else if cf == 37 {
+            out[] = "%"
+        } else {
+            return record.none()
+        }
+        i = i + 1
+    }
+    if j < i {
+        out[] = convert(fmt.part(j, n))
+    }
+    return record.text(out.join(""))
+}
+
+fn timediff(args: [record.value], now: int): record.value {
+    if len(args) != 2 {
+        db.fail("sqlite: wrong number of arguments to function timediff()")
+    }
+    p1: ?moment = isdate([args[0]], now)
+    p2: ?moment = isdate([args[1]], now)
+    if p1 == nil || p2 == nil {
+        return record.none()
+    }
+    d1: moment = p1
+    d2: moment = p2
+    ymdhms(d1)
+    ymdhms(d2)
+    sign: str = "+"
+    yy: int = 0
+    mm: int = 0
+    if d1.jd >= d2.jd {
+        yy = d1.y - d2.y
+        if yy != 0 {
+            d2.y = d1.y
+            d2.validjd = false
+            computejd(d2)
+        }
+        mm = d1.mo - d2.mo
+        if mm < 0 {
+            yy = yy - 1
+            mm = mm + 12
+        }
+        if mm != 0 {
+            d2.mo = d1.mo
+            d2.validjd = false
+            computejd(d2)
+        }
+        while d1.jd < d2.jd {
+            mm = mm - 1
+            if mm < 0 {
+                mm = 11
+                yy = yy - 1
+            }
+            d2.mo = d2.mo - 1
+            if d2.mo < 1 {
+                d2.mo = 12
+                d2.y = d2.y - 1
+            }
+            d2.validjd = false
+            computejd(d2)
+        }
+        d1.jd = d1.jd - d2.jd
+    } else {
+        sign = "-"
+        yy = d2.y - d1.y
+        if yy != 0 {
+            d2.y = d1.y
+            d2.validjd = false
+            computejd(d2)
+        }
+        mm = d2.mo - d1.mo
+        if mm < 0 {
+            yy = yy - 1
+            mm = mm + 12
+        }
+        if mm != 0 {
+            d2.mo = d1.mo
+            d2.validjd = false
+            computejd(d2)
+        }
+        while d1.jd > d2.jd {
+            mm = mm - 1
+            if mm < 0 {
+                mm = 11
+                yy = yy - 1
+            }
+            d2.mo = d2.mo + 1
+            if d2.mo > 12 {
+                d2.mo = 1
+                d2.y = d2.y + 1
+            }
+            d2.validjd = false
+            computejd(d2)
+        }
+        d1.jd = d2.jd - d1.jd
+    }
+    d1.jd = d1.jd + 148699540800000
+    d1.validymd = false
+    d1.validhms = false
+    d1.validtz = false
+    ymdhms(d1)
+    return record.text(pf("%c%04d-%02d-%02d %02d:%02d:%06.3f", [record.text(sign), record.integer(yy), record.integer(mm), record.integer(d1.dd - 1), record.integer(d1.h), record.integer(d1.mi), record.real(d1.s)]))
+}
+
+// known: name is a date and time function
+pub fn known(name: str): bool {
+    return name == "date" || name == "time" || name == "datetime" || name == "julianday" || name == "unixepoch" || name == "strftime" || name == "timediff" || name == "current_date" || name == "current_time" || name == "current_timestamp"
+}
+
+// call runs a date and time function; now is the statement's time as a
+// Julian day in milliseconds
+pub fn call(name: str, args: [record.value], now: int): record.value {
+    if name == "strftime" {
+        return strftime(args, now)
+    }
+    if name == "timediff" {
+        return timediff(args, now)
+    }
+    a: [record.value] = args
+    fname: str = name
+    if name == "current_date" || name == "current_time" || name == "current_timestamp" {
+        a = []
+        fname = name.part(8, len(name))
+        if fname == "timestamp" {
+            fname = "datetime"
+        }
+    }
+    pp: ?moment = isdate(a, now)
+    if pp == nil {
+        return record.none()
+    }
+    x: moment = pp
+    if fname == "julianday" {
+        computejd(x)
+        jf: float = convert(x.jd)
+        return record.real(jf / 86400000.0)
+    }
+    if fname == "unixepoch" {
+        computejd(x)
+        if x.subsec {
+            jf: float = convert(x.jd - 210866760000000)
+            return record.real(jf / 1000.0)
+        }
+        return record.integer(x.jd / 1000 - 210866760000)
+    }
+    if fname == "date" {
+        computeymd(x)
+        return record.text(ymd(x))
+    }
+    if fname == "time" {
+        computehms(x)
+        return record.text(hms(x))
+    }
+    ymdhms(x)
+    return record.text("${ymd(x)} ${hms(x)}")
+}

@@ -1,0 +1,398 @@
+// news: Luma News' data, kept in SQLite: users, stories, comments and
+// votes, and the rules of the site (ranking, karma, what may be posted).
+//
+// The handlers in main.luma call these functions; nothing here knows
+// about HTTP or HTML. A problem the visitor should hear about (a name
+// that's taken, a title that's too long) is thrown as error 400 with a
+// message for people, and the handler shows it on the page.
+
+import "sqlite"
+
+pub lock PER_PAGE: int = 30
+pub lock PROBLEM: int = 400
+
+pub obj User {
+    id: int
+    name: str
+    karma: int
+    created: int
+}
+
+pub obj Story {
+    id: int
+    title: str
+    url: str
+    text: str
+    points: int
+    comments: int
+    created: int
+    by: str
+}
+
+pub obj Comment {
+    id: int
+    story: int
+    parent: int
+    text: str
+    points: int
+    created: int
+    by: str
+    title: str = ""     // the story's title, for lists of comments
+    depth: int = 0      // how deep in the thread, for the story's page
+}
+
+// open opens (or makes) the database at path, ":memory:" for one that
+// lives only while the program runs.
+pub fn open(path: str): db {
+    conn: db = db.open(sqlite.connect(path))
+    conn.exec("PRAGMA journal_mode = wal")
+    conn.exec([
+        "CREATE TABLE IF NOT EXISTS users (",
+        "id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,",
+        "password TEXT NOT NULL, karma INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL)",
+    ].join(" "))
+    conn.exec([
+        "CREATE TABLE IF NOT EXISTS stories (",
+        "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),",
+        "title TEXT NOT NULL, url TEXT NOT NULL, text TEXT NOT NULL,",
+        "points INTEGER NOT NULL DEFAULT 1, comments INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL)",
+    ].join(" "))
+    conn.exec([
+        "CREATE TABLE IF NOT EXISTS comments (",
+        "id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL REFERENCES stories(id),",
+        "parent_id INTEGER NOT NULL, user_id INTEGER NOT NULL REFERENCES users(id),",
+        "text TEXT NOT NULL, points INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL)",
+    ].join(" "))
+    conn.exec([
+        "CREATE TABLE IF NOT EXISTS votes (",
+        "user_id INTEGER NOT NULL, kind TEXT NOT NULL, item_id INTEGER NOT NULL,",
+        "PRIMARY KEY (user_id, kind, item_id))",
+    ].join(" "))
+    conn.exec("CREATE INDEX IF NOT EXISTS stories_created ON stories(created)")
+    conn.exec("CREATE INDEX IF NOT EXISTS stories_url ON stories(url)")
+    conn.exec("CREATE INDEX IF NOT EXISTS comments_story ON comments(story_id)")
+    return conn
+}
+
+fn problem(message: str) {
+    throw error(PROBLEM, message)
+}
+
+// ---------- users ----------
+
+// signup makes an account and gives its id.
+pub fn signup(conn: db, name: str, password: str, now: int): int {
+    name = name.trim()
+    if len(name) < 2 || len(name) > 15 {
+        problem("A username is 2 to 15 characters long.")
+    }
+    allowed: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    name.chars().walk(c) {
+        if !allowed.contains(c) {
+            problem("A username has only letters, digits, - and _.")
+        }
+    }
+    if len(password) < 8 {
+        problem("A password is at least 8 characters long.")
+    }
+    if user(conn, name) != nil {
+        problem("That username is taken.")
+    }
+    conn.exec("INSERT INTO users (name, password, created) VALUES (:name, :password, :now)",
+        {"name": name, "password": crypto.password(password), "now": now})
+    return conn.inserted()
+}
+
+// login gives the id of the user with this name and password.
+pub fn login(conn: db, name: str, password: str): int {
+    rows: json = conn.query("SELECT id, password FROM users WHERE name = :name", {"name": name.trim()})
+    if len(rows) == 0 {
+        slow: str = crypto.password(password)   // as slow as a real check, so timing doesn't tell which names exist
+        problem("Wrong username or password.")
+    }
+    stored: str = convert(rows[0]["password"])
+    if !crypto.verify(password, stored) {
+        problem("Wrong username or password.")
+    }
+    return convert(rows[0]["id"])
+}
+
+pub fn user(conn: db, name: str): ?User {
+    rows: [User] = convert(conn.query("SELECT id, name, karma, created FROM users WHERE name = :name", {"name": name}))
+    if len(rows) == 0 {
+        return nil
+    }
+    return rows[0]
+}
+
+pub fn user_by_id(conn: db, id: int): ?User {
+    rows: [User] = convert(conn.query("SELECT id, name, karma, created FROM users WHERE id = :id", {"id": id}))
+    if len(rows) == 0 {
+        return nil
+    }
+    return rows[0]
+}
+
+// ---------- stories ----------
+
+lock STORY_SQL: str = "SELECT s.id, s.title, s.url, s.text, s.points, s.comments, s.created, u.name AS by FROM stories s JOIN users u ON u.id = s.user_id"
+
+// submit posts a story, with a link, a text, or both, and gives its id.
+// A link that was posted before gives the earlier story instead.
+pub fn submit(conn: db, user_id: int, title: str, url: str, text: str, now: int): int {
+    title = title.trim()
+    url = url.trim()
+    text = text.trim()
+    if title == "" {
+        problem("Please give the story a title.")
+    }
+    if len(title) > 80 {
+        problem("A title is at most 80 characters long.")
+    }
+    if url == "" && text == "" {
+        problem("Please give a link, a text, or both.")
+    }
+    if url != "" {
+        if !(url.starts("https://") || url.starts("http://")) || url.contains(" ") || len(url) > 2000 || domain(url) == "" {
+            problem("A link starts with https:// or http://.")
+        }
+        earlier: json = conn.query("SELECT id FROM stories WHERE url = :url", {"url": url})
+        if len(earlier) > 0 {
+            return convert(earlier[0]["id"])
+        }
+    }
+    if len(text) > 5000 {
+        problem("A text is at most 5000 characters long.")
+    }
+    conn.exec("INSERT INTO stories (user_id, title, url, text, created) VALUES (:user, :title, :url, :text, :now)",
+        {"user": user_id, "title": title, "url": url, "text": text, "now": now})
+    id: int = conn.inserted()
+    conn.exec("INSERT INTO votes (user_id, kind, item_id) VALUES (:user, 'story', :id)", {"user": user_id, "id": id})
+    return id
+}
+
+pub fn story(conn: db, id: int): ?Story {
+    rows: [Story] = convert(conn.query("${STORY_SQL} WHERE s.id = :id", {"id": id}))
+    if len(rows) == 0 {
+        return nil
+    }
+    return rows[0]
+}
+
+// rank is how high a story goes on the front page: its points, pulled
+// down by its age (in hours), as Hacker News has described its formula.
+pub fn rank(points: int, created: int, now: int): float {
+    hours: float = convert(now - created)
+    hours = hours / 3600.0
+    if hours < 0.0 {
+        hours = 0.0
+    }
+    p: float = convert(points - 1)
+    return p / (hours + 2.0).pow(1.8)
+}
+
+// front gives a page of the front page (1, 2, ...): the newest 500
+// stories, by rank.
+pub fn front(conn: db, page: int, now: int): [Story] {
+    all: [Story] = convert(conn.query("${STORY_SQL} ORDER BY s.created DESC LIMIT 500"))
+    ranked: [Story] = all.sort(fn(a, b) => rank(a.points, a.created, now) > rank(b.points, b.created, now))
+    return part_of(ranked, page)
+}
+
+// newest gives a page of the stories, newest first; ask, of those
+// without a link.
+pub fn newest(conn: db, page: int): [Story] {
+    return convert(conn.query("${STORY_SQL} ORDER BY s.created DESC, s.id DESC LIMIT :n OFFSET :skip",
+        {"n": PER_PAGE, "skip": (page - 1) * PER_PAGE}))
+}
+
+pub fn ask(conn: db, page: int): [Story] {
+    return convert(conn.query("${STORY_SQL} WHERE s.url = '' ORDER BY s.created DESC, s.id DESC LIMIT :n OFFSET :skip",
+        {"n": PER_PAGE, "skip": (page - 1) * PER_PAGE}))
+}
+
+pub fn submitted(conn: db, name: str, page: int): [Story] {
+    return convert(conn.query("${STORY_SQL} WHERE u.name = :name ORDER BY s.created DESC, s.id DESC LIMIT :n OFFSET :skip",
+        {"name": name, "n": PER_PAGE, "skip": (page - 1) * PER_PAGE}))
+}
+
+fn part_of(stories: [Story], page: int): [Story] {
+    start: int = (page - 1) * PER_PAGE
+    if start >= len(stories) {
+        return []
+    }
+    end: int = start + PER_PAGE
+    if end > len(stories) {
+        end = len(stories)
+    }
+    return stories.part(start, end)
+}
+
+// domain gives a link's site, without "www.": "github.com".
+pub fn domain(url: str): str {
+    rest: str = url
+    if rest.starts("https://") {
+        rest = rest.part(8, len(rest))
+    } else if rest.starts("http://") {
+        rest = rest.part(7, len(rest))
+    } else {
+        return ""
+    }
+    ["/", "?", "#", ":"].walk(sep) {
+        i: int = rest.index(sep)
+        if i >= 0 {
+            rest = rest.part(0, i)
+        }
+    }
+    if rest.starts("www.") {
+        rest = rest.part(4, len(rest))
+    }
+    return rest.lower()
+}
+
+// ---------- comments ----------
+
+lock COMMENT_SQL: str = "SELECT c.id, c.story_id AS story, c.parent_id AS parent, c.text, c.points, c.created, u.name AS by, s.title FROM comments c JOIN users u ON u.id = c.user_id JOIN stories s ON s.id = c.story_id"
+
+// add_comment answers a story (parent 0) or another comment, and gives its id.
+pub fn add_comment(conn: db, user_id: int, story_id: int, parent: int, text: str, now: int): int {
+    text = text.trim()
+    if text == "" {
+        problem("Please write something.")
+    }
+    if len(text) > 5000 {
+        problem("A comment is at most 5000 characters long.")
+    }
+    if story(conn, story_id) == nil {
+        problem("That story isn't here.")
+    }
+    if parent != 0 {
+        p: ?Comment = comment(conn, parent)
+        if p == nil || p.story != story_id {
+            problem("That comment isn't here.")
+        }
+    }
+    conn.begin()
+    conn.exec("INSERT INTO comments (story_id, parent_id, user_id, text, created) VALUES (:story, :parent, :user, :text, :now)",
+        {"story": story_id, "parent": parent, "user": user_id, "text": text, "now": now})
+    id: int = conn.inserted()
+    conn.exec("INSERT INTO votes (user_id, kind, item_id) VALUES (:user, 'comment', :id)", {"user": user_id, "id": id})
+    conn.exec("UPDATE stories SET comments = comments + 1 WHERE id = :story", {"story": story_id})
+    conn.commit()
+    return id
+}
+
+pub fn comment(conn: db, id: int): ?Comment {
+    rows: [Comment] = convert(conn.query("${COMMENT_SQL} WHERE c.id = :id", {"id": id}))
+    if len(rows) == 0 {
+        return nil
+    }
+    return rows[0]
+}
+
+// thread gives a story's comments in the order they're shown: each one
+// followed by its answers, the best first, with their depth.
+pub fn thread(conn: db, story_id: int): [Comment] {
+    all: [Comment] = convert(conn.query("${COMMENT_SQL} WHERE c.story_id = :story ORDER BY c.id", {"story": story_id}))
+    answers: {int: [Comment]} = {}
+    all.walk(c) {
+        if !has(answers, c.parent) {
+            answers[c.parent] = []
+        }
+        answers[c.parent][] = c
+    }
+    out: [Comment] = []
+    add_answers(answers, 0, 0, out)
+    return out
+}
+
+fn add_answers(answers: {int: [Comment]}, parent: int, depth: int, out: [Comment]) {
+    if !has(answers, parent) {
+        return
+    }
+    best: [Comment] = answers[parent].sort(fn(a, b) => a.points > b.points)
+    best.walk(c) {
+        c.depth = depth
+        out[] = c
+        add_answers(answers, c.id, depth + 1, out)
+    }
+}
+
+// recent gives a page of the newest comments, on any story.
+pub fn recent(conn: db, page: int): [Comment] {
+    return convert(conn.query("${COMMENT_SQL} ORDER BY c.created DESC, c.id DESC LIMIT :n OFFSET :skip",
+        {"n": PER_PAGE, "skip": (page - 1) * PER_PAGE}))
+}
+
+pub fn user_comments(conn: db, name: str, page: int): [Comment] {
+    return convert(conn.query("${COMMENT_SQL} WHERE u.name = :name ORDER BY c.created DESC, c.id DESC LIMIT :n OFFSET :skip",
+        {"name": name, "n": PER_PAGE, "skip": (page - 1) * PER_PAGE}))
+}
+
+// ---------- votes ----------
+
+// vote gives a story or comment ("story" or "comment") the user's point,
+// and its author a point of karma. Voting twice, or for your own, does nothing.
+pub fn vote(conn: db, user_id: int, kind: str, id: int) {
+    table: str = "stories"
+    if kind == "comment" {
+        table = "comments"
+    } else if kind != "story" {
+        problem("You can vote for a story or a comment.")
+    }
+    rows: json = conn.query("SELECT user_id FROM ${table} WHERE id = :id", {"id": id})
+    if len(rows) == 0 {
+        problem("That isn't here.")
+    }
+    author: int = convert(rows[0]["user_id"])
+    if author == user_id || len(conn.query("SELECT 1 FROM votes WHERE user_id = :user AND kind = :kind AND item_id = :id",
+            {"user": user_id, "kind": kind, "id": id})) > 0 {
+        return
+    }
+    conn.begin()
+    conn.exec("INSERT INTO votes (user_id, kind, item_id) VALUES (:user, :kind, :id)", {"user": user_id, "kind": kind, "id": id})
+    conn.exec("UPDATE ${table} SET points = points + 1 WHERE id = :id", {"id": id})
+    conn.exec("UPDATE users SET karma = karma + 1 WHERE id = :author", {"author": author})
+    conn.commit()
+}
+
+// voted gives the ids of the stories or comments the user has voted for
+// (their own among them), to leave out their vote arrows.
+pub fn voted(conn: db, user_id: int, kind: str): {int: bool} {
+    out: {int: bool} = {}
+    conn.query("SELECT item_id FROM votes WHERE user_id = :user AND kind = :kind", {"user": user_id, "kind": kind}).walk(row) {
+        id: int = convert(row["item_id"])
+        out[id] = true
+    }
+    return out
+}
+
+// ---------- time ----------
+
+// ago tells how long ago a moment was, in words: "3 hours ago".
+pub fn ago(created: int, now: int): str {
+    s: int = now - created
+    if s < 60 {
+        return "just now"
+    }
+    if s < 3600 {
+        return plural(s / 60, "minute")
+    }
+    if s < 86400 {
+        return plural(s / 3600, "hour")
+    }
+    if s < 30 * 86400 {
+        return plural(s / 86400, "day")
+    }
+    if s < 365 * 86400 {
+        return plural(s / (30 * 86400), "month")
+    }
+    return plural(s / (365 * 86400), "year")
+}
+
+fn plural(n: int, unit: str): str {
+    if n == 1 {
+        return "1 ${unit} ago"
+    }
+    return "${n} ${unit}s ago"
+}

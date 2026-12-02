@@ -1,0 +1,431 @@
+// Luma News: a Hacker News clone in Luma.
+//
+//   luma run main.luma                  http://localhost:8080
+//   luma run main.luma --port=3000 --db=my.db
+//
+// One program: the web server, the database (SQLite, through the sqlite
+// mod) and the pages (HTML templates in templates/). See README.md for
+// how it's built.
+
+import "news"
+import "pages"
+import "seed"
+
+port: int = flag("port", 8080)
+path: str = flag("db", "news.db")
+
+conn: db = news.open(path)
+seed.seed(conn, clock())
+
+// ---------- who's looking ----------
+
+fn clock(): int => convert(datetime.now())
+
+// view gives what every page needs: the visitor, if they've logged in,
+// and what they've voted for.
+fn view(conn: db, req: http.request): pages.View {
+    v: pages.View = pages.View { me: nil, now: clock() }
+    id: ?str = req.session().get("user")
+    if id != nil {
+        n: int = convert(id)
+        me: ?news.User = news.user_by_id(conn, n)
+        if me != nil {
+            v.me = me
+            v.voted_stories = news.voted(conn, me.id, "story")
+            v.voted_comments = news.voted(conn, me.id, "comment")
+        }
+    }
+    return v
+}
+
+// number reads a whole number from the query (?p=2), or gives the default.
+fn number(req: http.request, key: str, default: int): int {
+    if !has(req.query, key) {
+        return default
+    }
+    n: int = default
+    err: error = nil
+    try err {
+        n = convert(req.query[key])
+    }
+    if err != nil || n < 1 {
+        return default
+    }
+    return n
+}
+
+// field reads a form field, "" if it isn't there.
+fn field(f: {str: str}, key: str): str {
+    if has(f, key) {
+        return f[key]
+    }
+    return ""
+}
+
+// safe gives where to go after a form: a path on this site, or "/".
+fn safe(goto: str): str {
+    if goto.starts("/") && !goto.starts("//") && !goto.contains("\\") {
+        return goto
+    }
+    return "/"
+}
+
+fn to_login(goto: str): http.response => http.redirect("/login?goto=${goto.replace("&", "%26").replace("#", "%23")}")
+
+// ---------- lists of stories and comments ----------
+
+fn stories(v: pages.View, nav: str, heading: str, list: [news.Story], page: int, more: str, goto: str): http.response {
+    content: html = pages.load("list")
+    parts: html = pages.load("parts")
+    if heading == "" {
+        pages.drop(content, ".heading")
+    } else {
+        pages.put(content, ".heading", heading)
+    }
+    box: ?html = content.first(".list")
+    if box != nil {
+        i: int = 0
+        list.walk(s) {
+            i = i + 1
+            box.add(pages.story_row(parts, s, (page - 1) * news.PER_PAGE + i, v, goto))
+        }
+    }
+    finish_list(content, len(list), more, page)
+    return pages.page(v, nav, heading, content)
+}
+
+fn comments(v: pages.View, nav: str, heading: str, list: [news.Comment], page: int, more: str, goto: str): http.response {
+    content: html = pages.load("list")
+    parts: html = pages.load("parts")
+    pages.put(content, ".heading", heading)
+    box: ?html = content.first(".list")
+    if box != nil {
+        list.walk(c) {
+            box.add(pages.comment_row(parts, c, v, goto, false))
+        }
+    }
+    finish_list(content, len(list), more, page)
+    return pages.page(v, nav, heading, content)
+}
+
+fn finish_list(content: html, n: int, more: str, page: int) {
+    if n > 0 {
+        pages.drop(content, ".empty")
+    }
+    if n < news.PER_PAGE {
+        pages.drop(content, ".more")
+    } else {
+        pages.set(content, ".more a", "href", "${more}p=${page + 1}")
+    }
+}
+
+fn front(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    p: int = number(req, "p", 1)
+    return stories(v, "", "", news.front(conn, p, v.now), p, "/?", "/?p=${p}")
+}
+
+fn newest(conn: db, req: http.request): http.response {
+    p: int = number(req, "p", 1)
+    return stories(view(conn, req), "newest", "New", news.newest(conn, p), p, "/newest?", "/newest?p=${p}")
+}
+
+fn ask(conn: db, req: http.request): http.response {
+    p: int = number(req, "p", 1)
+    return stories(view(conn, req), "ask", "Ask", news.ask(conn, p), p, "/ask?", "/ask?p=${p}")
+}
+
+fn recent(conn: db, req: http.request): http.response {
+    p: int = number(req, "p", 1)
+    return comments(view(conn, req), "comments", "Comments", news.recent(conn, p), p, "/comments?", "/comments?p=${p}")
+}
+
+// ---------- a story and its comments ----------
+
+fn item(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    s: ?news.Story = news.story(conn, number(req, "id", 0))
+    if s == nil {
+        return pages.message(v, 404, "Not found", "There's no story here. It may never have existed.")
+    }
+    goto: str = "/item?id=${s.id}"
+    content: html = pages.load("item")
+    parts: html = pages.load("parts")
+    content.find(".head").walk(h) {
+        h.add(pages.story_row(parts, s, 0, v, goto))
+    }
+    if s.text == "" {
+        pages.drop(content, ".item > .text")
+    } else {
+        content.find(".item > .text").walk(t) {
+            pages.paragraphs(t, s.text)
+        }
+    }
+    if v.me != nil {
+        pages.set(content, ".answer [name=story]", "value", "${s.id}")
+        pages.drop(content, ".to-answer")
+    } else {
+        pages.drop(content, ".answer")
+        pages.set(content, ".to-answer a", "href", "/login?goto=/item%3Fid=${s.id}")
+    }
+    thread: ?html = content.first(".thread")
+    if thread != nil {
+        news.thread(conn, s.id).walk(c) {
+            thread.add(pages.comment_row(parts, c, v, "${goto}#c${c.id}", true))
+        }
+    }
+    return pages.page(v, "", s.title, content)
+}
+
+fn reply(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    id: int = number(req, "id", 0)
+    if v.me == nil {
+        return to_login("/reply?id=${id}")
+    }
+    c: ?news.Comment = news.comment(conn, id)
+    if c == nil {
+        return pages.message(v, 404, "Not found", "There's no comment here.")
+    }
+    content: html = pages.load("reply")
+    parts: html = pages.load("parts")
+    content.find(".head").walk(h) {
+        h.add(pages.comment_row(parts, c, v, "/reply?id=${c.id}", false))
+    }
+    pages.set(content, ".answer [name=story]", "value", "${c.story}")
+    pages.set(content, ".answer [name=parent]", "value", "${c.id}")
+    return pages.page(v, "", "Reply", content)
+}
+
+fn add_comment(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    f: {str: str} = req.form()
+    story_id: int = 0
+    parent: int = 0
+    err: error = nil
+    try err {
+        story_id = convert(field(f, "story"))
+        parent = convert(field(f, "parent"))
+    }
+    me: ?news.User = v.me
+    if me == nil {
+        return to_login("/item?id=${story_id}")
+    }
+    id: int = 0
+    try err {
+        id = news.add_comment(conn, me.id, story_id, parent, field(f, "text"), v.now)
+    }
+    if err != nil {
+        if err.code != news.PROBLEM {
+            throw err
+        }
+        return pages.message(v, 400, "Can't add that", err.message)
+    }
+    return http.redirect("/item?id=${story_id}#c${id}")
+}
+
+// ---------- votes ----------
+
+fn vote(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    f: {str: str} = req.form()
+    goto: str = safe(field(f, "goto"))
+    me: ?news.User = v.me
+    if me == nil {
+        return to_login(goto)
+    }
+    err: error = nil
+    try err {
+        id: int = convert(field(f, "id"))
+        news.vote(conn, me.id, field(f, "kind"), id)
+    }
+    if err != nil && err.code != news.PROBLEM && err.code != 11 {
+        throw err
+    }
+    return http.redirect(goto)
+}
+
+// ---------- submitting ----------
+
+fn submit_form(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    if v.me == nil {
+        return to_login("/submit")
+    }
+    content: html = pages.load("submit")
+    pages.drop(content, ".problem")
+    return pages.page(v, "submit", "Submit", content)
+}
+
+fn submit(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    me: ?news.User = v.me
+    if me == nil {
+        return to_login("/submit")
+    }
+    f: {str: str} = req.form()
+    id: int = 0
+    err: error = nil
+    try err {
+        id = news.submit(conn, me.id, field(f, "title"), field(f, "url"), field(f, "text"), v.now)
+    }
+    if err == nil {
+        return http.redirect("/item?id=${id}")
+    }
+    if err.code != news.PROBLEM {
+        throw err
+    }
+    // show the form again, as it was filled in, with what was wrong
+    content: html = pages.load("submit")
+    pages.put(content, ".problem", err.message)
+    pages.set(content, "[name=title]", "value", field(f, "title"))
+    pages.set(content, "[name=url]", "value", field(f, "url"))
+    pages.put(content, "[name=text]", field(f, "text"))
+    res: http.response = pages.page(v, "submit", "Submit", content)
+    res.status = 400
+    return res
+}
+
+// ---------- users ----------
+
+fn login_form(conn: db, req: http.request): http.response {
+    goto: str = "/"
+    if has(req.query, "goto") {
+        goto = safe(req.query["goto"])
+    }
+    return login_page(view(conn, req), goto, "", "", 200)
+}
+
+fn login_page(v: pages.View, goto: str, problem: str, name: str, status: int): http.response {
+    content: html = pages.load("login")
+    if problem == "" {
+        pages.drop(content, ".problem")
+    } else {
+        pages.put(content, ".problem", problem)
+    }
+    pages.set(content, "[name=goto]", "value", goto)
+    pages.set(content, "[name=name]", "value", name)
+    res: http.response = pages.page(v, "", "Login", content)
+    res.status = status
+    return res
+}
+
+// login and signup both end the same way: the session knows the user.
+fn enter(conn: db, req: http.request, signing_up: bool): http.response {
+    v: pages.View = view(conn, req)
+    f: {str: str} = req.form()
+    goto: str = safe(field(f, "goto"))
+    id: int = 0
+    err: error = nil
+    try err {
+        if signing_up {
+            id = news.signup(conn, field(f, "name"), field(f, "password"), v.now)
+        } else {
+            id = news.login(conn, field(f, "name"), field(f, "password"))
+        }
+    }
+    if err != nil {
+        if err.code != news.PROBLEM {
+            throw err
+        }
+        return login_page(v, goto, err.message, field(f, "name"), 400)
+    }
+    s: http.session = req.session()
+    s.renew()
+    s.set("user", "${id}")
+    return http.redirect(goto)
+}
+
+fn logout(conn: db, req: http.request): http.response {
+    req.session().clear()
+    return http.redirect("/")
+}
+
+fn user(conn: db, req: http.request): http.response {
+    v: pages.View = view(conn, req)
+    name: str = ""
+    if has(req.query, "id") {
+        name = req.query["id"]
+    }
+    u: ?news.User = news.user(conn, name)
+    if u == nil {
+        return pages.message(v, 404, "Not found", "There's no such user.")
+    }
+    content: html = pages.load("user")
+    pages.put(content, ".heading", u.name)
+    pages.put(content, ".name", u.name)
+    pages.put(content, ".created", news.ago(u.created, v.now))
+    pages.put(content, ".karma", "${u.karma}")
+    pages.set(content, ".submissions", "href", "/submitted?id=${u.name}")
+    pages.set(content, ".comments", "href", "/threads?id=${u.name}")
+    return pages.page(v, "", u.name, content)
+}
+
+fn submitted(conn: db, req: http.request): http.response {
+    name: str = ""
+    if has(req.query, "id") {
+        name = req.query["id"]
+    }
+    p: int = number(req, "p", 1)
+    return stories(view(conn, req), "", "${name}'s submissions", news.submitted(conn, name, p), p,
+        "/submitted?id=${name}&", "/submitted?id=${name}&p=${p}")
+}
+
+fn threads(conn: db, req: http.request): http.response {
+    name: str = ""
+    if has(req.query, "id") {
+        name = req.query["id"]
+    }
+    p: int = number(req, "p", 1)
+    return comments(view(conn, req), "", "${name}'s comments", news.user_comments(conn, name, p), p,
+        "/threads?id=${name}&", "/threads?id=${name}&p=${p}")
+}
+
+// ---------- around every request ----------
+
+// guard logs each request and tells browsers to keep the page to itself:
+// no scripts or styles from elsewhere, no framing, forms only to here.
+fn guard(req: http.request, next: http.handler): http.response {
+    res: http.response = next(req)
+    res.header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    res.header("X-Content-Type-Options", "nosniff")
+    res.header("Referrer-Policy", "same-origin")
+    print("${req.method} ${req.path} ${res.status}")
+    return res
+}
+
+fn oops(req: http.request, err: error): http.response {
+    print("${req.method} ${req.path}: ${err}")
+    res: http.response = http.html("<!doctype html><title>Luma News</title><h1>Something went wrong</h1><p><a href=\"/\">Back to the front page</a></p>")
+    res.status = 500
+    return res
+}
+
+server: http.server = http.server {
+    port: port,
+    routes: [
+        http.get("/", fn(req) => front(conn, req)),
+        http.get("/newest", fn(req) => newest(conn, req)),
+        http.get("/ask", fn(req) => ask(conn, req)),
+        http.get("/comments", fn(req) => recent(conn, req)),
+        http.get("/item", fn(req) => item(conn, req)),
+        http.get("/reply", fn(req) => reply(conn, req)),
+        http.post("/comment", fn(req) => add_comment(conn, req)),
+        http.post("/vote", fn(req) => vote(conn, req)),
+        http.get("/submit", fn(req) => submit_form(conn, req)),
+        http.post("/submit", fn(req) => submit(conn, req)),
+        http.get("/login", fn(req) => login_form(conn, req)),
+        http.post("/login", fn(req) => enter(conn, req, false)),
+        http.post("/signup", fn(req) => enter(conn, req, true)),
+        http.post("/logout", fn(req) => logout(conn, req)),
+        http.get("/user", fn(req) => user(conn, req)),
+        http.get("/submitted", fn(req) => submitted(conn, req)),
+        http.get("/threads", fn(req) => threads(conn, req)),
+    ],
+    middleware: [guard],
+    files: {"/static": "public"},
+    on_error: oops,
+    max_body: 64 * 1024,
+}
+print("Luma News on http://localhost:${port}")
+server.start()

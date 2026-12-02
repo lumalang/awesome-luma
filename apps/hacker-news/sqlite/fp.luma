@@ -1,0 +1,547 @@
+// fp: reals as SQLite turns them into text and back. SQLite does it in
+// 80-bit long double arithmetic (sqlite3FpDecode, sqlite3AtoF: util.c),
+// as builds for x86-64 do, which isn't exactly rounded; this does the same
+// steps, so a real becomes the same text, and text the same real, as in
+// SQLite, to the last digit.
+
+// decimal is a positive real's digits, as SQLite gets them, and the
+// power of ten of the first one
+pub obj decimal {
+    digits: str = ""
+    exp: int = 0
+}
+
+// ld is an 80-bit long double, as SQLite computes digits with on x86-64:
+// a 64-bit mantissa (its top bit set) in four 16-bit limbs, the lowest
+// first, times 2^e
+obj ld {
+    m: [int] = []
+    e: int = 0
+}
+
+// ldconst is a long double constant: its mantissa in hex, its exponent
+fn ldconst(hex: str, e: int): ld {
+    b: buffer = hex.unhex()
+    b.big()
+    x: ld = ld { e: e, m: [0, 0, 0, 0] }
+    i: int = 3
+    while i >= 0 {
+        x.m[i] = b.read(2)
+        i = i - 1
+    }
+    return x
+}
+
+// ldfrom is a double as a long double (exactly)
+fn ldfrom(f: float): ld {
+    b: buffer = buffer()
+    b.big()
+    b.write(f)
+    b.reset()
+    bits: int = b.read(8)
+    e: int = (bits >> 52) & 0x7FF
+    m: int = bits & 0xFFFFFFFFFFFFF
+    if e == 0 {
+        e = -1074
+    } else {
+        m = m | 0x10000000000000
+        e = e - 1075
+    }
+    x: ld = ld { e: e, m: [m & 0xFFFF, (m >> 16) & 0xFFFF, (m >> 32) & 0xFFFF, (m >> 48) & 0xFFFF] }
+    while (x.m[3] & 0x8000) == 0 { // normalized: the top bit set
+        carry: int = 0
+        i: int = 0
+        while i < 4 {
+            v: int = (x.m[i] << 1) | carry
+            x.m[i] = v & 0xFFFF
+            carry = v >> 16
+            i = i + 1
+        }
+        x.e = x.e - 1
+    }
+    return x
+}
+
+// ldmul multiplies long doubles, rounding to the nearest (even), as the
+// x87 does
+fn ldmul(a: ld, b: ld): ld {
+    p: [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    i: int = 0
+    while i < 4 {
+        j: int = 0
+        while j < 4 {
+            p[i + j] = p[i + j] + a.m[i] * b.m[j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        p[i + 1] = p[i + 1] + (p[i] >> 16)
+        p[i] = p[i] & 0xFFFF
+        i = i + 1
+    }
+    e: int = a.e + b.e + 64
+    if (p[7] & 0x8000) == 0 { // 127 bits: one more
+        carry: int = 0
+        i = 0
+        while i < 8 {
+            v: int = (p[i] << 1) | carry
+            p[i] = v & 0xFFFF
+            carry = v >> 16
+            i = i + 1
+        }
+        e = e - 1
+    }
+    x: ld = ld { e: e, m: [p[4], p[5], p[6], p[7]] }
+    // the 64 bits cut off: more than half, or half and odd, round up
+    half: int = 0
+    if p[3] > 0x8000 || (p[3] == 0x8000 && (p[2] > 0 || p[1] > 0 || p[0] > 0)) {
+        half = 1
+    } else if p[3] == 0x8000 && (x.m[0] & 1) == 1 {
+        half = 1
+    }
+    if half == 1 {
+        i = 0
+        carry: int = 1
+        while i < 4 && carry > 0 {
+            v: int = x.m[i] + carry
+            x.m[i] = v & 0xFFFF
+            carry = v >> 16
+            i = i + 1
+        }
+        if carry > 0 {
+            x.m = [0, 0, 0, 0x8000]
+            x.e = x.e + 1
+        }
+    }
+    return x
+}
+
+// ldcmp compares two long doubles
+fn ldcmp(a: ld, b: ld): int {
+    if a.e != b.e {
+        if a.e < b.e {
+            return -1
+        }
+        return 1
+    }
+    i: int = 3
+    while i >= 0 {
+        if a.m[i] != b.m[i] {
+            if a.m[i] < b.m[i] {
+                return -1
+            }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+// decode is SQLite's sqlite3FpDecode (with long double, as on x86-64):
+// f (positive, finite) times powers of ten until it is between 1e17 and
+// 1e19, then that as an integer: its digits
+pub fn decode(f: float): decimal {
+    rr: ld = ldfrom(f)
+    exp: int = 0
+    if ldcmp(rr, ldconst("8ac7230489e80000", 0)) >= 0 { // 1e19
+        while ldcmp(rr, ldconst("9e9f11c4014dda7e", 332)) >= 0 { // 1e119
+            exp = exp + 100
+            rr = ldmul(rr, ldconst("dff9772470297ebd", -396)) // 1e-100
+        }
+        while ldcmp(rr, ldconst("a18f07d736b90be5", 33)) >= 0 { // 1e29
+            exp = exp + 10
+            rr = ldmul(rr, ldconst("dbe6fecebdedd5bf", -97)) // 1e-10
+        }
+        while ldcmp(rr, ldconst("8ac7230489e80000", 0)) >= 0 {
+            exp = exp + 1
+            rr = ldmul(rr, ldconst("cccccccccccccccd", -67)) // 1e-1
+        }
+    } else {
+        while ldcmp(rr, ldconst("dab99e59958885c5", -386)) < 0 { // 1e-97
+            exp = exp - 100
+            rr = ldmul(rr, ldconst("924d692ca61be758", 269)) // 1e100
+        }
+        while ldcmp(rr, ldconst("9896800000000000", -40)) < 0 { // 1e7
+            exp = exp - 10
+            rr = ldmul(rr, ldconst("9502f90000000000", -30)) // 1e10
+        }
+        while ldcmp(rr, ldconst("b1a2bc2ec5000000", -7)) < 0 { // 1e17
+            exp = exp - 1
+            rr = ldmul(rr, ldconst("a000000000000000", -60)) // 1e1
+        }
+    }
+    // the integer part: the mantissa shifted down (it is below 2^64)
+    m: [int] = rr.m.part(0, 4)
+    k: int = 0 - rr.e
+    while k > 0 {
+        i: int = 0
+        while i < 4 {
+            low: int = 0
+            if i < 3 {
+                low = m[i + 1] & 1
+            }
+            m[i] = (m[i] >> 1) | (low << 15)
+            i = i + 1
+        }
+        k = k - 1
+    }
+    // its decimal digits
+    out: str = ""
+    while m[0] != 0 || m[1] != 0 || m[2] != 0 || m[3] != 0 {
+        rem: int = 0
+        i: int = 3
+        while i >= 0 {
+            cur: int = (rem << 16) | m[i]
+            m[i] = cur / 10
+            rem = cur % 10
+            i = i - 1
+        }
+        out = "${rem}${out}"
+    }
+    return decimal { digits: out, exp: len(out) + exp - 1 }
+}
+
+// roundto rounds digits to n, a half up, as sqlite3FpDecode does
+pub fn roundto(d: decimal, n: int): decimal {
+    if len(d.digits) <= n {
+        return d
+    }
+    keep: [str] = d.digits.part(0, n).chars()
+    r: decimal = decimal { exp: d.exp }
+    if d.digits.part(n, n + 1) >= "5" {
+        i: int = n - 1
+        carry: bool = true
+        while carry && i >= 0 {
+            if keep[i] == "9" {
+                keep[i] = "0"
+                i = i - 1
+            } else {
+                x: int = convert(keep[i])
+                keep[i] = "${x + 1}"
+                carry = false
+            }
+        }
+        if carry {
+            keep = ["1"]
+            j: int = 1
+            while j < n {
+                keep[] = "0"
+                j = j + 1
+            }
+            r.exp = r.exp + 1
+        }
+    }
+    r.digits = keep.join("")
+    return r
+}
+
+// todouble rounds a long double to a double (to the nearest, a half to
+// even), as (double)r does; 0 below the smallest, infinity above the
+// largest
+fn todouble(x: ld): float {
+    lead: int = x.e + 63 // the power of two of its top bit
+    if lead > 1023 {
+        return 1.0 / 0.0
+    }
+    sh: int = 11
+    if lead < -1022 {
+        sh = -1074 - x.e
+    }
+    if sh > 65 {
+        return 0.0
+    }
+    // the mantissa shifted down by sh, rounded
+    m: [int] = x.m.part(0, 4)
+    rest: int = 0   // the bits shifted out: above half 2, half 1, below 0
+    sticky: bool = false
+    k: int = 0
+    while k < sh {
+        if rest == 1 || rest == 2 {
+            sticky = true
+        }
+        low: int = m[0] & 1
+        i: int = 0
+        while i < 4 {
+            next: int = 0
+            if i < 3 {
+                next = m[i + 1] & 1
+            }
+            m[i] = (m[i] >> 1) | (next << 15)
+            i = i + 1
+        }
+        if k == sh - 1 {
+            rest = low // the last bit out: the half
+        } else if low == 1 {
+            sticky = true
+        }
+        k = k + 1
+    }
+    q: int = m[0] | (m[1] << 16) | (m[2] << 32) | (m[3] << 48)
+    if rest == 1 && (sticky || (q & 1) == 1) {
+        q = q + 1
+    }
+    e: int = 0
+    if lead < -1022 {
+        if q >= 0x10000000000000 { // rounded up to the smallest normal
+            e = 1
+            q = q - 0x10000000000000
+        }
+    } else {
+        if q >= 0x20000000000000 {
+            q = q >> 1
+            lead = lead + 1
+            if lead > 1023 {
+                return 1.0 / 0.0
+            }
+        }
+        e = lead + 1023
+        q = q - 0x10000000000000
+    }
+    b: buffer = buffer()
+    b.big()
+    b.write((e << 52) | q, 8)
+    b.reset()
+    f: float = b.read(8)
+    return f
+}
+
+// atof is text as a real, as sqlite3AtoF reads it: up to 19 significant
+// digits as an integer, then times powers of ten in long double. The text
+// is a number already (spaces, a sign, digits, a point, an exponent).
+pub fn atof(text: str): float {
+    b: [byte] = convert(text)
+    n: int = len(b)
+    i: int = 0
+    while i < n && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13 || b[i] == 12 || b[i] == 11) {
+        i = i + 1
+    }
+    neg: bool = false
+    if i < n && (b[i] == 45 || b[i] == 43) {
+        neg = b[i] == 45
+        i = i + 1
+    }
+    s: [int] = [0, 0, 0, 0] // the significand: an unsigned 64-bit integer, 16-bit limbs
+    d: int = 0
+    full: bool = false // at least (2^64 - 1 - 9) / 10: digits after only move the point
+    while i < n && b[i] >= 48 && b[i] <= 57 {
+        if !full {
+            digit: int = convert(b[i])
+            times(s, 10, digit - 48)
+            full = atleast(s)
+        } else {
+            d = d + 1
+        }
+        i = i + 1
+    }
+    if i < n && b[i] == 46 {
+        i = i + 1
+        while i < n && b[i] >= 48 && b[i] <= 57 {
+            if !atleast(s) {
+                digit: int = convert(b[i])
+                times(s, 10, digit - 48)
+                d = d - 1
+            }
+            i = i + 1
+        }
+    }
+    e: int = 0
+    if i < n && (b[i] == 101 || b[i] == 69) {
+        i = i + 1
+        esign: int = 1
+        if i < n && (b[i] == 45 || b[i] == 43) {
+            if b[i] == 45 {
+                esign = -1
+            }
+            i = i + 1
+        }
+        while i < n && b[i] >= 48 && b[i] <= 57 {
+            digit: int = convert(b[i])
+            if e < 10000 {
+                e = e * 10 + digit - 48
+            } else {
+                e = 10000
+            }
+            i = i + 1
+        }
+        e = e * esign
+    }
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+        if neg {
+            return -0.0
+        }
+        return 0.0
+    }
+    e = e + d
+    while e > 0 && below(s) { // smaller exponents, while s can take it
+        times(s, 10, 0)
+        e = e - 1
+    }
+    while e < 0 && div10(s.part(0, 4)) == 0 {
+        div10(s)
+        e = e + 1
+    }
+    r: ld = fromlimbs(s)
+    if e > 0 {
+        while e >= 100 {
+            e = e - 100
+            r = ldmul(r, ldconst("924d692ca61be758", 269))
+        }
+        while e >= 10 {
+            e = e - 10
+            r = ldmul(r, ldconst("9502f90000000000", -30))
+        }
+        while e >= 1 {
+            e = e - 1
+            r = ldmul(r, ldconst("a000000000000000", -60))
+        }
+    } else {
+        while e <= -100 {
+            e = e + 100
+            r = ldmul(r, ldconst("dff9772470297ebd", -396))
+        }
+        while e <= -10 {
+            e = e + 10
+            r = ldmul(r, ldconst("dbe6fecebdedd5bf", -97))
+        }
+        while e <= -1 {
+            e = e + 1
+            r = ldmul(r, ldconst("cccccccccccccccd", -67))
+        }
+    }
+    f: float = 0.0
+    if ldcmp(r, ldconst("fffffffffffff800", 960)) > 0 { // the largest double (1.7976931348623157081452742373e308L)
+        f = 1.0 / 0.0
+    } else {
+        f = todouble(r)
+    }
+    if neg {
+        return 0.0 - f
+    }
+    return f
+}
+
+// times sets s to s · m + add (s: 16-bit limbs of an unsigned 64-bit
+// integer; it fits)
+fn times(s: [int], m: int, add: int) {
+    carry: int = add
+    i: int = 0
+    while i < 4 {
+        v: int = s[i] * m + carry
+        s[i] = v & 0xFFFF
+        carry = v >> 16
+        i = i + 1
+    }
+}
+
+// div10 divides s by 10: the remainder
+fn div10(s: [int]): int {
+    rem: int = 0
+    i: int = 3
+    while i >= 0 {
+        cur: int = (rem << 16) | s[i]
+        s[i] = cur / 10
+        rem = cur % 10
+        i = i - 1
+    }
+    return rem
+}
+
+// atleast: s >= (2^64 - 1 - 9) / 10 = 1844674407370955160 = 0x1999 9999 9999 9998
+fn atleast(s: [int]): bool {
+    return cmplimbs(s, [0x9998, 0x9999, 0x9999, 0x1999]) >= 0
+}
+
+// below: s < (2^64 - 1) / 10 = 0x1999 9999 9999 9999
+fn below(s: [int]): bool {
+    return cmplimbs(s, [0x9999, 0x9999, 0x9999, 0x1999]) < 0
+}
+
+fn cmplimbs(a: [int], b: [int]): int {
+    i: int = 3
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return -1
+            }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+// fromlimbs is an unsigned 64-bit integer (not 0) as a long double
+fn fromlimbs(s: [int]): ld {
+    x: ld = ld { m: s.part(0, 4), e: 0 }
+    while (x.m[3] & 0x8000) == 0 {
+        carry: int = 0
+        i: int = 0
+        while i < 4 {
+            v: int = (x.m[i] << 1) | carry
+            x.m[i] = v & 0xFFFF
+            carry = v >> 16
+            i = i + 1
+        }
+        x.e = x.e - 1
+    }
+    return x
+}
+
+// round is the rest of sqlite3FpDecode: d's digits rounded (a half up)
+// to iround significant digits, or for iround <= 0 to -iround digits after
+// the point, and to at most mx digits; then without zeros at the end
+pub fn round(d: decimal, iround: int, mx: int): decimal {
+    z: [str] = d.digits.chars()
+    n: int = len(z)
+    dp: int = d.exp + 1 // the point's place: after dp digits
+    r: int = iround
+    if r <= 0 {
+        r = dp - r
+        if r == 0 && z[0] >= "5" {
+            z = prepend("0", z)
+            n = n + 1
+            dp = dp + 1
+            r = 1
+        }
+    }
+    if r > 0 && (r < n || n > mx) {
+        if r > mx {
+            r = mx
+        }
+        up: bool = z[r] >= "5"
+        z = z.part(0, r)
+        n = r
+        if up {
+            j: int = r - 1
+            while true {
+                if z[j] != "9" {
+                    x: int = convert(z[j])
+                    z[j] = "${x + 1}"
+                    stop
+                }
+                z[j] = "0"
+                if j == 0 {
+                    z = prepend("1", z)
+                    n = n + 1
+                    dp = dp + 1
+                    stop
+                }
+                j = j - 1
+            }
+        }
+    }
+    while n > 1 && z[n - 1] == "0" {
+        n = n - 1
+    }
+    return decimal { digits: z.part(0, n).join(""), exp: dp - 1 }
+}
+
+fn prepend(c: str, z: [str]): [str] {
+    w: [str] = [c]
+    z.walk(x) {
+        w[] = x
+    }
+    return w
+}

@@ -1,0 +1,49 @@
+// seed: a few users, stories and comments for a new, empty database, so
+// the front page has something on it the first time it starts. The
+// users get random passwords nobody knows: make your own account to post.
+
+import "news"
+
+pub fn seed(conn: db, now: int) {
+    if len(conn.query("SELECT 1 FROM users LIMIT 1")) > 0 {
+        return
+    }
+    hour: int = 3600
+    luma: int = person(conn, "luma", now - 40 * 86400)
+    ann: int = person(conn, "ann", now - 30 * 86400)
+    bo: int = person(conn, "bo", now - 20 * 86400)
+    mari: int = person(conn, "mari", now - 10 * 86400)
+
+    compiler: int = story(conn, luma, "The Luma compiler works", "https://luma-lang.com/blog/the-luma-compiler-works/", "", now - 9 * hour, 48)
+    doc: int = story(conn, ann, "luma doc: the manual lives inside the compiler", "https://luma-lang.com/blog/luma-doc-the-manual-inside-the-compiler/", "", now - 5 * hour, 21)
+    ai: int = story(conn, bo, "Luma and AI: friendly to machines, beautiful for people", "https://luma-lang.com/blog/luma-and-ai-friendly-to-machines-beautiful-for-people/", "", now - 2 * hour, 12)
+    ask: int = story(conn, mari, "Ask: what are you building with Luma?",
+        "", "I'm writing a small tool that checks our robots' TCP messages. What are you making?\n\nShare a link if it's public.", now - 3 * hour, 9)
+    story(conn, ann, "Two ways to run Luma: interpreted and compiled", "https://luma-lang.com/blog/two-ways-to-run-luma-interpreted-and-compiled/", "", now - 26 * hour, 30)
+    story(conn, bo, "Awesome Luma: mods and apps", "https://github.com/lumalang/awesome-luma", "", now - 50 * hour, 17)
+    story(conn, mari, "SQLite, read and written by Luma itself", "https://luma-lang.com/docs/databases/database/#sqlite", "", now - 70 * hour, 25)
+
+    first: int = comment(conn, ann, ask, 0, "This site! It's one Luma program: the server, SQLite and HTML templates. Have a look at https://github.com/lumalang/awesome-luma", now - 2 * hour, 6)
+    comment(conn, bo, ask, first, "The templates are plain HTML files, filled in with CSS selectors. No template language to learn.", now - 1 * hour, 3)
+    comment(conn, luma, ask, 0, "Load tests for our API. The same file runs with luma run while I write it, and luma build makes a program for the test servers.", now - 90 * 60, 4)
+    comment(conn, mari, compiler, 0, "No Go, no C compiler, no linker. Just luma build. Impressive.", now - 7 * hour, 5)
+    comment(conn, bo, doc, 0, "luma doc walk is how I learned the loops. The examples on the page all run.", now - 4 * hour, 2)
+    comment(conn, ann, ai, 0, "The claude mod's typed answers are lovely: you give it an obj and you get one back.", now - 1 * hour, 1)
+}
+
+fn person(conn: db, name: str, created: int): int {
+    password: str = crypto.random(24)
+    return news.signup(conn, name, password, created)
+}
+
+fn story(conn: db, by: int, title: str, url: str, text: str, created: int, points: int): int {
+    id: int = news.submit(conn, by, title, url, text, created)
+    conn.exec("UPDATE stories SET points = :points WHERE id = :id", {"points": points, "id": id})
+    return id
+}
+
+fn comment(conn: db, by: int, story_id: int, parent: int, text: str, created: int, points: int): int {
+    id: int = news.add_comment(conn, by, story_id, parent, text, created)
+    conn.exec("UPDATE comments SET points = :points WHERE id = :id", {"points": points, "id": id})
+    return id
+}

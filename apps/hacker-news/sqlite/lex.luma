@@ -1,0 +1,206 @@
+// lex: SQL's tokens (https://www.sqlite.org/lang_keywords.html). Keywords
+// are names here; the parser tells them apart, in any case.
+
+pub lock T_NAME: int = 1   // a name or keyword
+pub lock T_QUOTED: int = 2 // "a name", `a name` or [a name]: never a keyword
+pub lock T_STR: int = 3    // 'text'
+pub lock T_INT: int = 4
+pub lock T_REAL: int = 5
+pub lock T_BLOB: int = 6   // x'hex': text holds the bytes
+pub lock T_PARAM: int = 7  // ?, ?NNN, :name, @name, $name
+pub lock T_OP: int = 8     // punctuation and operators
+pub lock T_END: int = 9
+
+pub obj token {
+    kind: int = 0
+    text: str = ""
+    at: int = 0     // where it starts in the SQL (bytes)
+    end: int = 0    // where it ends
+}
+
+fn letter(c: int): bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c >= 128
+}
+
+fn digit(c: int): bool {
+    return c >= 48 && c <= 57
+}
+
+// slice is bytes a to b of the SQL, as text
+fn slice(b: [byte], from: int, to: int): str {
+    s: str = convert(b.part(from, to))
+    return s
+}
+
+// tokens splits SQL into tokens, the last one T_END; an error says where
+pub fn tokens(sql: str): [token] {
+    b: [byte] = convert(sql)
+    n: int = len(b)
+    out: [token] = []
+    i: int = 0
+    while i < n {
+        c: int = convert(b[i])
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            i = i + 1
+            skip
+        }
+        next: int = 0
+        if i + 1 < n {
+            next = convert(b[i + 1])
+        }
+        if c == 45 && next == 45 { // -- a comment to the end of the line
+            while i < n && b[i] != 10 {
+                i = i + 1
+            }
+            skip
+        }
+        if c == 47 && next == 42 { // /* a comment */
+            i = i + 2
+            while i < n && !(b[i] == 42 && i + 1 < n && b[i + 1] == 47) {
+                i = i + 1
+            }
+            i = i + 2
+            skip
+        }
+        t: token = token { at: i }
+        if (c == 120 || c == 88) && next == 39 { // x'hex'
+            j: int = i + 2
+            while j < n && b[j] != 39 {
+                j = j + 1
+            }
+            if j >= n {
+                db.fail("sqlite: unrecognized token: \"${slice(b, i, n)}\"")
+            }
+            hex: str = slice(b, i + 2, j)
+            err: error = nil
+            bytes: buffer = buffer()
+            try err {
+                bytes = hex.unhex()
+            }
+            if err != nil {
+                db.fail("sqlite: unrecognized token: \"${slice(b, i, j + 1)}\"")
+            }
+            t.kind = T_BLOB
+            t.text = convert(bytes)
+            i = j + 1
+        } else if letter(c) {
+            j: int = i
+            while j < n && (letter(convert(b[j])) || digit(convert(b[j])) || b[j] == 36) {
+                j = j + 1
+            }
+            t.kind = T_NAME
+            t.text = slice(b, i, j)
+            i = j
+        } else if digit(c) || (c == 46 && digit(next)) {
+            j: int = i
+            t.kind = T_INT
+            if c == 48 && (next == 120 || next == 88) { // 0x hex
+                j = i + 2
+                while j < n && (digit(convert(b[j])) || (b[j] >= 97 && b[j] <= 102) || (b[j] >= 65 && b[j] <= 70)) {
+                    j = j + 1
+                }
+            } else {
+                while j < n && digit(convert(b[j])) {
+                    j = j + 1
+                }
+                if j < n && b[j] == 46 {
+                    t.kind = T_REAL
+                    j = j + 1
+                    while j < n && digit(convert(b[j])) {
+                        j = j + 1
+                    }
+                }
+                if j < n && (b[j] == 101 || b[j] == 69) {
+                    k: int = j + 1
+                    if k < n && (b[k] == 43 || b[k] == 45) {
+                        k = k + 1
+                    }
+                    if k < n && digit(convert(b[k])) {
+                        t.kind = T_REAL
+                        j = k
+                        while j < n && digit(convert(b[j])) {
+                            j = j + 1
+                        }
+                    }
+                }
+            }
+            if j < n && letter(convert(b[j])) {
+                db.fail("sqlite: unrecognized token: \"${slice(b, i, j + 1)}\"")
+            }
+            t.text = slice(b, i, j)
+            i = j
+        } else if c == 39 || c == 34 || c == 96 || c == 91 { // 'text', "name", `name`, [name]
+            close: int = c
+            if c == 91 {
+                close = 93
+            }
+            out2: buffer = buffer()
+            j: int = i + 1
+            done: bool = false
+            while j < n {
+                cj: int = convert(b[j])
+                if cj == close {
+                    after: int = 0
+                    if j + 1 < n {
+                        after = convert(b[j + 1])
+                    }
+                    if close != 93 && after == close { // doubled: one of it
+                        out2.write(b[j])
+                        j = j + 2
+                        skip
+                    }
+                    done = true
+                    stop
+                }
+                out2.write(b[j])
+                j = j + 1
+            }
+            if !done {
+                db.fail("sqlite: unrecognized token: \"${slice(b, i, n)}\"")
+            }
+            t.kind = T_QUOTED
+            if c == 39 {
+                t.kind = T_STR
+            }
+            t.text = convert(out2)
+            i = j + 1
+        } else if c == 63 || c == 58 || c == 64 || c == 36 { // parameters
+            j: int = i + 1
+            while j < n && (letter(convert(b[j])) || digit(convert(b[j]))) {
+                j = j + 1
+            }
+            if c != 63 && j == i + 1 {
+                db.fail("sqlite: unrecognized token: \"${slice(b, i, j)}\"")
+            }
+            t.kind = T_PARAM
+            t.text = slice(b, i, j)
+            i = j
+        } else {
+            two: str = slice(b, i, least(i + 2, n))
+            t.kind = T_OP
+            if two == "->" && slice(b, i, least(i + 3, n)) == "->>" {
+                t.text = "->>"
+                i = i + 3
+            } else if two == "||" || two == "->" || two == "<=" || two == ">=" || two == "==" || two == "!=" || two == "<>" || two == "<<" || two == ">>" {
+                t.text = two
+                i = i + 2
+            } else if c == 40 || c == 41 || c == 44 || c == 59 || c == 46 || c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 61 || c == 60 || c == 62 || c == 38 || c == 124 || c == 126 {
+                t.text = slice(b, i, i + 1)
+                i = i + 1
+            } else {
+                db.fail("sqlite: unrecognized token: \"${slice(b, i, i + 1)}\"")
+            }
+        }
+        t.end = i
+        out[] = t
+    }
+    out[] = token { kind: T_END, at: n, end: n }
+    return out
+}
+
+fn least(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}

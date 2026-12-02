@@ -1,0 +1,18 @@
+<!-- Logging in, and making an account -->
+<p class="problem">What went wrong.</p>
+<div class="forms">
+  <form class="form" method="post" action="/login">
+    <h1 class="heading">Login</h1>
+    <input type="hidden" name="goto" value="/">
+    <label>username <input name="name" autocomplete="username" required autofocus></label>
+    <label>password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="button">login</button>
+  </form>
+  <form class="form" method="post" action="/signup">
+    <h1 class="heading">Create account</h1>
+    <input type="hidden" name="goto" value="/">
+    <label>username <input name="name" autocomplete="username" required minlength="2" maxlength="15"></label>
+    <label>password <input name="password" type="password" autocomplete="new-password" required minlength="8"></label>
+    <button class="button">create account</button>
+  </form>
+</div>

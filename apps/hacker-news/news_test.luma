@@ -1,0 +1,132 @@
+// The tests of news.luma: luma test, in this folder.
+
+lock NOW: int = 1796000000
+
+fn fresh(): db => open(":memory:")
+
+fn problem_of(f: fn()): str {
+    err: error = nil
+    try err {
+        f()
+    }
+    if err == nil {
+        return ""
+    }
+    assert err.code == PROBLEM, err.message
+    return err.message
+}
+
+fn test_signup_and_login() {
+    conn: db = fresh()
+    id: int = signup(conn, "ann", "correct horse", NOW)
+    assert login(conn, "ann", "correct horse") == id
+    assert login(conn, " ann ", "correct horse") == id
+    assert problem_of(fn() { login(conn, "ann", "wrong password") }) == "Wrong username or password."
+    assert problem_of(fn() { login(conn, "nobody", "correct horse") }) == "Wrong username or password."
+}
+
+fn test_signup_rules() {
+    conn: db = fresh()
+    signup(conn, "ann", "correct horse", NOW)
+    assert problem_of(fn() { signup(conn, "ANN", "correct horse", NOW) }) == "That username is taken."
+    assert problem_of(fn() { signup(conn, "a", "correct horse", NOW) }) == "A username is 2 to 15 characters long."
+    assert problem_of(fn() { signup(conn, "ann lee", "correct horse", NOW) }) == "A username has only letters, digits, - and _."
+    assert problem_of(fn() { signup(conn, "<b>", "correct horse", NOW) }) == "A username has only letters, digits, - and _."
+    assert problem_of(fn() { signup(conn, "bo", "short", NOW) }) == "A password is at least 8 characters long."
+}
+
+fn test_submit() {
+    conn: db = fresh()
+    ann: int = signup(conn, "ann", "correct horse", NOW)
+    id: int = submit(conn, ann, "  Luma 0.2  ", "https://luma-lang.com/blog/", "", NOW)
+    s: ?Story = story(conn, id)
+    assert s != nil
+    if s != nil {
+        assert s.title == "Luma 0.2"
+        assert s.by == "ann"
+        assert s.points == 1
+    }
+    // the same link again gives the first story
+    assert submit(conn, ann, "Again", "https://luma-lang.com/blog/", "", NOW) == id
+    assert problem_of(fn() { submit(conn, ann, "", "https://a.com", "", NOW) }) == "Please give the story a title."
+    assert problem_of(fn() { submit(conn, ann, "T", "", "", NOW) }) == "Please give a link, a text, or both."
+    assert problem_of(fn() { submit(conn, ann, "T", "javascript:alert(1)", "", NOW) }) == "A link starts with https:// or http://."
+    assert problem_of(fn() { submit(conn, ann, "T", "https://", "", NOW) }) == "A link starts with https:// or http://."
+}
+
+fn test_domain() {
+    assert domain("https://www.GitHub.com/lumalang/luma") == "github.com"
+    assert domain("http://example.com:8080/x?y=1") == "example.com"
+    assert domain("https://news.example.org#top") == "news.example.org"
+    assert domain("ftp://example.com") == ""
+}
+
+fn test_ago() {
+    assert ago(NOW - 5, NOW) == "just now"
+    assert ago(NOW - 60, NOW) == "1 minute ago"
+    assert ago(NOW - 3 * 3600, NOW) == "3 hours ago"
+    assert ago(NOW - 86400, NOW) == "1 day ago"
+    assert ago(NOW - 400 * 86400, NOW) == "1 year ago"
+}
+
+fn test_ranking() {
+    // a new story with few points beats an old one with many
+    assert rank(5, NOW - 3600, NOW) > rank(50, NOW - 3 * 86400, NOW)
+    assert rank(10, NOW, NOW) > rank(5, NOW, NOW)
+
+    conn: db = fresh()
+    ann: int = signup(conn, "ann", "correct horse", NOW)
+    bo: int = signup(conn, "bo", "correct horse", NOW)
+    old: int = submit(conn, ann, "Old", "https://a.com/old", "", NOW - 86400)
+    fresh_one: int = submit(conn, ann, "New", "https://a.com/new", "", NOW - 600)
+    vote(conn, bo, "story", fresh_one)
+    page: [Story] = front(conn, 1, NOW)
+    assert len(page) == 2
+    assert page[0].id == fresh_one
+    assert page[1].id == old
+    assert len(front(conn, 2, NOW)) == 0
+    assert newest(conn, 1)[0].id == fresh_one
+}
+
+fn test_votes_and_karma() {
+    conn: db = fresh()
+    ann: int = signup(conn, "ann", "correct horse", NOW)
+    bo: int = signup(conn, "bo", "correct horse", NOW)
+    id: int = submit(conn, ann, "Hello", "", "A text post", NOW)
+    vote(conn, bo, "story", id)
+    vote(conn, bo, "story", id)     // twice: one point
+    vote(conn, ann, "story", id)    // your own: nothing
+    s: ?Story = story(conn, id)
+    if s != nil {
+        assert s.points == 2
+    }
+    u: ?User = user(conn, "ann")
+    if u != nil {
+        assert u.karma == 2
+    }
+    assert has(voted(conn, bo, "story"), id)
+    assert has(voted(conn, ann, "story"), id)    // your own counts as voted
+    assert len(ask(conn, 1)) == 1
+}
+
+fn test_thread() {
+    conn: db = fresh()
+    ann: int = signup(conn, "ann", "correct horse", NOW)
+    bo: int = signup(conn, "bo", "correct horse", NOW)
+    s: int = submit(conn, ann, "Hello", "", "Text", NOW)
+    a: int = add_comment(conn, ann, s, 0, "first", NOW)
+    b: int = add_comment(conn, bo, s, 0, "second", NOW)
+    a1: int = add_comment(conn, bo, s, a, "answer to first", NOW)
+    vote(conn, ann, "comment", b)   // b is now the best
+    t: [Comment] = thread(conn, s)
+    assert t.map(fn(c) => c.text).join("/") == "second/first/answer to first"
+    assert "${t.map(fn(c) => c.depth)}" == "[0, 0, 1]"
+    st: ?Story = story(conn, s)
+    if st != nil {
+        assert st.comments == 3
+    }
+    assert recent(conn, 1)[0].id == a1
+    assert recent(conn, 1)[0].title == "Hello"
+    assert problem_of(fn() { add_comment(conn, ann, s, 0, "   ", NOW) }) == "Please write something."
+    assert problem_of(fn() { add_comment(conn, ann, s + 1, 0, "hi", NOW) }) == "That story isn't here."
+}

@@ -1,0 +1,13 @@
+<!-- A story's page: the story, its text, a form to comment, and the thread -->
+<div class="item">
+  <div class="head"></div>
+  <div class="text"></div>
+  <form class="answer" method="post" action="/comment">
+    <input type="hidden" name="story" value="">
+    <input type="hidden" name="parent" value="0">
+    <textarea name="text" rows="6" required maxlength="5000"></textarea>
+    <button class="button">add comment</button>
+  </form>
+  <p class="to-answer"><a href="/login">Log in</a> to comment.</p>
+</div>
+<div class="thread"></div>

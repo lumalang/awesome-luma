@@ -1,0 +1,10 @@
+<!-- Posting a story -->
+<h1 class="heading">Submit</h1>
+<p class="problem">What went wrong.</p>
+<form class="form" method="post" action="/submit">
+  <label>title <input name="title" maxlength="80" required autofocus></label>
+  <label>url <input name="url" type="url" placeholder="https://"></label>
+  <label>text <textarea name="text" rows="6" maxlength="5000"></textarea></label>
+  <p class="hint">Leave url blank to ask a question. If there is a url, text is optional.</p>
+  <button class="button">submit</button>
+</form>

@@ -1,0 +1,21 @@
+// tree: the cells and pages of B-trees, as read (see btree.luma); the
+// pager keeps the pages it read this way, so they are read once.
+
+// cell is one cell of a page
+pub obj cell {
+    data: str = ""   // its bytes, as in the page
+    size: int = 0    // how many
+    child: int = 0   // interior pages: the page on its left
+    rowid: int = 0   // table pages: its rowid (interior: the largest on its left)
+    payload: int = 0 // leaves and index pages: the payload's size
+    local: int = 0   // how much of it is in the page (the rest is in overflow pages)
+    first: int = 0   // where the payload starts in data
+}
+
+// node is a B-tree page, read
+pub obj node {
+    num: int = 0
+    kind: int = 0
+    cells: [cell] = []
+    right: int = 0   // interior pages: the right-most child
+}

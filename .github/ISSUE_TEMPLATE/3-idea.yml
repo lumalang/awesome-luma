@@ -1,5 +1,5 @@
-name: Idea for a mod
-description: A mod you wish existed, or something an official mod could do.
+name: Idea
+description: An app or mod you wish existed, or something one of ours could do.
 labels: ["idea"]
 body:
   - type: textarea
@@ -12,8 +12,8 @@ body:
   - type: input
     id: mod
     attributes:
-      label: Which mod
-      description: An official mod it belongs in, or "a new mod".
+      label: Which app or mod
+      description: One of ours it belongs in, or "a new app" or "a new mod".
   - type: textarea
     id: idea
     attributes:

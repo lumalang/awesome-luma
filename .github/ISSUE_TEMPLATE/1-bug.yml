@@ -1,17 +1,18 @@
-name: Bug in an official mod
-description: sqlite, postgres, mysql, claude, openai, llama, mcp, embed, vectors, table or zip does something wrong.
+name: Bug
+description: One of our apps or mods (in this repository) does something wrong.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
         Thank you for reporting! A short program that shows the problem helps most.
-        A community mod? Please report it in that mod's own repository. A problem with Luma itself? Report it in [lumalang/luma](https://github.com/lumalang/luma/issues/new/choose).
+        A community app or mod? Please report it in its own repository. A problem with Luma itself? Report it in [lumalang/luma](https://github.com/lumalang/luma/issues/new/choose).
   - type: dropdown
     id: mod
     attributes:
-      label: Mod
+      label: App or mod
       options:
+        - "Luma News (apps/hacker-news)"
         - sqlite
         - postgres
         - mysql
@@ -44,8 +45,8 @@ body:
   - type: textarea
     id: program
     attributes:
-      label: The program
-      description: The smallest program that shows the problem. Please leave out passwords and API keys.
+      label: The program, or the steps
+      description: The smallest program that shows the problem, or what you did in the app. Please leave out passwords and API keys.
       render: luma
     validations:
       required: true

@@ -1,0 +1,1029 @@
+// wal: a database in WAL mode, as SQLite keeps it (wal.c,
+// https://www.sqlite.org/walformat.html). A commit appends the pages it
+// changed to the log (path-wal), as frames: a 24-byte header (the page's
+// number, the database's size if the frame ends a commit, the log's two
+// salts, a running checksum) and the page. Readers take a page's last
+// frame up to the last commit they see, else the page in the database
+// file; a checkpoint copies frames back to the database file.
+//
+// Programs share an index of the log (path-shm): a header (two copies,
+// with a checksum), the checkpoint's progress and the readers' marks, and
+// in 32 KiB parts, the page number of each frame and a hash table from
+// page numbers to frames. SQLite maps it into memory; here it is read and
+// written through a handle, which sees the same bytes. Its bytes 120 to
+// 127 are its locks: the writer, the checkpointer, recovery, and five
+// readers, each of which holds a mark (the last frame it reads).
+//
+// The index's numbers are in the machine's order (little-endian); the
+// log's are big-endian.
+
+lock MAGIC: int = 0x377f0682
+lock VERSION: int = 3007000
+lock HDR: int = 32          // the log's header
+lock FHDR: int = 24         // a frame's header
+lock REGION: int = 32768    // a part of the index
+lock NPAGE: int = 4096      // the page numbers of a part (HASHTABLE_NPAGE)
+lock NPAGE1: int = 4062     // of the first part, after the headers
+lock NSLOT: int = 8192      // a hash table's slots (2 bytes each)
+lock INFO: int = 96         // the checkpoint's information (WalCkptInfo)
+lock HEADS: int = 136       // the two headers and it (WALINDEX_HDR_SIZE)
+lock LOCKS: int = 120       // the first lock byte
+lock DMS: int = 128         // held (shared) by every program using the index
+lock WRITER: int = 0
+lock CHECKPOINTER: int = 1
+lock READERS: int = 3       // READ_LOCK(0), then 1 to 4
+lock UNUSED: int = 0xFFFFFFFF
+
+pub obj log {
+    path: str = ""      // the database's
+    w: ?handle = nil    // the log
+    m: ?handle = nil    // the index
+    d: ?handle = nil    // the database file (checkpoints write it)
+    size: int = 0       // the page size (when known)
+    hdr: str = ""       // the index header as this program last read or wrote it
+    change: int = 0     // its fields: a commit counter
+    bigend: int = 0     // checksums of big-endian words (a log written on such a machine)
+    szpage: int = 0     // the page size, as the header keeps it
+    mxframe: int = 0    // the last frame of the last commit
+    npage: int = 0      // the database's pages after it
+    c1: int = 0         // the checksum of the last frame
+    c2: int = 0
+    salt: str = ""      // the log's salts (8 bytes, as in the log)
+    nckpt: int = 0      // how many times this program restarted the log
+    readlock: int = -1  // the reader lock held (0: frames aren't read, the log being in the database)
+    writing: bool = false // the writer lock is held
+    minframe: int = 1   // frames before this one are in the database file
+    frames: {int: int} = {} // a page's last frame, for this reader
+    mapped: int = 0     // frames looked at for it
+    mapsalt: str = ""
+    mapmin: int = 0
+    changed: bool = false // another program changed the database
+    lonely: bool = false // no other program can use the log (closing): no index locks
+    timeout: float = 5.0
+    sync: int = 2       // PRAGMA synchronous: 0 never, 1 at checkpoints, 2 and 3 also at commits
+
+    fn walfile(): handle {
+        h: ?handle = self.w
+        if h != nil {
+            return h
+        }
+        db.fail("sqlite: internal error: the log is closed")
+        return self.walfile()
+    }
+
+    fn shmfile(): handle {
+        h: ?handle = self.m
+        if h != nil {
+            return h
+        }
+        db.fail("sqlite: internal error: the log's index is closed")
+        return self.shmfile()
+    }
+
+    fn dbfile(): handle {
+        h: ?handle = self.d
+        if h != nil {
+            return h
+        }
+        db.fail("sqlite: internal error: the database is closed")
+        return self.dbfile()
+    }
+
+    // pause waits a moment for another program's lock
+    fn pause(waited: float): float {
+        if waited >= self.timeout {
+            db.fail("sqlite: ${self.path} is locked by another program (it waited ${self.timeout} seconds)")
+        }
+        wait(0.01)
+        return waited + 0.01
+    }
+
+    // The index's locks: exclusive (lockx) and shared (locks).
+    fn lockx(i: int, n: int): bool {
+        if self.lonely {
+            return true
+        }
+        return self.shmfile().own(LOCKS + i, n)
+    }
+
+    fn unlockx(i: int, n: int) {
+        if !self.lonely {
+            self.shmfile().release(LOCKS + i, n)
+        }
+    }
+
+    fn locks(i: int): bool {
+        if self.lonely {
+            return true
+        }
+        return self.shmfile().share(LOCKS + i, 1)
+    }
+
+    fn unlocks(i: int) {
+        if !self.lonely {
+            self.shmfile().release(LOCKS + i, 1)
+        }
+    }
+
+    // busylock takes an exclusive lock, waiting for it if patient
+    fn busylock(i: int, n: int, patient: bool): bool {
+        waited: float = 0.0
+        while !self.lockx(i, n) {
+            if !patient || waited >= self.timeout {
+                return false
+            }
+            wait(0.01)
+            waited = waited + 0.01
+        }
+        return true
+    }
+
+    // get is n bytes of the index from at (0 bytes past its end)
+    fn get(at: int, n: int): buffer {
+        b: buffer = self.shmfile().read(at, n)
+        if len(b) < n {
+            b.write(zeros(n - len(b)))
+            b.reset()
+        }
+        return b
+    }
+
+    fn u32(at: int): int {
+        b: buffer = self.get(at, 4)
+        n: int = b.read(4)
+        return n
+    }
+
+    fn u16(at: int): int {
+        b: buffer = self.get(at, 2)
+        n: int = b.read(2)
+        return n
+    }
+
+    fn put32(at: int, v: int) {
+        b: buffer = buffer()
+        b.write(v & 0xFFFFFFFF, 4)
+        self.shmfile().write(at, b)
+    }
+
+    fn put16(at: int, v: int) {
+        b: buffer = buffer()
+        b.write(v, 2)
+        self.shmfile().write(at, b)
+    }
+
+    // The checkpoint's information: frames copied to the database, and
+    // the readers' marks.
+    fn backfill(): int {
+        return self.u32(INFO)
+    }
+
+    fn mark(i: int): int {
+        return self.u32(INFO + 4 + 4 * i)
+    }
+
+    fn setmark(i: int, v: int) {
+        self.put32(INFO + 4 + 4 * i, v)
+    }
+
+    // attempted sets nBackfillAttempted (only SQLite's snapshots read it;
+    // on Windows another program's lock on byte 128 may refuse it)
+    fn attempted(v: int) {
+        err: error = nil
+        try err {
+            self.put32(DMS, v)
+        }
+    }
+
+    // live is the index header as it is now
+    fn live(): str {
+        b: buffer = self.get(0, 48)
+        s: str = b.read(48)
+        return s
+    }
+
+    // extend makes the index long enough for part r (SQLite's writers
+    // extend it, with 0 bytes)
+    fn extend(r: int) {
+        if self.shmfile().size() < (r + 1) * REGION {
+            self.shmfile().write((r + 1) * REGION - 1, zeros(1))
+        }
+    }
+
+    // parse takes an index header's fields
+    fn parse(h: str) {
+        b: buffer = buffer(h)
+        b.skip(8)
+        self.change = b.read(4)
+        b.skip(1)
+        self.bigend = b.read(1)
+        self.szpage = b.read(2)
+        self.mxframe = b.read(4)
+        self.npage = b.read(4)
+        self.c1 = b.read(4)
+        self.c2 = b.read(4)
+        s: str = b.read(8)
+        self.salt = s
+        self.size = (self.szpage & 0xFE00) + ((self.szpage & 1) << 16)
+        self.hdr = h
+    }
+
+    // writehdr writes the index header: the second copy first
+    // (walIndexWriteHdr)
+    fn writehdr() {
+        b: buffer = buffer()
+        b.write(VERSION, 4)
+        b.write(0, 4)
+        b.write(self.change & 0xFFFFFFFF, 4)
+        b.write(1, 1)
+        b.write(self.bigend, 1)
+        b.write(self.szpage, 2)
+        b.write(self.mxframe, 4)
+        b.write(self.npage, 4)
+        b.write(self.c1, 4)
+        b.write(self.c2, 4)
+        b.write(self.salt)
+        first: str = convert(b)
+        c: [int] = cksum(first, false, 0, 0)
+        b.write(c[0], 4)
+        b.write(c[1], 4)
+        h: str = convert(b)
+        self.hdr = h
+        self.shmfile().write(48, h)
+        self.shmfile().write(0, h)
+    }
+
+    // tryhdr reads the index header: false if it isn't whole (being
+    // written, or never written) (walIndexTryHdr)
+    fn tryhdr(): bool {
+        if self.shmfile().size() < REGION {
+            return false
+        }
+        b: buffer = self.shmfile().read(0, 96)
+        h1: str = b.read(48)
+        h2: str = b.read(48)
+        if h1 != h2 {
+            return false
+        }
+        hb: buffer = buffer(h1)
+        hb.skip(12)
+        init: int = hb.read(1)
+        if init == 0 {
+            return false
+        }
+        hb.reset()
+        first: str = hb.read(40)
+        k1: int = hb.read(4)
+        k2: int = hb.read(4)
+        c: [int] = cksum(first, false, 0, 0)
+        if c[0] != k1 || c[1] != k2 {
+            return false
+        }
+        if h1 != self.hdr {
+            self.changed = true
+            self.parse(h1)
+        }
+        return true
+    }
+
+    // readhdr reads the index header, rebuilding the index from the log
+    // if it isn't whole: 1 if another program is in the way
+    // (walIndexReadHdr)
+    fn readhdr(): int {
+        if !self.tryhdr() {
+            had: bool = self.writing
+            if !had && !self.lockx(WRITER, 1) {
+                return 1
+            }
+            self.writing = true
+            self.extend(0)
+            r: int = 0
+            if !self.tryhdr() {
+                r = self.recover()
+                self.changed = true
+            }
+            if !had {
+                self.writing = false
+                self.unlockx(WRITER, 1)
+            }
+            if r != 0 {
+                return r
+            }
+        }
+        b: buffer = buffer(self.hdr)
+        v: int = b.read(4)
+        if v != VERSION {
+            db.fail("sqlite: ${self.path}-shm is of another version (${v})")
+        }
+        return 0
+    }
+
+    // recover rebuilds the index from the log: its frames up to the last
+    // whole commit (walIndexRecover); 1 if another program is in the way
+    fn recover(): int {
+        if !self.lockx(CHECKPOINTER, 2) { // the checkpointer's and recovery's locks
+            return 1
+        }
+        self.change = 0
+        self.bigend = 0
+        self.szpage = 0
+        self.mxframe = 0
+        self.npage = 0
+        self.c1 = 0
+        self.c2 = 0
+        self.salt = zeros(8)
+        k1: int = 0 // the checksum at the last commit
+        k2: int = 0
+        total: int = self.walfile().size()
+        if total > HDR {
+            head: buffer = self.walfile().read(0, HDR)
+            head.big()
+            magic: int = head.read(4)
+            version: int = head.read(4)
+            size: int = head.read(4)
+            nckpt: int = head.read(4)
+            salt: str = head.read(8)
+            s1: int = head.read(4)
+            s2: int = head.read(4)
+            if (magic & 0xFFFFFFFE) == MAGIC && (size & (size - 1)) == 0 && size <= 65536 && size >= 512 {
+                self.bigend = magic & 1
+                self.size = size
+                self.nckpt = nckpt
+                self.salt = salt
+                head.reset()
+                first: str = head.read(24)
+                c: [int] = cksum(first, self.bigend == 1, 0, 0)
+                self.c1 = c[0]
+                self.c2 = c[1]
+                if c[0] == s1 && c[1] == s2 {
+                    if version != VERSION {
+                        self.unlockx(CHECKPOINTER, 2)
+                        db.fail("sqlite: ${self.path}-wal is of another version (${version})")
+                    }
+                    last: int = (total - HDR) / (size + FHDR)
+                    f: int = 1
+                    chunk: buffer = buffer()
+                    left: int = 0
+                    pgs: [int] = [] // the page numbers of the current part, for build
+                    while f <= last {
+                        if left == 0 { // (64 frames a read)
+                            left = last - f + 1
+                            if left > 64 {
+                                left = 64
+                            }
+                            chunk = self.walfile().read(HDR + (f - 1) * (size + FHDR), left * (size + FHDR))
+                        }
+                        left = left - 1
+                        one: str = chunk.read(size + FHDR)
+                        fr: buffer = buffer(one)
+                        fr.big()
+                        pg: int = fr.read(4)
+                        commit: int = fr.read(4)
+                        fsalt: str = fr.read(8)
+                        f1: int = fr.read(4)
+                        f2: int = fr.read(4)
+                        data: str = fr.read(size)
+                        if fsalt != self.salt || pg == 0 {
+                            stop
+                        }
+                        fr.reset()
+                        top: str = fr.read(8)
+                        c = cksum(top, self.bigend == 1, self.c1, self.c2)
+                        c = cksum(data, self.bigend == 1, c[0], c[1])
+                        self.c1 = c[0]
+                        self.c2 = c[1]
+                        if c[0] != f1 || c[1] != f2 {
+                            stop
+                        }
+                        if f - base(part(f)) == 1 && len(pgs) > 0 { // a part is whole
+                            self.build(part(f) - 1, pgs)
+                            pgs = []
+                        }
+                        pgs[] = pg
+                        if commit != 0 {
+                            self.mxframe = f
+                            self.npage = commit
+                            self.szpage = (size & 0xFF00) | (size >> 16)
+                            k1 = c[0]
+                            k2 = c[1]
+                        }
+                        f = f + 1
+                    }
+                    if len(pgs) > 0 {
+                        self.build(part(f - 1), pgs)
+                    }
+                }
+            }
+        }
+        self.c1 = k1
+        self.c2 = k2
+        self.writehdr()
+        self.put32(INFO, 0)
+        self.attempted(self.mxframe)
+        self.setmark(0, 0)
+        i: int = 1
+        while i < 5 {
+            if self.lockx(READERS + i, 1) {
+                if i == 1 && self.mxframe > 0 {
+                    self.setmark(i, self.mxframe)
+                } else {
+                    self.setmark(i, UNUSED)
+                }
+                self.unlockx(READERS + i, 1)
+            }
+            i = i + 1
+        }
+        self.unlockx(CHECKPOINTER, 2)
+        return 0
+    }
+
+    // build writes part r of the index, with these page numbers (as
+    // append would, one by one)
+    fn build(r: int, pgs: [int]) {
+        hash: [int] = []
+        i: int = 0
+        while i < NSLOT {
+            hash[] = 0
+            i = i + 1
+        }
+        b: buffer = buffer()
+        idx: int = 1
+        pgs.walk(pg) {
+            key: int = (pg * 383) & (NSLOT - 1)
+            while hash[key] != 0 {
+                key = (key + 1) & (NSLOT - 1)
+            }
+            hash[key] = idx
+            b.write(pg, 4)
+            idx = idx + 1
+        }
+        room: int = NPAGE
+        if r == 0 {
+            room = NPAGE1
+        }
+        b.write(zeros(4 * (room - len(pgs))))
+        hash.walk(h) {
+            b.write(h, 2)
+        }
+        self.extend(r)
+        self.shmfile().write(pgnos(r), b)
+    }
+
+    // append puts frame f, of page pg, in the index: its page number,
+    // and in the hash table (walIndexAppend)
+    fn append(f: int, pg: int) {
+        r: int = part(f)
+        at: int = pgnos(r)
+        hat: int = r * REGION + NPAGE * 4
+        idx: int = f - base(r)
+        self.extend(r)
+        if idx == 1 { // a new part: empty
+            self.shmfile().write(at, zeros(hat + NSLOT * 2 - at))
+        }
+        if self.u32(at + 4 * (idx - 1)) != 0 { // frames of a writer that didn't commit
+            self.cleanup()
+        }
+        key: int = (pg * 383) & (NSLOT - 1)
+        collide: int = idx
+        while self.u16(hat + 2 * key) != 0 {
+            if collide == 0 {
+                db.fail("sqlite: ${self.path}-shm is broken")
+            }
+            collide = collide - 1
+            key = (key + 1) & (NSLOT - 1)
+        }
+        self.put32(at + 4 * (idx - 1), pg)
+        self.put16(hat + 2 * key, idx)
+    }
+
+    // cleanup takes frames after the last commit out of the index
+    // (walCleanupHash)
+    fn cleanup() {
+        if self.mxframe == 0 {
+            return
+        }
+        r: int = part(self.mxframe)
+        at: int = pgnos(r)
+        hat: int = r * REGION + NPAGE * 4
+        limit: int = self.mxframe - base(r)
+        b: buffer = self.get(hat, NSLOT * 2)
+        nb: buffer = buffer()
+        i: int = 0
+        cut: bool = false
+        while i < NSLOT {
+            v: int = b.read(2)
+            if v > limit {
+                v = 0
+                cut = true
+            }
+            nb.write(v, 2)
+            i = i + 1
+        }
+        if cut {
+            self.shmfile().write(hat, nb)
+        }
+        self.shmfile().write(at + 4 * limit, zeros(hat - at - 4 * limit))
+    }
+
+    // begin starts reading: true if another program changed the
+    // database since this one last read it
+    fn begin(): bool {
+        self.changed = false
+        tries: int = 0
+        waited: float = 0.0
+        while self.tryread(false) != 0 { // (SQLite tries 100 times, then waits as for a lock)
+            tries = tries + 1
+            if tries > 100 {
+                waited = self.pause(waited)
+            } else if tries > 5 {
+                wait(0.0001 * convert(tries - 5))
+            }
+        }
+        self.map()
+        return self.changed
+    }
+
+    // tryread takes a reader's lock, for a snapshot: up to a mark, or
+    // none of the log if it is all in the database (walTryBeginRead); 1
+    // to try again
+    fn tryread(usewal: bool): int {
+        if !usewal {
+            if self.readhdr() != 0 {
+                return 1
+            }
+        }
+        if !usewal && self.backfill() == self.mxframe {
+            if self.locks(READERS) {
+                if self.live() != self.hdr {
+                    self.unlocks(READERS)
+                    return 1
+                }
+                self.readlock = 0
+                return 0
+            }
+        }
+        mxmark: int = 0
+        mxi: int = 0
+        mxframe: int = self.mxframe
+        i: int = 1
+        while i < 5 {
+            m: int = self.mark(i)
+            if mxmark <= m && m <= mxframe {
+                mxmark = m
+                mxi = i
+            }
+            i = i + 1
+        }
+        if mxmark < mxframe || mxi == 0 {
+            i = 1
+            while i < 5 {
+                if self.lockx(READERS + i, 1) {
+                    self.setmark(i, mxframe)
+                    mxmark = mxframe
+                    mxi = i
+                    self.unlockx(READERS + i, 1)
+                    stop
+                }
+                i = i + 1
+            }
+        }
+        if mxi == 0 {
+            return 1
+        }
+        if !self.locks(READERS + mxi) {
+            return 1
+        }
+        self.minframe = self.backfill() + 1
+        if self.mark(mxi) != mxmark || self.live() != self.hdr {
+            self.unlocks(READERS + mxi)
+            return 1
+        }
+        self.readlock = mxi
+        return 0
+    }
+
+    // map finds each page's last frame for this reader, from the index's
+    // page numbers (as walFindFrame would, frame by frame)
+    fn map() {
+        if self.readlock <= 0 {
+            return
+        }
+        if self.mapsalt != self.salt || self.mapmin != self.minframe || self.mxframe < self.mapped {
+            self.frames = {}
+            self.mapped = self.minframe - 1
+            self.mapsalt = self.salt
+            self.mapmin = self.minframe
+        }
+        f: int = self.mapped + 1
+        while f <= self.mxframe {
+            r: int = part(f)
+            last: int = base(r) + NPAGE
+            if r == 0 {
+                last = NPAGE1
+            }
+            if last > self.mxframe {
+                last = self.mxframe
+            }
+            b: buffer = self.get(pgnos(r) + 4 * (f - base(r) - 1), 4 * (last - f + 1))
+            while f <= last {
+                pg: int = b.read(4)
+                self.frames[pg] = f
+                f = f + 1
+            }
+        }
+        self.mapped = self.mxframe
+    }
+
+    // frame is page n's frame for this reader, 0 if it is in the
+    // database file
+    fn frame(n: int): int {
+        if self.readlock <= 0 || !has(self.frames, n) {
+            return 0
+        }
+        return self.frames[n]
+    }
+
+    // page is the page in frame f
+    fn page(f: int): str {
+        b: buffer = self.walfile().read(HDR + (f - 1) * (self.size + FHDR) + FHDR, self.size)
+        s: str = b.read()
+        return s
+    }
+
+    // end stops reading (and writing)
+    fn end() {
+        self.endwrite()
+        if self.readlock >= 0 {
+            self.unlocks(READERS + self.readlock)
+            self.readlock = -1
+        }
+    }
+
+    // beginwrite takes the writer's lock: 0, 1 if another program holds
+    // it, 2 if another program committed since this one began reading
+    fn beginwrite(): int {
+        if !self.lockx(WRITER, 1) {
+            return 1
+        }
+        self.writing = true
+        if self.live() != self.hdr {
+            self.endwrite()
+            return 2
+        }
+        return 0
+    }
+
+    fn endwrite() {
+        if self.writing {
+            self.unlockx(WRITER, 1)
+            self.writing = false
+        }
+    }
+
+    // write commits pages (in order, with their data): the database has
+    // count pages after it (walFrames)
+    fn write(pages: [int], data: [str], count: int, size: int) {
+        if self.readlock == 0 { // the log is all in the database: start it again, if no reader is in it (walRestartLog)
+            if self.backfill() > 0 {
+                salt1: int = random.int(0, 0xFFFFFFFF)
+                if self.lockx(READERS + 1, 4) {
+                    self.restart(salt1)
+                    self.unlockx(READERS + 1, 4)
+                }
+            }
+            self.unlocks(READERS)
+            self.readlock = -1
+            tries: int = 0
+            waited: float = 0.0
+            while self.tryread(true) != 0 {
+                tries = tries + 1
+                if tries > 100 {
+                    waited = self.pause(waited)
+                } else if tries > 5 {
+                    wait(0.0001 * convert(tries - 5))
+                }
+            }
+        }
+        if self.mxframe == 0 { // the log's header
+            b: buffer = buffer()
+            b.big()
+            b.write(MAGIC, 4)
+            b.write(VERSION, 4)
+            b.write(size, 4)
+            b.write(self.nckpt, 4)
+            if self.nckpt == 0 {
+                sb: buffer = buffer()
+                sb.write(random.int(0, 0xFFFFFFFF), 4)
+                sb.write(random.int(0, 0xFFFFFFFF), 4)
+                s: str = convert(sb)
+                self.salt = s
+            }
+            b.write(self.salt)
+            first: str = convert(b)
+            c: [int] = cksum(first, false, 0, 0)
+            b.write(c[0], 4)
+            b.write(c[1], 4)
+            self.size = size
+            self.bigend = 0
+            self.c1 = c[0]
+            self.c2 = c[1]
+            self.walfile().write(0, b)
+            if self.sync > 0 {
+                self.walfile().sync()
+            }
+        }
+        if self.size != size {
+            db.fail("sqlite: ${self.path}-wal is broken: its pages are of ${self.size} bytes")
+        }
+        out: buffer = buffer()
+        out.big()
+        k: int = 0
+        while k < len(pages) {
+            commit: int = 0
+            if k == len(pages) - 1 {
+                commit = count
+            }
+            h: buffer = buffer()
+            h.big()
+            h.write(pages[k], 4)
+            h.write(commit, 4)
+            top: str = convert(h)
+            c: [int] = cksum(top, self.bigend == 1, self.c1, self.c2)
+            c = cksum(data[k], self.bigend == 1, c[0], c[1])
+            self.c1 = c[0]
+            self.c2 = c[1]
+            out.write(top)
+            out.write(self.salt)
+            out.write(c[0], 4)
+            out.write(c[1], 4)
+            out.write(data[k])
+            k = k + 1
+        }
+        self.walfile().write(HDR + self.mxframe * (size + FHDR), out)
+        if self.sync > 1 {
+            self.walfile().sync()
+        }
+        f: int = self.mxframe
+        k = 0
+        while k < len(pages) {
+            f = f + 1
+            self.append(f, pages[k])
+            self.frames[pages[k]] = f
+            k = k + 1
+        }
+        if self.mapped == self.mxframe {
+            self.mapped = f
+        }
+        self.szpage = (size & 0xFF00) | (size >> 16)
+        self.mxframe = f
+        self.change = (self.change + 1) & 0xFFFFFFFF
+        self.npage = count
+        self.writehdr()
+    }
+
+    // restart starts the log again, from its first frame, with new salts
+    // (walRestartHdr)
+    fn restart(salt1: int) {
+        self.nckpt = self.nckpt + 1
+        self.mxframe = 0
+        b: buffer = buffer(self.salt)
+        b.big()
+        s0: int = b.read(4)
+        nb: buffer = buffer()
+        nb.big()
+        nb.write((s0 + 1) & 0xFFFFFFFF, 4)
+        nb.write(salt1, 4)
+        s: str = convert(nb)
+        self.salt = s
+        self.writehdr()
+        self.put32(INFO, 0)
+        self.attempted(0)
+        self.setmark(1, 0)
+        i: int = 2
+        while i < 5 {
+            self.setmark(i, UNUSED)
+            i = i + 1
+        }
+    }
+
+    // checkpoint copies the log's frames to the database: mode 0
+    // PASSIVE, 1 FULL, 2 RESTART, 3 TRUNCATE; it gives busy, the log's
+    // frames, and how many are in the database (sqlite3WalCheckpoint)
+    fn checkpoint(mode: int): [int] {
+        if !self.lockx(CHECKPOINTER, 1) {
+            return [1, -1, -1]
+        }
+        mode2: int = mode
+        patient: bool = mode != 0
+        if mode != 0 {
+            if self.busylock(WRITER, 1, patient) {
+                self.writing = true
+            } else {
+                mode2 = 0
+                patient = false
+            }
+        }
+        self.changed = false
+        res: [int] = [1, -1, -1]
+        if self.readhdr() == 0 {
+            busy: bool = self.copy(mode2, patient)
+            res = [0, self.mxframe, self.backfill()]
+            if busy || mode2 != mode {
+                res[0] = 1
+            }
+        }
+        if self.changed { // (this program reads the database anew)
+            self.hdr = ""
+        }
+        self.endwrite()
+        self.unlockx(CHECKPOINTER, 1)
+        return res
+    }
+
+    // copy writes each page's last frame to the database, as far as the
+    // readers allow; true if a FULL, RESTART or TRUNCATE checkpoint
+    // couldn't finish (walCheckpoint)
+    fn copy(mode: int, patient: bool): bool {
+        nbf: int = self.backfill()
+        if nbf < self.mxframe {
+            safe: int = self.mxframe
+            mxpage: int = self.npage
+            i: int = 1
+            while i < 5 {
+                y: int = self.mark(i)
+                if safe > y {
+                    if self.busylock(READERS + i, 1, patient) {
+                        m: int = UNUSED
+                        if i == 1 {
+                            m = safe
+                        }
+                        self.setmark(i, m)
+                        self.unlockx(READERS + i, 1)
+                    } else {
+                        safe = y
+                        patient = false
+                    }
+                }
+                i = i + 1
+            }
+            if nbf < safe && self.busylock(READERS, 1, patient) {
+                self.attempted(safe)
+                if self.sync > 0 {
+                    self.walfile().sync()
+                }
+                last: {int: int} = {}
+                f: int = nbf + 1
+                while f <= self.mxframe {
+                    r: int = part(f)
+                    upto: int = base(r) + NPAGE
+                    if r == 0 {
+                        upto = NPAGE1
+                    }
+                    if upto > self.mxframe {
+                        upto = self.mxframe
+                    }
+                    b: buffer = self.get(pgnos(r) + 4 * (f - base(r) - 1), 4 * (upto - f + 1))
+                    while f <= upto {
+                        pg: int = b.read(4)
+                        last[pg] = f
+                        f = f + 1
+                    }
+                }
+                order: [int] = []
+                last.walk(pg, fr) {
+                    order[] = pg
+                }
+                order = order.sort()
+                order.walk(pg) {
+                    fr: int = last[pg]
+                    if fr <= safe && pg <= mxpage {
+                        self.dbfile().write((pg - 1) * self.size, self.page(fr))
+                    }
+                }
+                if safe == self.u32(16) { // all of it: the database's size too
+                    self.dbfile().cut(self.npage * self.size)
+                    if self.sync > 0 {
+                        self.dbfile().sync()
+                    }
+                }
+                self.put32(INFO, safe)
+                self.unlockx(READERS, 1)
+            }
+        }
+        if mode == 0 {
+            return false
+        }
+        if self.backfill() < self.mxframe {
+            return true
+        }
+        if mode >= 2 { // wait for the readers to leave the log, so that the next writer starts it again
+            salt1: int = random.int(0, 0xFFFFFFFF)
+            if !self.busylock(READERS + 1, 4, patient) {
+                return true
+            }
+            if mode == 3 {
+                self.restart(salt1)
+                self.walfile().cut(0)
+            }
+            self.unlockx(READERS + 1, 4)
+        }
+        return false
+    }
+
+    // close lets go of the log; gone deletes it and its index (the
+    // last program closing, with everything in the database)
+    fn close(gone: bool) {
+        self.end()
+        m: ?handle = self.m
+        if m != nil {
+            m.close()
+        }
+        w: ?handle = self.w
+        if w != nil {
+            w.close()
+        }
+        self.m = nil
+        self.w = nil
+        if gone {
+            file("${self.path}-shm").delete()
+            file("${self.path}-wal").delete()
+        }
+    }
+}
+
+// open opens a database's log and index (making them if they aren't
+// there); the first program to use the index makes it anew, and it is
+// read again from the log
+pub fn open(path: str, d: handle, timeout: float, sync: int): log {
+    l: log = log { path: path, d: d, timeout: timeout, sync: sync }
+    l.w = file("${path}-wal").open()
+    m: handle = file("${path}-shm").open()
+    l.m = m
+    waited: float = 0.0
+    while true {
+        if m.own(DMS, 1) {
+            m.cut(3)
+            m.release(DMS, 1)
+        }
+        if m.share(DMS, 1) {
+            stop
+        }
+        waited = l.pause(waited)
+    }
+    return l
+}
+
+// part is the part of the index that has frame f (walFramePage)
+fn part(f: int): int {
+    return (f + NPAGE - NPAGE1 - 1) / NPAGE
+}
+
+// base is the frame before the first of part r
+fn base(r: int): int {
+    if r == 0 {
+        return 0
+    }
+    return NPAGE1 + (r - 1) * NPAGE
+}
+
+// pgnos is where part r's page numbers start
+fn pgnos(r: int): int {
+    if r == 0 {
+        return HEADS
+    }
+    return r * REGION
+}
+
+// cksum continues a checksum (s1, s2) over data, 8 bytes at a time: two
+// 32-bit words, little- or big-endian (walChecksumBytes)
+pub fn cksum(data: str, big: bool, s1: int, s2: int): [int] {
+    b: buffer = buffer(data)
+    if big {
+        b.big()
+    }
+    n: int = len(b) / 8
+    i: int = 0
+    while i < n { // (both words at once: the first is the low half, or in big-endian the high)
+        v: int = b.read(8)
+        x: int = v & 0xFFFFFFFF
+        y: int = (v >> 32) & 0xFFFFFFFF
+        if big {
+            x = y
+            y = v & 0xFFFFFFFF
+        }
+        s1 = (s1 + x + s2) & 0xFFFFFFFF
+        s2 = (s2 + y + s1) & 0xFFFFFFFF
+        i = i + 1
+    }
+    return [s1, s2]
+}
+
+// zeros is n 0 bytes
+fn zeros(n: int): str {
+    if n <= 0 {
+        return ""
+    }
+    b: buffer = buffer([0])
+    z: str = convert(b)
+    return "".lpad(n, z)
+}

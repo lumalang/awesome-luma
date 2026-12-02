@@ -1,0 +1,40 @@
+<!-- The rows that pages repeat: pages.luma copies them and fills them in. -->
+
+<!-- A story, in lists and at the top of its own page -->
+<div class="story">
+  <span class="rank">1.</span>
+  <form class="vote" method="post" action="/vote">
+    <input type="hidden" name="kind" value="story">
+    <input type="hidden" name="id" value="">
+    <input type="hidden" name="goto" value="/">
+    <button class="up" title="upvote" aria-label="upvote">▲</button>
+  </form>
+  <div class="story-body">
+    <a class="title" href="#">A story's title</a>
+    <span class="site">(example.com)</span>
+    <div class="meta">
+      <span class="points">1 point</span> by <a class="by" href="/user?id=">someone</a>
+      <a class="age" href="/item?id=">1 hour ago</a> |
+      <a class="discuss" href="/item?id=">discuss</a>
+    </div>
+  </div>
+</div>
+
+<!-- A comment, in a thread or in a list of comments -->
+<div class="comment">
+  <form class="vote" method="post" action="/vote">
+    <input type="hidden" name="kind" value="comment">
+    <input type="hidden" name="id" value="">
+    <input type="hidden" name="goto" value="/">
+    <button class="up" title="upvote" aria-label="upvote">▲</button>
+  </form>
+  <div class="comment-body">
+    <div class="meta">
+      <a class="by" href="/user?id=">someone</a>
+      <a class="age" href="/item?id=">1 hour ago</a>
+      <span class="context">| <a class="parent" href="/item?id=">parent</a> | on: <a class="on" href="/item?id=">a story</a></span>
+    </div>
+    <div class="text"><p>What someone wrote.</p></div>
+    <a class="reply" href="/reply?id=">reply</a>
+  </div>
+</div>

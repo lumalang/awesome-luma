@@ -1,0 +1,957 @@
+// window: SQLite's window functions over the rows of a query (window.c):
+// rows sorted by PARTITION BY and ORDER BY, peers, frames (ROWS, RANGE,
+// GROUPS, with UNBOUNDED, CURRENT ROW, N PRECEDING and FOLLOWING, and
+// EXCLUDE), the ranking functions, lag and lead, first_value, last_value
+// and nth_value, and the aggregates over each frame. Aggregates that SQLite
+// can take rows out of (count, sum, total, avg, group_concat) step in rows
+// and take them out in SQLite's order, so reals add up to the same bits.
+
+import "record"
+import "eval"
+import "json" as js
+
+// fn is a window function and its window, as the engine gives it
+pub obj wfn {
+    name: str = ""
+    star: bool = false
+    kind: str = "RANGE"        // ROWS, RANGE or GROUPS
+    start: str = "UNBOUNDED PRECEDING"  // or PRECEDING, CURRENT ROW, FOLLOWING
+    end: str = "CURRENT ROW"   // or PRECEDING, FOLLOWING, UNBOUNDED FOLLOWING
+    soff: record.value = record.value {}  // N of start's N PRECEDING or FOLLOWING
+    eoff: record.value = record.value {}
+    exclude: str = ""          // CURRENT ROW, GROUP, TIES ("": none)
+    ordered: bool = false      // it has ORDER BY
+    desc: [bool] = []          // its ORDER BY terms
+    nulls: [int] = []
+    colls: [int] = []
+    pcolls: [int] = []         // PARTITION BY's collations
+}
+
+// row is a row's inputs: PARTITION BY values, ORDER BY values, arguments,
+// and whether FILTER lets it in
+pub obj row {
+    part: [record.value] = []
+    ord: [record.value] = []
+    args: [record.value] = []
+    keep: bool = true
+}
+
+// cmpnull compares values for sorting: NULL first (unless nulls says
+// otherwise), then by collation
+fn cmpkey(x: record.value, y: record.value, coll: int, desc: bool, nulls: int): int {
+    if x.kind == record.NULL || y.kind == record.NULL {
+        if x.kind == y.kind {
+            return 0
+        }
+        first: bool = !desc
+        if nulls == 1 {
+            first = true
+        } else if nulls == 2 {
+            first = false
+        }
+        if (x.kind == record.NULL) == first {
+            return -1
+        }
+        return 1
+    }
+    d: int = eval.order(x, y, coll)
+    if desc {
+        return 0 - d
+    }
+    return d
+}
+
+// order is the rows' order: by partition, then ORDER BY, then as they came
+pub fn order(f: wfn, rows: [row]): [int] {
+    idx: [int] = []
+    i: int = 0
+    while i < len(rows) {
+        idx[] = i
+        i = i + 1
+    }
+    return idx.sort(fn(a: int, b: int): bool {
+        ra: row = rows[a]
+        rb: row = rows[b]
+        k: int = 0
+        while k < len(ra.part) {
+            d: int = cmpkey(ra.part[k], rb.part[k], f.pcolls[k], false, 0)
+            if d != 0 {
+                return d < 0
+            }
+            k = k + 1
+        }
+        k = 0
+        while k < len(ra.ord) {
+            d: int = cmpkey(ra.ord[k], rb.ord[k], f.colls[k], f.desc[k], f.nulls[k])
+            if d != 0 {
+                return d < 0
+            }
+            k = k + 1
+        }
+        return a < b
+    })
+}
+
+fn samekeys(a: [record.value], b: [record.value], colls: [int]): bool {
+    k: int = 0
+    while k < len(a) {
+        if cmpkey(a[k], b[k], colls[k], false, 0) != 0 {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// offset is a frame's N: a non-negative integer (ROWS, GROUPS) or number (RANGE)
+fn offset(f: wfn, v: record.value, what: str): record.value {
+    n: record.value = v
+    if v.kind == record.TEXT {
+        x: ?record.value = eval.numeric(v.s)
+        if x != nil {
+            n = x
+        }
+    }
+    if f.kind == "RANGE" {
+        if (n.kind != record.INTEGER && n.kind != record.REAL) || eval.fnum(n) < 0.0 {
+            db.fail("sqlite: frame ${what} offset must be a non-negative number")
+        }
+        return n
+    }
+    if n.kind == record.REAL {
+        i: int = eval.inum(n)
+        g: float = convert(i)
+        if g == n.f {
+            n = record.integer(i)
+        }
+    }
+    if n.kind != record.INTEGER || n.i < 0 {
+        db.fail("sqlite: frame ${what} offset must be a non-negative integer")
+    }
+    return n
+}
+
+// compute gives each row its window function's value
+pub fn compute(f: wfn, rows: [row]): [record.value] {
+    out: [record.value] = rows.map(fn(r: row): record.value => record.none())
+    if len(rows) == 0 {
+        return out
+    }
+    soff: record.value = record.integer(0)
+    eoff: record.value = record.integer(0)
+    if f.start == "PRECEDING" || f.start == "FOLLOWING" {
+        soff = offset(f, f.soff, "starting")
+    }
+    if f.end == "PRECEDING" || f.end == "FOLLOWING" {
+        eoff = offset(f, f.eoff, "ending")
+    }
+    idx: [int] = order(f, rows)
+    // partitions
+    from: int = 0
+    while from < len(idx) {
+        to: int = from + 1
+        while to < len(idx) && samekeys(rows[idx[from]].part, rows[idx[to]].part, f.pcolls) {
+            to = to + 1
+        }
+        part: [int] = idx.part(from, to)
+        vals: [record.value] = partition(f, rows, part, soff, eoff)
+        i: int = 0
+        while i < len(part) {
+            out[part[i]] = vals[i]
+            i = i + 1
+        }
+        from = to
+    }
+    return out
+}
+
+// partition computes a partition's values (rows in order)
+fn partition(f: wfn, rows: [row], part: [int], soff: record.value, eoff: record.value): [record.value] {
+    n: int = len(part)
+    // peer groups: each row's group, each group's first and last row
+    grp: [int] = []
+    gfirst: [int] = []
+    glast: [int] = []
+    i: int = 0
+    while i < n {
+        if i == 0 || !samekeys(rows[part[i - 1]].ord, rows[part[i]].ord, f.colls) {
+            gfirst[] = i
+            glast[] = i
+        }
+        g: int = len(gfirst) - 1
+        grp[] = g
+        glast[g] = i
+        i = i + 1
+    }
+    name: str = f.name
+    out: [record.value] = []
+    if name == "row_number" || name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" || name == "ntile" || name == "lag" || name == "lead" {
+        ntiles: int = 0
+        if name == "ntile" {
+            ntiles = eval.inum(rows[part[0]].args[0])
+            if ntiles <= 0 {
+                db.fail("sqlite: argument of ntile must be a positive integer")
+            }
+        }
+        i = 0
+        while i < n {
+            g: int = grp[i]
+            if name == "row_number" {
+                out[] = record.integer(i + 1)
+            } else if name == "rank" {
+                out[] = record.integer(gfirst[g] + 1)
+            } else if name == "dense_rank" {
+                out[] = record.integer(g + 1)
+            } else if name == "percent_rank" {
+                if n > 1 {
+                    a: float = convert(gfirst[g])
+                    b: float = convert(n - 1)
+                    out[] = record.real(a / b)
+                } else {
+                    out[] = record.real(0.0)
+                }
+            } else if name == "cume_dist" {
+                a: float = convert(glast[g] + 1)
+                b: float = convert(n)
+                out[] = record.real(a / b)
+            } else if name == "ntile" {
+                size: int = n / ntiles
+                if size == 0 {
+                    out[] = record.integer(i + 1)
+                } else {
+                    large: int = n - ntiles * size
+                    small: int = large * (size + 1)
+                    if i < small {
+                        out[] = record.integer(1 + i / (size + 1))
+                    } else {
+                        out[] = record.integer(1 + large + (i - small) / size)
+                    }
+                }
+            } else { // lag, lead
+                args: [record.value] = rows[part[i]].args
+                off: int = 1
+                if len(args) > 1 {
+                    off = eval.inum(args[1])
+                }
+                at: int = i - off
+                if name == "lead" {
+                    at = i + off
+                }
+                if at >= 0 && at < n {
+                    out[] = rows[part[at]].args[0]
+                } else if len(args) > 2 {
+                    out[] = args[2]
+                } else {
+                    out[] = record.none()
+                }
+            }
+            i = i + 1
+        }
+        return out
+    }
+    // the frame of each row: rows lo..hi (in the partition's order)
+    los: [int] = []
+    his: [int] = []
+    i = 0
+    while i < n {
+        lo: int = 0
+        hi: int = n - 1
+        if f.kind == "ROWS" {
+            lo = rowsbound(f.start, i, soff.i, n)
+            hi = rowsbound(f.end, i, eoff.i, n)
+        } else if f.kind == "GROUPS" || !f.ordered || (f.start != "PRECEDING" && f.start != "FOLLOWING" && f.end != "PRECEDING" && f.end != "FOLLOWING") {
+            // GROUPS, and RANGE without offsets: by peer groups
+            g: int = grp[i]
+            ng: int = len(gfirst)
+            lo = groupbound(f.start, g, soff.i, gfirst, glast, ng, n, true)
+            hi = groupbound(f.end, g, eoff.i, gfirst, glast, ng, n, false)
+        } else {
+            lo = rangebound(f, rows, part, i, f.start, soff, true, gfirst, glast, grp)
+            hi = rangebound(f, rows, part, i, f.end, eoff, false, gfirst, glast, grp)
+        }
+        if lo < 0 {
+            lo = 0
+        }
+        if hi > n - 1 {
+            hi = n - 1
+        }
+        los[] = lo
+        his[] = hi
+        i = i + 1
+    }
+    // what EXCLUDE leaves out of row i's frame
+    excluded: fn(int, int): bool = fn(i: int, j: int): bool {
+        if f.exclude == "CURRENT ROW" {
+            return i == j
+        }
+        if f.exclude == "GROUP" {
+            return grp[i] == grp[j]
+        }
+        if f.exclude == "TIES" {
+            return grp[i] == grp[j] && i != j
+        }
+        return false
+    }
+    if name == "first_value" || name == "last_value" || name == "nth_value" {
+        i = 0
+        while i < n {
+            nth: int = 1
+            if name == "nth_value" {
+                nth = nthof(rows[part[i]].args[1])
+            }
+            v: record.value = record.none()
+            seen: int = 0
+            j: int = los[i]
+            while j <= his[i] && j < n {
+                if !excluded(i, j) && rows[part[j]].keep {
+                    seen = seen + 1
+                    if name == "last_value" {
+                        v = rows[part[j]].args[0]
+                    } else if seen == nth {
+                        v = rows[part[j]].args[0]
+                        stop
+                    }
+                }
+                j = j + 1
+            }
+            out[] = v
+            i = i + 1
+        }
+        return out
+    }
+    // aggregates: those SQLite takes rows out of, as its program does
+    inverse: bool = (name == "count" || name == "sum" || name == "total" || name == "avg" || name == "group_concat" || js.isaggregate(name)) && f.exclude == ""
+    if inverse {
+        return simulate(f, rows, part, soff, eoff)
+    }
+    i = 0
+    while i < n {
+        a: eval.acc = eval.acc {}
+        j: int = los[i]
+        while j <= his[i] && j < n {
+            if !excluded(i, j) {
+                take(f, a, rows[part[j]], true)
+            }
+            j = j + 1
+        }
+        out[] = final(name, a)
+        i = i + 1
+    }
+    return out
+}
+
+fn final(name: str, a: eval.acc): record.value {
+    if js.isaggregate(name) {
+        return js.gfinal(name, a.parts)
+    }
+    return eval.final(name, a)
+}
+
+// take steps a row into an aggregate, or takes it out
+// gc is group_concat's state as SQLite keeps it in a window: the text,
+// whether it holds anything, the separators' lengths
+obj gc {
+    b: [byte] = []
+    alloc: bool = false
+    first: int = 0
+    seps: [int] = []
+    sepson: bool = false
+    n: int = 0
+}
+
+fn gcstep(g: gc, args: [record.value]) {
+    v: record.value = args[0]
+    if v.kind == record.NULL {
+        return
+    }
+    firstterm: bool = !g.alloc
+    g.alloc = true
+    if len(args) == 1 {
+        if !firstterm {
+            g.b[] = convert(44)
+        } else {
+            g.first = 1
+        }
+    } else if !firstterm {
+        nsep: int = 0
+        sv: record.value = args[1]
+        if sv.kind != record.NULL {
+            sb: [byte] = convert(eval.text(sv))
+            sb.walk(x) {
+                g.b[] = x
+            }
+            nsep = len(sb)
+        }
+        if nsep != g.first || g.sepson {
+            if !g.sepson {
+                g.seps = []
+                i: int = 0
+                while i < g.n - 1 {
+                    g.seps[] = g.first
+                    i = i + 1
+                }
+                g.sepson = true
+            }
+            while len(g.seps) < g.n {
+                g.seps[] = 0
+            }
+            g.seps[g.n - 1] = nsep
+        }
+    } else {
+        sv: record.value = args[1]
+        g.first = 0
+        if sv.kind != record.NULL {
+            g.first = record.bytesize(eval.text(sv))
+        }
+    }
+    g.n = g.n + 1
+    vb: [byte] = convert(eval.text(v))
+    vb.walk(x) {
+        g.b[] = x
+    }
+}
+
+fn gcinverse(g: gc, args: [record.value]) {
+    v: record.value = args[0]
+    if v.kind == record.NULL {
+        return
+    }
+    nvs: int = record.bytesize(eval.text(v))
+    g.n = g.n - 1
+    if g.sepson {
+        if g.n > 0 {
+            nvs = nvs + g.seps[0]
+            g.seps = g.seps.part(1, len(g.seps))
+        }
+    } else {
+        nvs = nvs + g.first
+    }
+    if nvs >= len(g.b) {
+        g.b = []
+    } else {
+        g.b = g.b.part(nvs, len(g.b))
+    }
+    if len(g.b) == 0 {
+        g.alloc = false
+        g.seps = []
+        g.sepson = false
+    }
+}
+
+fn gcvalue(g: gc): record.value {
+    if len(g.b) == 0 {
+        return record.none()
+    }
+    s: str = convert(g.b)
+    return record.text(s)
+}
+
+// simulate computes an aggregate over a partition's frames as SQLite's
+// sqlite3WindowCodeStep does: rows come one by one, three cursors (the
+// frame's start and end, the current row) step them in (xStep), take them
+// out (xInverse) and give values, in its order
+fn simulate(f: wfn, rows: [row], part: [int], soff: record.value, eoff: record.value): [record.value] {
+    n: int = len(part)
+    out: [record.value] = part.map(fn(i: int): record.value => record.none())
+    sm: sim = sim { f: f, rows: rows, part: part, out: out }
+    rangef: bool = f.kind == "RANGE"
+    peers: bool = f.kind != "ROWS"
+    sm.hasstart = f.start == "PRECEDING" || f.start == "FOLLOWING"
+    sm.hasend = f.end == "PRECEDING" || f.end == "FOLLOWING"
+    sm.regstart = soff
+    sm.regend = eoff
+    // a frame that is always empty: each row on its own
+    if !rangef && f.start == f.end && sm.hasstart {
+        empty: bool = false
+        if f.start == "FOLLOWING" {
+            empty = eoff.i < soff.i
+        } else {
+            empty = eoff.i > soff.i
+        }
+        if empty {
+            fresh: sim = sim { f: f, rows: rows, part: part, out: out }
+            v: record.value = fresh.value()
+            i: int = 0
+            while i < n {
+                out[i] = v
+                i = i + 1
+            }
+            return out
+        }
+    }
+    if f.start == "FOLLOWING" && !rangef && sm.hasend {
+        sm.regstart = record.integer(eoff.i - soff.i)
+    }
+    k: int = 0
+    while k < n {
+        sm.cnt = k + 1
+        if k == 0 || (peers && same(sm, k - 1, k)) {
+            k = k + 1
+            skip
+        }
+        sm.newrow = k + 1
+        if f.start == "FOLLOWING" {
+            sm.op(3, 0, false)
+            if f.end != "UNBOUNDED FOLLOWING" {
+                if rangef {
+                    while !sm.rangetest("ge", sm.cur, sm.regend, sm.end) {
+                        sm.op(2, 1, false)
+                        sm.op(1, 0, false)
+                    }
+                } else {
+                    sm.op(1, 2, false)
+                    sm.op(2, 1, false)
+                }
+            }
+        } else if f.end == "PRECEDING" {
+            rps: bool = f.start == "PRECEDING" && rangef
+            sm.op(3, 2, false)
+            if rps {
+                sm.op(2, 1, false)
+            }
+            sm.op(1, 0, false)
+            if !rps {
+                sm.op(2, 1, false)
+            }
+        } else {
+            sm.op(3, 0, false)
+            if f.end != "UNBOUNDED FOLLOWING" {
+                if rangef {
+                    while !(sm.hasend && sm.rangetest("ge", sm.cur, sm.regend, sm.end)) {
+                        sm.op(1, 0, false)
+                        sm.op(2, 1, false)
+                        if !sm.hasend {
+                            stop
+                        }
+                    }
+                } else if sm.hasend && sm.regend.i > 0 { // (OP_IfPos regEnd)
+                    sm.regend = record.integer(sm.regend.i - 1)
+                } else {
+                    sm.op(1, 0, false)
+                    sm.op(2, 1, false)
+                }
+            }
+        }
+        k = k + 1
+    }
+    // the end of the partition
+    sm.newrow = 0
+    if n == 0 {
+        return out
+    }
+    if f.end == "PRECEDING" {
+        rps: bool = f.start == "PRECEDING" && rangef
+        sm.op(3, 2, false)
+        if rps {
+            sm.op(2, 1, false)
+        }
+        sm.op(1, 0, false)
+    } else if f.start == "FOLLOWING" {
+        sm.op(3, 0, false)
+        tail: bool = false // (then the loop that returns the rest)
+        while true {
+            if rangef {
+                if sm.op(2, 1, true) {
+                    tail = true
+                    stop
+                }
+                if sm.op(1, 0, true) {
+                    stop
+                }
+            } else if f.end == "UNBOUNDED FOLLOWING" {
+                if sm.op(1, 1, true) {
+                    stop
+                }
+                if sm.op(2, 0, true) {
+                    tail = true
+                    stop
+                }
+            } else {
+                if sm.op(1, 2, true) {
+                    stop
+                }
+                if sm.op(2, 1, true) {
+                    tail = true
+                    stop
+                }
+            }
+        }
+        if tail {
+            while !sm.op(1, 0, true) {
+            }
+        }
+    } else {
+        sm.op(3, 0, false)
+        while !sm.op(1, 0, true) {
+            sm.op(2, 1, false)
+        }
+    }
+    return out
+}
+
+// sim is the state of simulate: the cursors (positions in the partition),
+// the countdowns (regStart, regEnd), the aggregate
+obj sim {
+    f: wfn = wfn {}
+    rows: [row] = []
+    part: [int] = []
+    out: [record.value] = []
+    a: eval.acc = eval.acc {}
+    g: gc = gc {}
+    cnt: int = 0      // rows in the table so far
+    start: int = 0
+    cur: int = 0
+    end: int = 0
+    regstart: record.value = record.value {}
+    regend: record.value = record.value {}
+    hasstart: bool = false
+    hasend: bool = false
+    newrow: int = 0   // the rowid of the row just added (0 at the end)
+
+    fn value(): record.value {
+        if self.f.name == "group_concat" {
+            return gcvalue(self.g)
+        }
+        return final(self.f.name, self.a)
+    }
+
+    fn key(pos: int): [record.value] {
+        return self.rows[self.part[pos]].ord
+    }
+
+    // rangetest is windowCodeRangeTest: is the ORDER BY value of cursor
+    // c1, plus (or minus) the offset, op that of cursor c2
+    fn rangetest(op: str, c1: int, off: record.value, c2: int): bool {
+        f: wfn = self.f
+        desc: bool = f.desc[0]
+        o: str = op
+        arith: str = "+"
+        if desc {
+            if o == "ge" {
+                o = "le"
+            } else if o == "gt" {
+                o = "lt"
+            } else {
+                o = "ge"
+            }
+            arith = "-"
+        }
+        r1: record.value = self.key(c1)[0]
+        r2: record.value = self.key(c2)[0]
+        bignull: bool = (!desc && f.nulls[0] == 2) || (desc && f.nulls[0] == 1)
+        if bignull {
+            if r1.kind == record.NULL {
+                if o == "ge" {
+                    return true
+                }
+                if o == "gt" {
+                    return r2.kind != record.NULL
+                }
+                if o == "le" {
+                    return r2.kind == record.NULL
+                }
+                return false
+            }
+            if r2.kind == record.NULL {
+                return o != "gt" && o != "ge"
+            }
+        }
+        if r1.kind != record.TEXT && r1.kind != record.BLOB {
+            if (o == "ge" && arith == "+") || (o == "le" && arith == "-") {
+                if compares(o, r1, r2, f.colls[0]) {
+                    return true
+                }
+            }
+            if r1.kind != record.NULL {
+                r1 = eval.arith(arith, r1, off)
+            }
+        }
+        return compares(o, r1, r2, f.colls[0])
+    }
+
+    // op runs one of RETURN_ROW (1), AGGINVERSE (2), AGGSTEP (3) as
+    // windowCodeOp does, with the countdown regStart (1), regEnd (2) or
+    // none (0): true if its cursor came to the end (eof asked)
+    fn op(which: int, countdown: int, eof: bool): bool {
+        f: wfn = self.f
+        if which == 2 && f.start == "UNBOUNDED PRECEDING" {
+            return false
+        }
+        // RANGE with an offset: again, until the frame's bound says stop
+        rng: bool = f.kind == "RANGE" && ((countdown == 1 && self.hasstart) || (countdown == 2 && self.hasend))
+        while rng {
+            r: int = self.once(which, countdown, eof)
+            if r != 2 {
+                return r == 1
+            }
+        }
+        return self.once(which, countdown, eof) == 1
+    }
+
+    // once is one round of op: 0 done, 1 at the end, 2 done but RANGE goes on
+    fn once(which: int, countdown: int, eof: bool): int {
+        f: wfn = self.f
+        rangef: bool = f.kind == "RANGE"
+        peers: bool = f.kind != "ROWS"
+        counted: bool = (countdown == 1 && self.hasstart) || (countdown == 2 && self.hasend)
+        reg: record.value = self.regstart
+        if countdown == 2 {
+            reg = self.regend
+        }
+        if counted {
+            if rangef {
+                skipit: bool = false
+                if which == 2 {
+                    if f.start == "FOLLOWING" {
+                        skipit = self.rangetest("le", self.cur, reg, self.start)
+                    } else {
+                        skipit = self.rangetest("ge", self.start, reg, self.cur)
+                    }
+                } else {
+                    skipit = self.rangetest("gt", self.end, reg, self.cur)
+                }
+                if skipit {
+                    return 0
+                }
+            } else if reg.i > 0 { // OP_IfPos: count down, and not yet
+                if countdown == 1 {
+                    self.regstart = record.integer(reg.i - 1)
+                } else {
+                    self.regend = record.integer(reg.i - 1)
+                }
+                return 0
+            }
+        }
+        val: record.value = record.none()
+        if which == 1 {
+            val = self.value()
+        }
+        if f.start == f.end && counted && rangef { // RANGE a FOLLOWING AND b FOLLOWING (or PRECEDING): by rowid
+            if which == 2 && self.start >= self.end {
+                return 0
+            }
+            if which == 3 && self.newrow > 0 && self.end + 1 >= self.newrow {
+                return 0
+            }
+        }
+        while true {
+            pos: int = self.cur
+            if which == 2 {
+                pos = self.start
+            } else if which == 3 {
+                pos = self.end
+            }
+            if pos >= self.cnt {
+                if eof {
+                    return 1
+                }
+                return 0
+            }
+            r: row = self.rows[self.part[pos]]
+            if which == 1 {
+                self.out[pos] = val
+            } else if f.name == "group_concat" {
+                if r.keep {
+                    if which == 3 {
+                        gcstep(self.g, r.args)
+                    } else {
+                        gcinverse(self.g, r.args)
+                    }
+                }
+            } else {
+                take(f, self.a, r, which == 3)
+            }
+            pos = pos + 1
+            if which == 1 {
+                self.cur = pos
+            } else if which == 2 {
+                self.start = pos
+            } else {
+                self.end = pos
+            }
+            if pos >= self.cnt {
+                if eof {
+                    return 1
+                }
+                return 0
+            }
+            if !peers || (f.ordered && !samekeys(self.key(pos - 1), self.key(pos), f.colls)) {
+                if rangef && counted {
+                    return 2
+                }
+                return 0
+            }
+        }
+        return 0
+    }
+}
+
+fn same(sm: sim, a: int, b: int): bool {
+    if !sm.f.ordered {
+        return true
+    }
+    return samekeys(sm.key(a), sm.key(b), sm.f.colls)
+}
+
+// compares compares two values as SQLite's comparison opcodes with
+// SQLITE_NULLEQ do (NULLs equal to each other, below the rest)
+fn compares(op: str, a: record.value, b: record.value, coll: int): bool {
+    c: int = 0
+    if a.kind == record.NULL || b.kind == record.NULL {
+        if a.kind == b.kind {
+            c = 0
+        } else if a.kind == record.NULL {
+            c = -1
+        } else {
+            c = 1
+        }
+    } else {
+        c = eval.order(a, b, coll)
+    }
+    if op == "ge" {
+        return c >= 0
+    }
+    if op == "gt" {
+        return c > 0
+    }
+    if op == "le" {
+        return c <= 0
+    }
+    return c < 0
+}
+
+fn take(f: wfn, a: eval.acc, r: row, adding: bool) {
+    // (as SQLite: min() and max() of a frame that doesn't start UNBOUNDED,
+    // with no EXCLUDE, keep their values apart, and don't look at FILTER)
+    minmax: bool = (f.name == "min" || f.name == "max") && f.start != "UNBOUNDED PRECEDING" && f.exclude == ""
+    if !r.keep && !minmax {
+        return
+    }
+    if js.isaggregate(f.name) { // its elements' texts
+        if adding {
+            a.parts[] = js.gstep(f.name, r.args)
+        } else if len(a.parts) > 0 {
+            remove(a.parts, 0)
+        }
+        return
+    }
+    if adding {
+        coll: int = 0
+        eval.step(f.name, a, r.args, false, f.star, coll)
+    } else {
+        eval.unstep(f.name, a, r.args, f.star)
+    }
+}
+
+// nthof is nth_value's N: a positive integer
+fn nthof(v: record.value): int {
+    n: record.value = v
+    if v.kind == record.TEXT {
+        x: ?record.value = eval.numeric(v.s)
+        if x != nil {
+            n = x
+        }
+    }
+    if n.kind == record.REAL {
+        i: int = eval.inum(n)
+        g: float = convert(i)
+        if g == n.f && i > 0 {
+            return i
+        }
+    }
+    if n.kind == record.INTEGER && n.i > 0 {
+        return n.i
+    }
+    db.fail("sqlite: second argument to nth_value must be a positive integer")
+    return 0
+}
+
+fn rowsbound(kind: str, i: int, off: int, n: int): int {
+    if kind == "UNBOUNDED PRECEDING" {
+        return 0
+    }
+    if kind == "UNBOUNDED FOLLOWING" {
+        return n - 1
+    }
+    if kind == "CURRENT ROW" {
+        return i
+    }
+    if kind == "PRECEDING" {
+        return i - off
+    }
+    return i + off
+}
+
+fn groupbound(kind: str, g: int, off: int, gfirst: [int], glast: [int], ng: int, n: int, start: bool): int {
+    if kind == "UNBOUNDED PRECEDING" {
+        return 0
+    }
+    if kind == "UNBOUNDED FOLLOWING" {
+        return n - 1
+    }
+    t: int = g
+    if kind == "PRECEDING" {
+        t = g - off
+    } else if kind == "FOLLOWING" {
+        t = g + off
+    }
+    if t < 0 {
+        if start {
+            return 0
+        }
+        return -1
+    }
+    if t >= ng {
+        if start {
+            return n
+        }
+        return n - 1
+    }
+    if start {
+        return gfirst[t]
+    }
+    return glast[t]
+}
+
+// rangebound is a RANGE frame's bound with an offset: by the value of the
+// one ORDER BY term, as SQLite's windowCodeRangeTest compares
+fn rangebound(f: wfn, rows: [row], part: [int], i: int, kind: str, off: record.value, start: bool, gfirst: [int], glast: [int], grp: [int]): int {
+    n: int = len(part)
+    if kind == "UNBOUNDED PRECEDING" {
+        return 0
+    }
+    if kind == "UNBOUNDED FOLLOWING" {
+        return n - 1
+    }
+    if kind == "CURRENT ROW" {
+        if start {
+            return gfirst[grp[i]]
+        }
+        return glast[grp[i]]
+    }
+    desc: bool = f.desc[0]
+    v: record.value = rows[part[i]].ord[0]
+    // the value the bound is at: v - off or v + off (as the frame goes);
+    // text and BLOBs stay as they are
+    t: record.value = v
+    if v.kind == record.INTEGER || v.kind == record.REAL {
+        op: str = "+"
+        if (kind == "PRECEDING") != desc {
+            op = "-"
+        }
+        t = eval.arith(op, v, off)
+    }
+    // rows in order: the first at or past t, or the last at or before it
+    if start {
+        j: int = 0
+        while j < n && cmpkey(rows[part[j]].ord[0], t, f.colls[0], desc, f.nulls[0]) < 0 {
+            j = j + 1
+        }
+        return j
+    }
+    j: int = n - 1
+    while j >= 0 && cmpkey(rows[part[j]].ord[0], t, f.colls[0], desc, f.nulls[0]) > 0 {
+        j = j - 1
+    }
+    return j
+}
