@@ -140,6 +140,8 @@ Community mods go here, in alphabetical order within a group:
 
 ## Editors
 
+- **[VS Code](editors/vscode/)**: highlighting, and errors as you type, hover,
+  go to definition, completion, references and rename from `luma lsp`.
 - **[Zed](editors/zed/)**: highlighting, the outline, and errors as you type,
   hover, go to definition, completion, references and rename from `luma lsp`.
 - **[tree-sitter-luma](editors/tree-sitter-luma/)**: the Tree-sitter grammar

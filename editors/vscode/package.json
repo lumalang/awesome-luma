@@ -1,0 +1,66 @@
+{
+  "name": "luma",
+  "displayName": "Luma",
+  "description": "The Luma language: highlighting, and errors as you type, hover, go to definition, completion and rename with luma lsp",
+  "version": "0.2.0",
+  "publisher": "lumalang",
+  "license": "MIT",
+  "icon": "icon.png",
+  "homepage": "https://luma-lang.com/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lumalang/awesome-luma",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/lumalang/awesome-luma/issues"
+  },
+  "keywords": [
+    "luma",
+    "lsp",
+    "language server"
+  ],
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "luma",
+        "aliases": [
+          "Luma",
+          "luma"
+        ],
+        "extensions": [
+          ".luma"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "luma",
+        "scopeName": "source.luma",
+        "path": "./syntaxes/luma.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Luma",
+      "properties": {
+        "luma.path": {
+          "type": "string",
+          "default": "luma",
+          "description": "The luma command: a name on the PATH, or the full path to it. The extension runs `luma lsp`."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

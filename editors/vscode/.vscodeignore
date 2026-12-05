@@ -1,0 +1,9 @@
+*.vsix
+.gitignore
+package-lock.json
+node_modules/**/*.d.ts
+node_modules/**/*.map
+node_modules/**/*.md
+node_modules/**/lib/browser/**
+node_modules/**/lib/esm/**
+node_modules/**/.github/**

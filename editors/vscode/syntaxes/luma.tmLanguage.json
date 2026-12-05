@@ -1,0 +1,83 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Luma",
+  "scopeName": "source.luma",
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": {
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#string" },
+        { "include": "#number" },
+        { "include": "#declaration" },
+        { "include": "#keyword" },
+        { "include": "#constant" },
+        { "include": "#type" },
+        { "include": "#call" },
+        { "include": "#operator" }
+      ]
+    },
+    "comment": {
+      "name": "comment.line.double-slash.luma",
+      "match": "//.*$"
+    },
+    "string": {
+      "name": "string.quoted.double.luma",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.luma", "match": "\\\\[\"\\\\$ntr]" },
+        {
+          "name": "meta.interpolation.luma",
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.luma" } },
+          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.luma" } },
+          "contentName": "source.luma",
+          "patterns": [{ "include": "#code" }]
+        }
+      ]
+    },
+    "number": {
+      "patterns": [
+        { "name": "constant.numeric.hex.luma", "match": "\\b0[xX][0-9a-fA-F]+\\b" },
+        { "name": "constant.numeric.float.luma", "match": "\\b[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?\\b" }
+      ]
+    },
+    "declaration": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.function.luma" }, "2": { "name": "entity.name.function.luma" } }
+        },
+        {
+          "match": "\\b(obj|trait)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.type.luma" }, "2": { "name": "entity.name.type.luma" } }
+        }
+      ]
+    },
+    "keyword": {
+      "patterns": [
+        { "name": "keyword.control.luma", "match": "\\b(if|else|while|skip|stop|return|try|throw|defer|assert|match|is)\\b" },
+        { "name": "keyword.other.luma", "match": "\\b(import|as|pub|lock)\\b" },
+        { "name": "storage.type.luma", "match": "\\b(fn|obj|trait)\\b" }
+      ]
+    },
+    "constant": {
+      "name": "constant.language.luma",
+      "match": "\\b(true|false|nil|null|self)\\b"
+    },
+    "type": {
+      "name": "support.type.luma",
+      "match": "\\b(int|byte|bool|str|float|error|file|json|date|time|datetime|buffer|tcp|handle|folder|process|vec|http|grpc|db|html|udp)\\b"
+    },
+    "call": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": { "1": { "name": "entity.name.function.luma" } }
+    },
+    "operator": {
+      "name": "keyword.operator.luma",
+      "match": "=>|\\?\\?|==|!=|<=|>=|&&|\\|\\||<<|>>|[-+*/%=<>!&|^?]"
+    }
+  }
+}
