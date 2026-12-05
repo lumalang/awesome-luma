@@ -15,4 +15,4 @@ languages = ["Luma"]
 [grammars.luma]
 repository = "https://github.com/lumalang/awesome-luma"
 path = "editors/tree-sitter-luma"
-rev = "COMMIT-OF-THE-GRAMMAR"
+rev = "59601da4ccdb10b51500afab7b97fd287b885c4e"
