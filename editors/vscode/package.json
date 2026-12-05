@@ -1,6 +1,6 @@
 {
-  "name": "luma",
-  "displayName": "Luma",
+  "name": "luma-lang",
+  "displayName": "Luma (luma-lang.com)",
   "description": "The Luma language: highlighting, and errors as you type, hover, go to definition, completion and rename with luma lsp",
   "version": "0.2.0",
   "publisher": "lumalang",
