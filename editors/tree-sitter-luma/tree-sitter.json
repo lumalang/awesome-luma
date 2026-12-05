@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "luma",
+      "camelcase": "Luma",
+      "scope": "source.luma",
+      "path": ".",
+      "file-types": ["luma"],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.2.0",
+    "description": "Luma grammar for tree-sitter"
+  }
+}

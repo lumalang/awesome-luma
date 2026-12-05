@@ -1,0 +1,18 @@
+id = "luma"
+name = "Luma"
+description = "The Luma language: highlighting, outline, and errors as you type with luma lsp."
+version = "0.2.0"
+schema_version = 1
+authors = ["Luma Core Team"]
+repository = "https://github.com/lumalang/awesome-luma"
+
+[language_servers.luma-lsp]
+name = "Luma"
+languages = ["Luma"]
+
+# The grammar is editors/tree-sitter-luma in this repository, taken from a
+# commit: after changing it, commit and push it, and put that commit in rev.
+[grammars.luma]
+repository = "https://github.com/lumalang/awesome-luma"
+path = "editors/tree-sitter-luma"
+rev = "COMMIT-OF-THE-GRAMMAR"

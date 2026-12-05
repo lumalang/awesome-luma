@@ -12,6 +12,7 @@
 <p align="center">
   <a href="#apps">Apps</a> ·
   <a href="#mods">Mods</a> ·
+  <a href="#editors">Editors</a> ·
   <a href="#learn-luma">Learn Luma</a> ·
   <a href="#add-yours">Add yours</a>
 </p>
@@ -22,9 +23,11 @@
   your own. Each one has a README that walks through its code.
 - **Mods** are Luma code for your own programs: a database driver, an AI model,
   a file format. `luma get` downloads one, and `import` uses it.
+- **Editors**: Luma in your editor, with highlighting and errors as you type.
 
-Ours are in this repository, in [`apps/`](apps/) and [`mods/`](mods/). The
-community's are in their authors' own repositories, linked from here.
+Ours are in this repository, in [`apps/`](apps/), [`mods/`](mods/) and
+[`editors/`](editors/). The community's are in their authors' own
+repositories, linked from here.
 
 ## Apps
 
@@ -135,6 +138,16 @@ Community mods go here, in alphabetical order within a group:
 - [name](https://github.com/you/your-mod) - What it does, in one sentence. `luma get https://raw.githubusercontent.com/you/your-mod/main/name.luma`
 -->
 
+## Editors
+
+- **[Zed](editors/zed/)**: highlighting, the outline, and errors as you type,
+  hover, go to definition, completion, references and rename from `luma lsp`.
+- **[tree-sitter-luma](editors/tree-sitter-luma/)**: the Tree-sitter grammar
+  the Zed extension uses, for other editors too.
+
+Every editor that speaks the Language Server Protocol can use `luma lsp`: see
+[Editors](https://luma-lang.com/docs/getting-started/editors/) in the manual.
+
 ## Learn Luma
 
 - [Getting started](https://luma-lang.com/docs/getting-started/): install Luma
@@ -163,7 +176,8 @@ or open a pull request.
 ## License
 
 Our apps and mods are free to use in your programs, like Luma itself; the
-license will be announced. Each community app and mod has its own author and
+license will be announced. The editor extensions in [`editors/`](editors/) are
+under the MIT License. Each community app and mod has its own author and
 license.
 
 ---
