@@ -1,0 +1,1049 @@
+// Luma Containers: Docker's containers and images in the terminal. See
+// them running and stopped, by Compose project; start, stop, restart and
+// remove them; build them again from their Compose files; read their
+// logs, and follow them as they come. Here, or on a server over SSH.
+//
+//   luma run main.luma
+//   luma run main.luma --server mari@example.com
+import "tui"
+import "docker"
+import "ssh"
+
+lock TAIL: int = 500       // log lines read when the log opens
+lock KEEP: int = 5000      // log lines kept while following
+lock REFRESH: int = 3      // seconds between reading the list again
+
+obj app: tui.app {
+    h: docker.host = docker.host {}
+    config: str = ""                 // the file of remembered Compose files ("": none)
+    tab: int = 0                     // 0 containers, 1 images
+    all: [docker.container] = []
+    shown: [docker.container] = []   // the ones in sight: all, or the running, with the filter
+    pick: tui.list = tui.list {}
+    imgs: [docker.image] = []
+    ipick: tui.list = tui.list {}
+    running_only: bool = false
+    filter: tui.input = tui.input {}
+    filtering: bool = false
+    failed: str = ""                 // docker can't be reached: the screen says why
+    message: str = ""
+    alert: bool = false
+    pending: str = ""                // an action for the next tick
+    target: docker.container = docker.container {}
+    target_image: docker.image = docker.image {}
+    dialog: str = ""                 // the question shown: remove, build, moved, stop_build, rmi, prune
+    sure: tui.confirm = tui.confirm { yes: false }
+    ch: tui.choice = tui.choice {}
+    ask: tui.ask = tui.ask {}
+    ticks: int = 0
+    started: bool = false
+
+    // the log
+    logs: bool = false
+    log_of: docker.container = docker.container {}
+    lines: [docker.log_line] = []
+    lv: tui.view = tui.view {}
+    follow: bool = true
+    stamps: bool = false
+    finding: bool = false
+    find: tui.input = tui.input {}
+    log_w: int = 80
+
+    // a command's output as it comes: build again, pull
+    output: bool = false
+    out: docker.stream = docker.stream {}
+    out_title: str = ""
+    ov: tui.view = tui.view {}
+    out_follow: bool = true
+
+    fn tick_seconds(): float {
+        if self.pending != "" || !self.started {
+            return 0.01
+        }
+        if self.output && !self.out.done {
+            return 0.1
+        }
+        return 1.0
+    }
+
+    fn tick(): bool {
+        if !self.started {
+            self.started = true
+            self.reread()
+            return true
+        }
+        if self.pending != "" {
+            self.act()
+            return true
+        }
+        if self.output {
+            if self.out.done && self.message == "" {
+                self.ended()
+            }
+            return true
+        }
+        if self.logs {
+            if self.follow {
+                self.more_logs()
+            }
+            return true
+        }
+        self.ticks = self.ticks + 1
+        if self.ticks >= REFRESH {
+            self.ticks = 0
+            self.reread()
+        }
+        return true
+    }
+
+    // reread reads the containers (and images) again, and keeps the
+    // chosen ones chosen
+    fn reread() {
+        was: str = ""
+        c: ?docker.container = self.chosen()
+        if c != nil {
+            was = c.id
+        }
+        err: error = nil
+        try err {
+            self.all = docker.containers(self.h)
+            self.failed = ""
+        }
+        if err != nil {
+            self.failed = err.message
+            self.all = []
+        }
+        self.sift()
+        self.shown.walk(k, x) {
+            if x.id == was {
+                self.pick.at = k
+            }
+        }
+        self.pick.fit(len(self.shown))
+        if self.tab == 1 && self.failed == "" {
+            self.reread_images()
+        }
+    }
+
+    fn reread_images() {
+        was: str = ""
+        im: ?docker.image = self.chosen_image()
+        if im != nil {
+            was = im.name()
+        }
+        err: error = nil
+        try err {
+            self.imgs = docker.images(self.h, self.all)
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+        self.imgs.walk(k, x) {
+            if x.name() == was {
+                self.ipick.at = k
+            }
+        }
+        self.ipick.fit(len(self.imgs))
+    }
+
+    // sift picks the containers in sight
+    fn sift() {
+        f: str = self.filter.value.lower()
+        self.shown = self.all.filter(fn(c) => (!self.running_only || c.running()) && (f == "" || c.name.lower().contains(f) || c.project.lower().contains(f) || c.image.lower().contains(f)))
+        self.pick.fit(len(self.shown))
+    }
+
+    fn chosen(): ?docker.container {
+        if self.pick.at >= 0 && self.pick.at < len(self.shown) {
+            return self.shown[self.pick.at]
+        }
+        return nil
+    }
+
+    fn chosen_image(): ?docker.image {
+        if self.ipick.at >= 0 && self.ipick.at < len(self.imgs) {
+            return self.imgs[self.ipick.at]
+        }
+        return nil
+    }
+
+    fn say(text: str, bad: bool) {
+        self.message = text
+        self.alert = bad
+    }
+
+    // act does the pending action, on the next tick: the screen says what
+    // it does while it waits for Docker
+    fn act() {
+        what: str = self.pending
+        c: docker.container = self.target
+        self.pending = ""
+        err: error = nil
+        try err {
+            if what == "start" {
+                docker.start_it(self.h, c)
+                self.say("${c.name} started.", false)
+            } else if what == "stop" {
+                docker.stop_it(self.h, c)
+                self.say("${c.name} stopped.", false)
+            } else if what == "restart" {
+                docker.restart_it(self.h, c)
+                self.say("${c.name} restarted.", false)
+            } else if what == "remove" {
+                docker.remove_it(self.h, c)
+                self.say("${c.name} removed.", false)
+            } else if what == "rmi" {
+                im: docker.image = self.target_image
+                docker.remove_image(self.h, im, self.shared(im))
+                self.say("${im.name()} removed.", false)
+            } else if what == "prune" {
+                self.prune()
+            }
+        }
+        if err != nil {
+            if what == "rmi" {
+                self.say("${self.target_image.name()}: ${err.message}", true)
+            } else {
+                self.say("${c.name}: ${err.message}", true)
+            }
+        }
+        self.reread()
+    }
+
+    // shared: whether another name has the same image (then it is
+    // removed by name, or Docker refuses)
+    fn shared(im: docker.image): bool {
+        return len(self.imgs.filter(fn(x) => x.id == im.id)) > 1
+    }
+
+    fn unused(): [docker.image] {
+        return self.imgs.filter(fn(x) => !x.used())
+    }
+
+    fn prune() {
+        gone: int = 0
+        bad: [str] = []
+        self.unused().walk(im) {
+            err: error = nil
+            try err {
+                docker.remove_image(self.h, im, self.shared(im))
+                gone = gone + 1
+            }
+            if err != nil {
+                bad[] = "${im.name()}: ${err.message}"
+            }
+        }
+        if len(bad) > 0 {
+            self.say("${gone} removed; ${bad[0]}", true)
+        } else {
+            self.say("${gone} unused images removed.", false)
+        }
+    }
+
+    fn later(what: str, c: docker.container, doing: str) {
+        self.pending = what
+        self.target = c
+        self.say("${doing} ${c.name}…", false)
+    }
+
+    fn key(k: str): bool {
+        if self.dialog != "" {
+            self.dialog_key(k)
+            return true
+        }
+        if self.output {
+            return self.output_key(k)
+        }
+        if self.logs {
+            return self.log_key(k)
+        }
+        if self.filtering {
+            done: str = self.filter.key(k)
+            if done == "escape" {
+                self.filter.clear()
+            }
+            self.filtering = done == ""
+            self.sift()
+            return true
+        }
+        if k == "q" || k == "f10" {
+            return false
+        }
+        if k == "tab" || k == "i" && self.tab == 0 || k == "c" && self.tab == 1 {
+            self.tab = 1 - self.tab
+            self.say("", false)
+            if self.tab == 1 {
+                self.reread_images()
+            }
+            return true
+        }
+        if k == "f5" || k == "ctrl+r" {
+            self.reread()
+            self.say("Read again.", false)
+            return true
+        }
+        if self.tab == 1 {
+            return self.image_key(k)
+        }
+        if k == "escape" {
+            if self.filter.value != "" {
+                self.filter.clear()
+                self.sift()
+                return true
+            }
+            return false
+        }
+        if self.pick.key(k, len(self.shown)) {
+            return true
+        }
+        if k == "/" {
+            self.filtering = true
+            return true
+        }
+        if k == "a" {
+            self.running_only = !self.running_only
+            self.sift()
+            return true
+        }
+        if self.pending != "" {
+            return true // one thing at a time
+        }
+        c: ?docker.container = self.chosen()
+        if c == nil {
+            return true
+        }
+        if k == "enter" || k == "l" {
+            self.open_logs(c)
+        } else if k == "s" {
+            if c.running() {
+                self.later("stop", c, "Stopping")
+            } else {
+                self.later("start", c, "Starting")
+            }
+        } else if k == "r" {
+            self.later("restart", c, "Restarting")
+        } else if k == "d" || k == "delete" {
+            self.target = c
+            self.sure = tui.confirm { yes: false }
+            self.dialog = "remove"
+        } else if k == "b" {
+            self.build_asked(c)
+        }
+        return true
+    }
+
+    fn image_key(k: str): bool {
+        if k == "escape" {
+            self.tab = 0
+            return true
+        }
+        if self.ipick.key(k, len(self.imgs)) {
+            return true
+        }
+        if self.pending != "" {
+            return true
+        }
+        im: ?docker.image = self.chosen_image()
+        if (k == "d" || k == "delete") && im != nil {
+            self.target_image = im
+            self.sure = tui.confirm { yes: false }
+            self.dialog = "rmi"
+        } else if k == "u" {
+            if len(self.unused()) == 0 {
+                self.say("Every image is used by a container.", false)
+            } else {
+                self.sure = tui.confirm { yes: false }
+                self.dialog = "prune"
+            }
+        }
+        return true
+    }
+
+    fn dialog_key(k: str) {
+        d: str = self.dialog
+        if d == "build" {
+            a: str = self.ch.key(k, buttons())
+            if a == "" {
+                return
+            }
+            self.dialog = ""
+            if a == "Build" {
+                self.run_output("Building ${self.target.name} again", docker.build_command(self.target))
+            } else if a == "Fresh" {
+                self.run_output("Building ${self.target.name} from nothing", docker.fresh_command(self.target))
+            } else if a == "Pull" {
+                self.run_output("Pulling ${self.target.name}'s image", docker.pull_command(self.target))
+            }
+            return
+        }
+        if d == "moved" {
+            a: str = self.ask.key(k)
+            if a == "escape" {
+                self.dialog = ""
+            } else if a == "enter" {
+                self.dialog = ""
+                self.moved_given(self.ask.line.value.trim())
+            }
+            return
+        }
+        a: str = self.sure.key(k)
+        if a == "" {
+            return
+        }
+        self.dialog = ""
+        if a != "yes" {
+            self.say("", false)
+            return
+        }
+        if d == "remove" {
+            self.later("remove", self.target, "Removing")
+        } else if d == "rmi" {
+            self.pending = "rmi"
+            self.say("Removing ${self.target_image.name()}…", false)
+        } else if d == "prune" {
+            self.pending = "prune"
+            self.say("Removing the unused images…", false)
+        } else if d == "stop_build" {
+            self.out.end()
+            self.say("Stopped.", true)
+        }
+    }
+
+    // build again --------------------------------------------------------
+
+    // build_asked: b on a container. One Compose made, whose files are
+    // there, is asked about; for one whose files moved, where they are
+    // now is asked (and remembered).
+    fn build_asked(c: docker.container) {
+        if !c.composed() {
+            self.say("${c.name} wasn't made by Compose: there are no Compose files to build it again from.", true)
+            return
+        }
+        target: docker.container = c
+        remembered: {str: str} = {}
+        if self.config != "" {
+            remembered = docker.moved(self.config)
+        }
+        if has(remembered, self.compose_key(c.project)) {
+            target = docker.moved_to(c, remembered[self.compose_key(c.project)])
+        }
+        gone: [str] = []
+        err: error = nil
+        try err {
+            gone = docker.missing(self.h, target)
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        self.target = target
+        if len(gone) > 0 {
+            self.ask = tui.ask {}
+            self.dialog = "moved"
+            return
+        }
+        self.ch = tui.choice {}
+        self.dialog = "build"
+    }
+
+    // compose_key: what a project's remembered Compose file is kept by,
+    // with the server's name for one on a server
+    fn compose_key(project: str): str {
+        if self.h.remote() {
+            return "${self.h.name} ${project}"
+        }
+        return project
+    }
+
+    fn moved_given(path: str) {
+        if path == "" {
+            return
+        }
+        ok: bool = false
+        err: error = nil
+        try err {
+            ok = docker.exists(self.h, path)
+        }
+        if err != nil || !ok {
+            self.say("${path} isn't there.", true)
+            return
+        }
+        if self.config != "" {
+            docker.remember(self.config, self.compose_key(self.target.project), path)
+        }
+        self.target = docker.moved_to(self.target, path)
+        self.ch = tui.choice {}
+        self.dialog = "build"
+    }
+
+    fn run_output(title: str, command: str) {
+        self.output = true
+        self.out_title = title
+        self.ov = tui.view {}
+        self.out_follow = true
+        self.say("", false)
+        err: error = nil
+        try err {
+            self.out = docker.streaming(self.h, command)
+        }
+        if err != nil {
+            self.out = docker.stream { command: command, done: true, code: 1, lines: [err.message] }
+        }
+        if self.out.done {
+            self.ended()
+        }
+    }
+
+    fn ended() {
+        if self.out.code == 0 {
+            self.say("Done.", false)
+        } else {
+            self.say("It failed (exit ${self.out.code}): see the output.", true)
+        }
+    }
+
+    fn output_key(k: str): bool {
+        if k == "escape" || k == "q" {
+            if !self.out.done {
+                self.sure = tui.confirm { yes: false }
+                self.dialog = "stop_build"
+                return true
+            }
+            self.output = false
+            self.say("", false)
+            self.reread()
+        } else if self.ov.key(k) {
+            self.out_follow = k == "end"
+        }
+        return true
+    }
+
+    // the log ----------------------------------------------------------
+
+    fn open_logs(c: docker.container) {
+        self.log_of = c
+        self.logs = true
+        self.follow = true
+        self.lv = tui.view {}
+        self.lines = []
+        err: error = nil
+        try err {
+            self.lines = docker.logs(self.h, c, TAIL)
+            self.say("", false)
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+    }
+
+    // more_logs adds the lines that came since the last one
+    fn more_logs() {
+        last: str = ""
+        seen: int = 0
+        k: int = len(self.lines) - 1
+        while k >= 0 {
+            if self.lines[k].at != "" {
+                if last == "" {
+                    last = self.lines[k].at
+                }
+                if self.lines[k].at != last {
+                    stop
+                }
+                seen = seen + 1
+            }
+            k = k - 1
+        }
+        more: [docker.log_line] = []
+        err: error = nil
+        try err {
+            if last == "" {
+                more = docker.logs(self.h, self.log_of, TAIL)
+                self.lines = []
+            } else {
+                more = docker.newer(docker.logs_since(self.h, self.log_of, last), last, seen)
+            }
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        more.walk(l) {
+            self.lines[] = l
+        }
+        if len(self.lines) > KEEP {
+            self.lines = self.lines.part(len(self.lines) - KEEP, len(self.lines))
+        }
+    }
+
+    fn log_text(): str {
+        out: [str] = []
+        self.lines.walk(l) {
+            if self.stamps && l.at != "" {
+                out[] = "${l.at.part(0, 19).replace("T", " ")} ${l.text}"
+            } else {
+                out[] = l.text
+            }
+        }
+        return out.join("\n")
+    }
+
+    fn log_key(k: str): bool {
+        if self.finding {
+            done: str = self.find.key(k)
+            self.finding = done == ""
+            if done == "enter" && self.find.value != "" {
+                self.find_next()
+            }
+            return true
+        }
+        if k == "escape" || k == "q" || k == "backspace" {
+            self.logs = false
+            self.say("", false)
+            self.reread()
+        } else if k == "f" {
+            self.follow = !self.follow
+            if self.follow {
+                self.more_logs()
+            }
+        } else if k == "t" {
+            self.stamps = !self.stamps
+        } else if k == "/" {
+            self.finding = true
+        } else if k == "n" && self.find.value != "" {
+            self.find_next()
+        } else if self.lv.key(k) {
+            // scrolling up stops following; the end follows again
+            self.follow = k == "end"
+        }
+        return true
+    }
+
+    // find_next goes to the next line with the text, after the first in
+    // sight; from the top again at the end
+    fn find_next() {
+        all: [str] = tui.wrap(self.log_text(), self.log_w)
+        want: str = self.find.value.lower()
+        n: int = len(all)
+        k: int = 1
+        while k <= n {
+            i: int = (self.lv.top + k) % n
+            if all[i].lower().contains(want) {
+                self.lv.top = i
+                self.follow = false
+                self.say("Found on line ${i + 1} of ${n}.", false)
+                return
+            }
+            k = k + 1
+        }
+        self.say("\"${self.find.value}\" isn't in the log.", true)
+    }
+
+    // the screen -------------------------------------------------------
+
+    fn view(s: tui.screen) {
+        parts: [tui.rect] = s.area().rows([1, 0, 1, 1])
+        if self.output {
+            self.view_output(s, parts)
+        } else if self.logs {
+            self.view_logs(s, parts)
+        } else if self.tab == 1 {
+            self.view_images(s, parts)
+        } else {
+            self.view_list(s, parts)
+        }
+        if self.message != "" {
+            st: tui.style = s.theme.accent
+            if self.alert {
+                st = s.theme.alert
+            }
+            s.fill(parts[2], " ", st)
+            s.text(parts[2], " ${self.message.split("\n")[0]}", st)
+        }
+        self.view_dialog(s)
+    }
+
+    fn view_dialog(s: tui.screen) {
+        d: str = self.dialog
+        c: docker.container = self.target
+        if d == "remove" {
+            q: str = "Remove ${c.name}?"
+            if c.running() {
+                q = "${c.name} is running. Stop and remove it?"
+            }
+            self.sure.draw(s, q)
+        } else if d == "build" {
+            self.ch.draw(s, "Build ${c.service} of ${c.project} again, from ${c.compose_files().join(", ")}?\n\nBuild: what changed is built, and the container made anew if its image changed. Fresh: all of it, without Docker's cache, and the container made anew. Pull: its image downloaded again.", buttons())
+        } else if d == "moved" {
+            self.ask.draw(s, "The Compose file of ${c.project} isn't at ${c.compose_files().join(", ")} anymore. Where is it now?")
+        } else if d == "stop_build" {
+            self.sure.draw(s, "It's still running. Stop it?")
+        } else if d == "rmi" {
+            im: docker.image = self.target_image
+            if im.used() {
+                self.sure.draw(s, "${im.name()} is used by ${im.users.join(", ")}. Remove it anyway? (Docker refuses while they're there.)")
+            } else {
+                self.sure.draw(s, "Remove ${im.name()} (${im.size})?")
+            }
+        } else if d == "prune" {
+            un: [docker.image] = self.unused()
+            total: int = 0
+            un.walk(im) {
+                total = total + docker.bytes(im.size)
+            }
+            self.sure.draw(s, "Remove the ${len(un)} images no container uses (about ${docker.size_text(total)})?")
+        }
+    }
+
+    fn title(s: tui.screen, r: tui.rect) {
+        running: int = len(self.all.filter(fn(c) => c.running()))
+        title: str = " Luma Containers · ${self.h.name} · ${running} running, ${len(self.all) - running} stopped"
+        if self.running_only {
+            title = "${title} · only running"
+        }
+        s.fill(r, " ", s.theme.title)
+        s.text(r, title, s.theme.title)
+    }
+
+    fn view_list(s: tui.screen, parts: [tui.rect]) {
+        self.title(s, parts[0])
+        if self.failed != "" {
+            inside: tui.rect = s.box(parts[1], "Docker can't be reached")
+            s.text(inside.inset(1), "${self.failed}\n\nF5 tries again, q ends.", s.theme.alert)
+            return
+        }
+        inside: tui.rect = s.box(parts[1], "Containers · Images (tab)")
+        rows: [tui.rect] = inside.rows([1, 0, 3])
+        self.draw_table(s, rows[0], rows[1])
+        self.draw_detail(s, rows[2])
+        if self.filtering {
+            self.filter.draw(s, parts[3], " Filter: ")
+        } else if self.filter.value != "" {
+            s.text(parts[3], " Filter: ${self.filter.value}  (esc clears)   enter logs  s start/stop  r restart  b build again  d remove  q quit", s.theme.dim)
+        } else {
+            s.text(parts[3], " enter logs  s start/stop  r restart  b build again  d remove  a all/running  / filter  tab images  q quit", s.theme.dim)
+        }
+    }
+
+    fn draw_table(s: tui.screen, head: tui.rect, body: tui.rect) {
+        cells: [[str]] = []
+        self.shown.walk(c) {
+            project: str = c.project
+            if c.service != "" && c.service != c.name {
+                project = "${c.project}/${c.service}"
+            }
+            cells[] = [c.name, project, c.status, c.image, c.short_ports()]
+        }
+        widths: [int] = self.widths(["Name", "Project", "Status", "Image", "Ports"], cells, [30, 30, 28, 34, 60])
+        self.row(s, head, ["Name", "Project", "Status", "Image", "Ports"], widths, s.theme.title)
+        if len(self.shown) == 0 {
+            empty: str = "No containers."
+            if self.filter.value != "" || self.running_only {
+                empty = "No containers here: a shows all, esc clears the filter."
+            }
+            s.text(body, " ${empty}", s.theme.dim)
+            return
+        }
+        self.pick.page = larger(body.h, 1)
+        self.pick.fit(len(self.shown))
+        (0..body.h - 1).walk(k) {
+            i: int = self.pick.top + k
+            if i >= len(self.shown) {
+                stop
+            }
+            line: tui.rect = tui.rect { x: body.x, y: body.y + k, w: body.w, h: 1 }
+            c: docker.container = self.shown[i]
+            st: tui.style = s.theme.normal
+            if c.running() {
+                // started, healthy or not, restarting or paused: the row
+                // is green, the dot tells which
+                st = tui.style { fg: "green" }
+            } else {
+                st = s.theme.dim
+            }
+            if i == self.pick.at {
+                st = s.theme.selected
+                s.fill(line, " ", st)
+            }
+            self.row(s, line, cells[i], widths, st)
+            mark: str = "●"
+            if !c.running() {
+                mark = "▶" // stopped: s starts it
+            }
+            s.at(line.x, line.y, mark, self.dot(s, c, i == self.pick.at))
+        }
+    }
+
+    fn widths(header: [str], cells: [[str]], caps: [int]): [int] {
+        out: [int] = []
+        header.walk(k, x) {
+            w: int = x.width()
+            cells.walk(row) {
+                w = larger(w, row[k].width())
+            }
+            out[] = smaller(w, caps[k])
+        }
+        return out
+    }
+
+    // dot gives the style of a container's mark (● running, ▶ stopped):
+    // green running, bright yellow paused or restarting, red ended with an
+    // error, gray stopped
+    fn dot(s: tui.screen, c: docker.container, chosen: bool): tui.style {
+        color: str = "gray"
+        if c.state == "running" {
+            color = "green"
+        } else if c.state == "paused" || c.state == "restarting" {
+            color = "bright yellow" // plain yellow is brown in some terminals
+        } else if c.failed() {
+            color = "red"
+        }
+        if chosen {
+            return tui.style { fg: color, bg: s.theme.selected.bg, reverse: s.theme.selected.reverse }
+        }
+        return tui.style { fg: color }
+    }
+
+    fn row(s: tui.screen, line: tui.rect, cells: [str], widths: [int], st: tui.style) {
+        x: int = line.x + 2
+        widths.walk(k, w) {
+            if x < line.x + line.w {
+                s.text(tui.rect { x: x, y: line.y, w: smaller(w, line.x + line.w - x), h: 1 }, cells[k], st)
+            }
+            x = x + w + 2
+        }
+    }
+
+    fn draw_detail(s: tui.screen, r: tui.rect) {
+        c: ?docker.container = self.chosen()
+        if c == nil {
+            return
+        }
+        lines: [tui.rect] = r.rows([1, 1, 1])
+        ending: str = c.ending()
+        if ending != "" {
+            st: tui.style = s.theme.dim
+            if c.failed() {
+                st = s.theme.alert
+            }
+            s.text(lines[2], " ${ending}", st)
+        }
+        if c.composed() {
+            s.text(lines[0], " Compose: ${c.compose_files().join(", ")}", s.theme.accent)
+            s.text(lines[1], " Folder: ${c.dir}  ·  service ${c.service}  ·  ${c.id}", s.theme.dim)
+        } else {
+            s.text(lines[0], " Not made by Compose.", s.theme.dim)
+            s.text(lines[1], " ${c.id}  ·  created ${c.created}", s.theme.dim)
+        }
+    }
+
+    fn view_images(s: tui.screen, parts: [tui.rect]) {
+        self.title(s, parts[0])
+        un: [docker.image] = self.unused()
+        total: int = 0
+        un.walk(im) {
+            total = total + docker.bytes(im.size)
+        }
+        inside: tui.rect = s.box(parts[1], "Images · ${len(self.imgs)}, ${len(un)} unused (${docker.size_text(total)}) · Containers (tab)")
+        rows: [tui.rect] = inside.rows([1, 0, 1])
+        cells: [[str]] = []
+        self.imgs.walk(im) {
+            users: str = im.users.join(", ")
+            if users == "" {
+                users = "unused"
+            }
+            cells[] = [im.name(), im.size, im.created, im.short(), users]
+        }
+        header: [str] = ["Image", "Size", "Created", "ID", "Containers"]
+        widths: [int] = self.widths(header, cells, [44, 10, 16, 12, 80])
+        self.row(s, rows[0], header, widths, s.theme.title)
+        body: tui.rect = rows[1]
+        self.ipick.page = larger(body.h, 1)
+        self.ipick.fit(len(self.imgs))
+        (0..body.h - 1).walk(k) {
+            i: int = self.ipick.top + k
+            if i >= len(self.imgs) {
+                stop
+            }
+            line: tui.rect = tui.rect { x: body.x, y: body.y + k, w: body.w, h: 1 }
+            st: tui.style = s.theme.normal
+            if !self.imgs[i].used() {
+                st = s.theme.dim
+            }
+            if i == self.ipick.at {
+                st = s.theme.selected
+                s.fill(line, " ", st)
+            }
+            self.row(s, line, cells[i], widths, st)
+        }
+        s.text(parts[3], " d remove  u remove the unused  F5 read again  tab containers  q quit", s.theme.dim)
+    }
+
+    fn view_logs(s: tui.screen, parts: [tui.rect]) {
+        c: docker.container = self.log_of
+        s.fill(parts[0], " ", s.theme.title)
+        how: str = "following"
+        if !self.follow {
+            how = "paused: end follows again"
+        }
+        s.text(parts[0], " Logs · ${c.name} · ${len(self.lines)} lines · ${how}", s.theme.title)
+        inside: tui.rect = s.box(parts[1], c.name)
+        self.log_w = larger(inside.w - 1, 1)
+        if self.follow {
+            self.lv.top = len(self.lines) * 4 + inside.h // past the end: the view shows the last lines
+        }
+        if len(self.lines) == 0 {
+            s.text(inside, "Nothing in the log yet.", s.theme.dim)
+        } else {
+            self.lv.draw(s, inside, self.log_text())
+        }
+        if self.finding {
+            self.find.draw(s, parts[3], " Find: ")
+        } else {
+            s.text(parts[3], " ↑↓ pgup pgdn scroll  end follow  f follow on/off  t times  / find  n next  esc back", s.theme.dim)
+        }
+    }
+
+    fn view_output(s: tui.screen, parts: [tui.rect]) {
+        s.fill(parts[0], " ", s.theme.title)
+        how: str = "running"
+        if self.out.done && self.out.code == 0 {
+            how = "done"
+        } else if self.out.done {
+            how = "failed (exit ${self.out.code})"
+        }
+        s.text(parts[0], " ${self.out_title} · ${how}", s.theme.title)
+        inside: tui.rect = s.box(parts[1], self.out.command)
+        if self.out_follow {
+            self.ov.top = len(self.out.lines) * 4 + inside.h
+        }
+        if len(self.out.lines) == 0 {
+            s.text(inside, "Waiting for the first line…", s.theme.dim)
+        } else {
+            self.ov.draw(s, inside, self.out.lines.join("\n"))
+        }
+        if self.out.done {
+            s.text(parts[3], " ↑↓ pgup pgdn scroll  esc back", s.theme.dim)
+        } else {
+            s.text(parts[3], " ↑↓ pgup pgdn scroll  end follow  esc stops it", s.theme.dim)
+        }
+    }
+}
+
+// buttons are the answers to build again
+fn buttons(): [str] {
+    return ["Build", "Fresh", "Pull", "Cancel"]
+}
+
+fn larger(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn smaller(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// Over SSH --------------------------------------------------------------
+
+// login connects to a server, for --server: "mari@example.com", with a
+// port "mari@example.com:2222", without a user the one here. It asks on
+// the terminal, before the app's screen: about a server's key the first
+// time, and for a password if none of the keys in ~/.ssh is taken.
+fn login(address: str, home: str): docker.host {
+    user: str = env.get("USER")
+    if user == "" {
+        user = env.get("USERNAME")
+    }
+    server: str = address
+    at: int = address.index("@")
+    if at > 0 {
+        user = address.part(0, at)
+        server = address.part(at + 1, len(address))
+    }
+    c: ssh.conn = ssh.connect(server, "any")
+    if c.known == "changed" {
+        c.close()
+        throw error(100, "its key isn't the one in ~/.ssh/known_hosts anymore: someone may be in between. If the server was set up again, take its old line out of known_hosts (ssh-keygen -R ${server}).")
+    }
+    if c.known == "new" {
+        print("${server} is new here. Its key is")
+        print("  ${c.fingerprint}")
+        answer: str = prompt("Is that the key of ${server}? (yes/no) ")
+        if answer.trim().lower() != "yes" {
+            c.close()
+            throw error(100, "its key wasn't accepted")
+        }
+        c.remember()
+    }
+    if !with_keys(c, user, home, "") {
+        pw: str = term.secret("Password for ${user}@${server}: ")
+        if !with_keys(c, user, home, pw) {
+            c.login(user, pw)
+        }
+    }
+    return docker.host { name: "${user}@${server}", conn: c }
+}
+
+// with_keys logs in with a key in ~/.ssh: those without a password, or,
+// given one, those that have one; true if one was taken
+fn with_keys(c: ssh.conn, user: str, home: str, password: str): bool {
+    taken: bool = false
+    ["id_ed25519", "id_ecdsa", "id_rsa"].walk(name) {
+        path: str = "${home}/.ssh/${name}"
+        if !taken && file(path).exists() {
+            err: error = nil
+            try err {
+                text: str = file(path).read()
+                if locked(text) == (password != "") {
+                    if password == "" {
+                        c.login_key(user, text)
+                    } else {
+                        c.login_key(user, text, password)
+                    }
+                    taken = true
+                }
+            }
+        }
+    }
+    return taken
+}
+
+// locked: whether a key file has a password
+fn locked(text: str): bool {
+    if text.contains("ENCRYPTED") {
+        return true
+    }
+    err: error = nil
+    try err {
+        k: str = crypto.unlock(text, "")
+    }
+    return err != nil && err.message.contains("password")
+}
+
+home: str = env.get("HOME")
+if home == "" {
+    home = env.get("USERPROFILE").replace("\\", "/")
+}
+h: docker.host = docker.host {}
+server: str = flag("server", "")
+why: str = ""
+if server != "" {
+    err: error = nil
+    try err {
+        h = login(server, home)
+    }
+    if err != nil {
+        why = err.message
+    }
+}
+if why != "" {
+    print("cannot connect to ${server}: ${why}")
+} else {
+    // the remembered Compose files: ~/.config/luma-containers/compose
+    tui.run(app { h: h, config: "${home}/.config/luma-containers/compose" })
+}

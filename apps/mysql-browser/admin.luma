@@ -1,0 +1,296 @@
+// admin: the server itself: how it is doing, what runs on it, and who may
+// log in to do what. Changes are data.change values, shown before they
+// run, as the rows' are; a password is shown as •••.
+import "data"
+
+lock ANY: int = 1000000000 // what a change of the server may "change": DROP DATABASE counts tables
+
+// A line of the status: what, how much, and a word on it ("" if all is well).
+pub obj fact {
+    name: str = ""
+    value: str = ""
+    note: str = ""
+    bad: bool = false
+}
+
+// status gives how the server is doing, in plain words
+pub fn status(conn: db): [fact] {
+    st: {str: str} = pairs(conn, "SHOW GLOBAL STATUS")
+    vars: {str: str} = pairs(conn, "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections', 'version_comment', 'innodb_buffer_pool_size', 'long_query_time', 'table_open_cache', 'datadir')")
+    out: [fact] = []
+    version: str = convert(conn.query("SELECT VERSION() AS v")[0]["v"])
+    out[] = fact { name: "Server", value: "${version} (${get(vars, "version_comment")})" }
+    up: int = whole(get(st, "Uptime"))
+    out[] = fact { name: "Running for", value: span(up) }
+    now: int = whole(get(st, "Threads_connected"))
+    most: int = whole(get(vars, "max_connections"))
+    c: fact = fact { name: "Connections", value: "${now} of ${most} (the most at once: ${get(st, "Max_used_connections")})" }
+    if most > 0 && now * 10 >= most * 8 {
+        c.note = "near the limit: new ones will be refused"
+        c.bad = true
+    }
+    out[] = c
+    out[] = fact { name: "Queries running", value: get(st, "Threads_running") }
+    q: int = whole(get(st, "Questions"))
+    per: str = "0"
+    if up > 0 {
+        f: float = convert(q)
+        u: float = convert(up)
+        per = (f / u).decimals(1)
+    }
+    out[] = fact { name: "Queries", value: "${data.about(q)} since it started, ${per} a second" }
+    slow: fact = fact { name: "Slow queries", value: "${get(st, "Slow_queries")} (longer than ${plain_number(get(vars, "long_query_time"))} s)" }
+    if whole(get(st, "Slow_queries")) > 0 {
+        slow.note = "the slow query log says which, if it is on"
+    }
+    out[] = slow
+    failed: fact = fact { name: "Failed logins", value: get(st, "Aborted_connects") }
+    if whole(get(st, "Aborted_connects")) > 100 {
+        failed.note = "many: a program with a wrong password, or someone trying"
+        failed.bad = true
+    }
+    out[] = failed
+    size: int = 0
+    data.databases(conn).walk(b) {
+        if !b.system {
+            size = size + b.bytes
+        }
+    }
+    out[] = fact { name: "Data", value: "${data.size_text(size)} in the databases (${get(vars, "datadir")})" }
+    pool: int = whole(get(vars, "innodb_buffer_pool_size"))
+    asked: int = whole(get(st, "Innodb_buffer_pool_read_requests"))
+    disk: int = whole(get(st, "Innodb_buffer_pool_reads"))
+    hit: str = "-"
+    m: fact = fact { name: "Memory for data", value: data.size_text(pool) }
+    if asked > 0 {
+        a: float = convert(asked)
+        d: float = convert(disk)
+        rate: float = 100.0 - d * 100.0 / a
+        hit = rate.decimals(1)
+        m.value = "${data.size_text(pool)}, ${hit}% of reads found there"
+        if rate < 95.0 && asked > 100000 {
+            m.note = "much is read from the disk: more memory would help"
+            m.bad = true
+        }
+    }
+    out[] = m
+    out[] = fact { name: "Network", value: "${data.size_text(whole(get(st, "Bytes_received")))} in, ${data.size_text(whole(get(st, "Bytes_sent")))} out" }
+    return out
+}
+
+// A session: a connection to the server, and what it does.
+pub obj session {
+    id: int = 0
+    user: str = ""
+    host: str = ""
+    dbname: str = ""
+    command: str = ""  // Query, Sleep, ...
+    time: int = 0      // seconds in this state
+    state: str = ""
+    info: str = ""     // the query
+    mine: bool = false // this app's
+}
+
+// processes gives the connections, the longest running first; sleeping
+// ones only when all
+pub fn processes(conn: db, all: bool): [session] {
+    me: int = whole(text(conn.query("SELECT CONNECTION_ID() AS id")[0]["id"]))
+    out: [session] = []
+    conn.query("SHOW FULL PROCESSLIST").walk(row) {
+        p: session = session { id: whole(text(row["Id"])), user: text(row["User"]), host: text(row["Host"]), dbname: text(row["db"]), command: text(row["Command"]), time: whole(text(row["Time"])), state: text(row["State"]), info: text(row["Info"]) }
+        p.mine = p.id == me
+        if all || p.command != "Sleep" && p.command != "Daemon" && p.user != "system user" && p.user != "event_scheduler" {
+            out[] = p
+        }
+    }
+    return out.sort(fn(a, b) => a.time > b.time)
+}
+
+// stop_query stops what a connection runs (it stays); end_connection ends it
+pub fn stop_query(id: int): data.change {
+    return server_change("KILL QUERY ${id}")
+}
+
+pub fn end_connection(id: int): data.change {
+    return server_change("KILL ${id}")
+}
+
+// A user account: who may log in, from where.
+pub obj account {
+    user: str = ""
+    host: str = ""
+    plugin: str = ""
+    locked: bool = false
+    system: bool = false // the server's own (mysql.sys, ...)
+
+    fn name(): str {
+        return "${data.literal(self.user)}@${data.literal(self.host)}"
+    }
+}
+
+// accounts gives the user accounts, the server's own last
+pub fn accounts(conn: db): [account] {
+    mine: [account] = []
+    theirs: [account] = []
+    conn.query("SELECT * FROM mysql.user ORDER BY User, Host").walk(row) {
+        cols: {str: str} = {}
+        row.walk(k, v) {
+            cols[k.lower()] = text(v)
+        }
+        if get(cols, "is_role") == "Y" {
+            skip
+        }
+        a: account = account { user: get(cols, "user"), host: get(cols, "host"), plugin: get(cols, "plugin"), locked: get(cols, "account_locked") == "Y" }
+        a.system = a.user.starts("mysql.") || a.user.starts("mariadb.") || a.user == "healthcheck"
+        if a.system {
+            theirs[] = a
+        } else {
+            mine[] = a
+        }
+    }
+    theirs.walk(a) {
+        mine[] = a
+    }
+    return mine
+}
+
+// grants gives what an account may do, as the server says it
+pub fn grants(conn: db, a: account): [str] {
+    out: [str] = []
+    conn.query("SHOW GRANTS FOR ${a.name()}").walk(row) {
+        row.walk(k, v) {
+            out[] = text(v)
+        }
+    }
+    return out
+}
+
+// levels gives the rights to give, from least to most
+pub fn levels(): [str] {
+    return ["read", "change", "all"]
+}
+
+// rights gives the SQL of a level: read: SELECT; change: rows too; all
+pub fn rights(level: str): str {
+    if level == "read" {
+        return "SELECT"
+    }
+    if level == "change" {
+        return "SELECT, INSERT, UPDATE, DELETE"
+    }
+    return "ALL PRIVILEGES"
+}
+
+fn on(dbname: str): str {
+    if dbname == "*" {
+        return "*.*"
+    }
+    return "${data.quote(dbname)}.*"
+}
+
+pub fn create_user(user: str, host: str, password: str): data.change {
+    a: account = account { user: user, host: host }
+    c: data.change = server_change("CREATE USER ${a.name()} IDENTIFIED BY ${data.literal(password)}")
+    c.shown = "CREATE USER ${a.name()}\nIDENTIFIED BY '•••'"
+    return c
+}
+
+pub fn set_password(a: account, password: str): data.change {
+    c: data.change = server_change("ALTER USER ${a.name()} IDENTIFIED BY ${data.literal(password)}")
+    c.shown = "ALTER USER ${a.name()}\nIDENTIFIED BY '•••'"
+    return c
+}
+
+pub fn drop_user(a: account): data.change {
+    return server_change("DROP USER ${a.name()}")
+}
+
+// grant gives an account a level of rights on a database ("*": all of them)
+pub fn grant(a: account, level: str, dbname: str): data.change {
+    return server_change("GRANT ${rights(level)} ON ${on(dbname)} TO ${a.name()}")
+}
+
+// revoke takes an account's rights on a database away
+pub fn revoke(a: account, dbname: str): data.change {
+    return server_change("REVOKE ALL PRIVILEGES ON ${on(dbname)} FROM ${a.name()}")
+}
+
+pub fn create_database(name: str): data.change {
+    return server_change("CREATE DATABASE ${data.quote(name)} CHARACTER SET utf8mb4")
+}
+
+pub fn drop_database(name: str): data.change {
+    return server_change("DROP DATABASE ${data.quote(name)}")
+}
+
+fn server_change(sql: str): data.change {
+    return data.change { sql: sql, shown: sql, rows: ANY }
+}
+
+// span gives seconds as people read them: 45 s, 12 min, 5 h 10 min, 3 days 4 h
+pub fn span(s: int): str {
+    if s < 60 {
+        return "${s} s"
+    }
+    if s < 3600 {
+        return "${s / 60} min"
+    }
+    if s < 86400 {
+        return "${s / 3600} h ${s % 3600 / 60} min"
+    }
+    days: str = "days"
+    if s / 86400 == 1 {
+        days = "day"
+    }
+    return "${s / 86400} ${days} ${s % 86400 / 3600} h"
+}
+
+// plain_number writes 10.000000 as 10, and 0.500000 as 0.5
+pub fn plain_number(s: str): str {
+    if !s.contains(".") {
+        return s
+    }
+    out: str = s
+    while out.ends("0") {
+        out = out.part(0, len(out) - 1)
+    }
+    if out.ends(".") {
+        out = out.part(0, len(out) - 1)
+    }
+    return out
+}
+
+fn pairs(conn: db, sql: str): {str: str} {
+    out: {str: str} = {}
+    conn.query(sql).walk(row) {
+        out[text(row["Variable_name"]).lower()] = text(row["Value"])
+    }
+    return out
+}
+
+fn get(m: {str: str}, k: str): str {
+    if has(m, k.lower()) {
+        return m[k.lower()]
+    }
+    return ""
+}
+
+fn whole(s: str): int {
+    n: int = 0
+    err: error = nil
+    try err {
+        n = convert(s.trim())
+    }
+    return n
+}
+
+fn text(v: json): str {
+    if v.kind() == "null" {
+        return ""
+    }
+    if v.kind() == "string" {
+        s: str = convert(v)
+        return s
+    }
+    return "${v}"
+}

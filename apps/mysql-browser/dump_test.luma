@@ -1,0 +1,141 @@
+// Tests of dump.luma: they need a server (MYSQL_TEST, as data_test.luma).
+import "mysql"
+import "seed"
+import "data"
+
+lock TMP: str = "dump-test-tmp"
+
+fn open(): db {
+    address: str = env.get("MYSQL_TEST")
+    assert address != "", "set MYSQL_TEST to user:password@host:port/"
+    conn: db = db.open(mysql.connect(address))
+    seed.seed(conn)
+    conn.exec("DROP DATABASE IF EXISTS luma_copy")
+    conn.exec("CREATE DATABASE luma_copy CHARACTER SET utf8mb4")
+    if folder(TMP).exists() {
+        folder(TMP).clear()
+    } else {
+        folder(TMP).make()
+    }
+    return conn
+}
+
+fn done(conn: db) {
+    conn.exec("DROP DATABASE IF EXISTS luma_copy")
+    conn.close()
+    folder(TMP).clear()
+    folder(TMP).delete()
+}
+
+// sums gives each table's checksum, by name
+fn sums(conn: db, dbname: str): str {
+    out: [str] = []
+    data.tables(conn, dbname).filter(fn(t) => t.kind == "table").walk(t) {
+        row: json = conn.query("CHECKSUM TABLE ${data.whole(dbname, t.name)}")[0]
+        out[] = "${t.name}=${row["Checksum"]}"
+    }
+    return out.join(" ")
+}
+
+fn test_export_and_import() {
+    conn: db = open()
+    conn.exec("UPDATE luma_shop.customers SET notes = 'it''s \\\\ a\r\nb' WHERE id = 2")   // quotes, \, a line break
+    path: str = "${TMP}/shop.sql"
+    e: exporter = export(conn, "luma_shop", "", path, "test")
+    steps: int = 0
+    while !e.step(conn) {
+        steps = steps + 1
+    }
+    assert e.rows == 2576 && steps > 10
+    text: str = file(path).read()
+    assert text.contains("DROP TABLE IF EXISTS `log`;") && text.contains("VIEW `sales` AS")
+    assert !text.contains("DEFINER=") && !text.contains("`luma_shop`.")
+    assert text.contains("'it\\'s \\\\ a\\r\\nb'")
+    assert text.contains("X'00504E470D0A'")                                  // the photo's bytes
+    i: importer = read_in(conn, "luma_copy", path)
+    while !i.step(conn) {
+    }
+    assert sums(conn, "luma_shop") == sums(conn, "luma_copy")
+    v: json = conn.query("SELECT COUNT(*) AS n FROM luma_copy.sales")[0]
+    assert data.full(v["n"]) == "60"
+    two: json = conn.query("SELECT notes FROM luma_copy.customers WHERE id = 2")[0]
+    assert data.full(two["notes"]) == "it's \\ a\r\nb"
+    done(conn)
+}
+
+fn test_one_table() {
+    conn: db = open()
+    path: str = "${TMP}/log.sql"
+    e: exporter = export(conn, "luma_shop", "log", path, "test")
+    while !e.step(conn) {
+    }
+    assert e.rows == 2500 && len(e.items) == 1
+    err: error = nil
+    try err {
+        export(conn, "luma_shop", "log", path, "test")
+    }
+    assert err != nil && err.message.contains("is there already")
+    done(conn)
+}
+
+fn test_mysqldump_files() {
+    conn: db = open()
+    path: str = "${TMP}/theirs.sql"
+    file(path).write([
+        "-- MySQL dump 10.13  Distrib 8.4.0",
+        "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;",
+        "/*!50503 SET NAMES utf8mb4 */;",
+        "DROP TABLE IF EXISTS `notes`;",
+        "/* a comment",
+        "   of lines; with a semicolon */",
+        "CREATE TABLE `notes` (",
+        "  `id` int NOT NULL,",
+        "  `body` text, -- what it says; really",
+        "  PRIMARY KEY (`id`)",
+        ") ENGINE=InnoDB;",
+        "# another comment",
+        "LOCK TABLES `notes` WRITE;",
+        "INSERT INTO `notes` VALUES (1,'semi; colon'),(2,'it\\'s'),(3,'two",
+        "lines'),(4,'a -- not a comment'),(5,'\"double\"');",
+        "UNLOCK TABLES;",
+        "DELIMITER ;;",
+        "CREATE TRIGGER `notes_up` BEFORE UPDATE ON `notes` FOR EACH ROW BEGIN",
+        "  SET NEW.body = CONCAT(NEW.body, '!');",
+        "END ;;",
+        "DELIMITER ;",
+        "UPDATE notes SET body = 'x' WHERE id = 5; SELECT 1;",
+    ])
+    i: importer = read_in(conn, "luma_copy", path)
+    while !i.step(conn) {
+    }
+    rows: json = conn.query("SELECT body FROM luma_copy.notes ORDER BY id")
+    assert data.full(rows[0]["body"]) == "semi; colon"
+    assert data.full(rows[1]["body"]) == "it's"
+    assert data.full(rows[2]["body"]) == "two\nlines"
+    assert data.full(rows[3]["body"]) == "a -- not a comment"
+    assert data.full(rows[4]["body"]) == "x!"                                // the trigger ran
+    assert i.statements == 10
+    done(conn)
+}
+
+fn test_import_error_says_the_line() {
+    conn: db = open()
+    path: str = "${TMP}/bad.sql"
+    file(path).write(["CREATE TABLE t (id INT);", "", "INSERT INTO t VALUES (1);", "INSERT INTO nope", "  VALUES (2);", "INSERT INTO t VALUES (3);"])
+    i: importer = read_in(conn, "luma_copy", path)
+    err: error = nil
+    try err {
+        while !i.step(conn) {
+        }
+    }
+    assert err != nil && err.message.starts("line 4: ") && err.message.contains("1146")
+    assert data.full(conn.query("SELECT COUNT(*) AS n FROM luma_copy.t")[0]["n"]) == "1"
+    done(conn)
+}
+
+fn test_portable_views() {
+    mysql8: str = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `sales` AS select `c`.`name` from `shop`.`customers` `c`"
+    assert portable(mysql8, "shop") == "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `sales` AS select `c`.`name` from `customers` `c`"
+    maria: str = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `shop`.`sales` AS select 1"
+    assert portable(maria, "shop") == "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `sales` AS select 1"
+}

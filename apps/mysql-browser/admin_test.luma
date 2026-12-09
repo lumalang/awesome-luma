@@ -1,0 +1,109 @@
+// Tests of admin.luma: they need a server (MYSQL_TEST, as data_test.luma),
+// as a user that may make users.
+import "mysql"
+import "data"
+
+fn open(): db {
+    address: str = env.get("MYSQL_TEST")
+    assert address != "", "set MYSQL_TEST to user:password@host:port/"
+    conn: db = db.open(mysql.connect(address))
+    conn.exec("DROP USER IF EXISTS 'luma_test'@'%'")
+    conn.exec("CREATE DATABASE IF NOT EXISTS luma_rights")
+    return conn
+}
+
+fn find(conn: db, user: str): ?account {
+    found: ?account = nil
+    accounts(conn).walk(a) {
+        if a.user == user {
+            found = a
+        }
+    }
+    return found
+}
+
+fn test_status() {
+    conn: db = open()
+    s: [fact] = status(conn)
+    names: [str] = s.map(fn(f) => f.name)
+    assert names.join(",") == "Server,Running for,Connections,Queries running,Queries,Slow queries,Failed logins,Data,Memory for data,Network"
+    assert s[2].value.contains(" of ") && s[0].value != ""
+    conn.close()
+}
+
+fn test_processes() {
+    conn: db = open()
+    other: db = db.open(mysql.connect(env.get("MYSQL_TEST")))
+    sleeping: [session] = processes(conn, true)
+    assert sleeping.filter(fn(p) => p.mine).map(fn(p) => p.info)[0].contains("PROCESSLIST")
+    assert len(sleeping.filter(fn(p) => p.command == "Sleep")) >= 1     // the other one
+    awake: [session] = processes(conn, false)
+    assert len(awake.filter(fn(p) => p.command == "Sleep")) == 0
+    them: int = 0
+    sleeping.walk(p) {
+        if !p.mine && p.command == "Sleep" && p.user == "root" {
+            them = p.id
+        }
+    }
+    assert data.apply(conn, end_connection(them)) == 0
+    err: error = nil
+    try err {
+        other.query("SELECT 1")
+    }
+    assert err != nil                                                    // ended
+    assert stop_query(12).shown == "KILL QUERY 12"
+    conn.close()
+}
+
+fn test_users_and_rights() {
+    conn: db = open()
+    c: data.change = create_user("luma_test", "%", "s3cret'pw")
+    assert c.shown == "CREATE USER 'luma_test'@'%'\nIDENTIFIED BY '•••'"
+    assert !c.shown.contains("s3cret") && c.sql.contains("'s3cret''pw'")
+    data.apply(conn, c)
+    found: ?account = find(conn, "luma_test")
+    assert found != nil
+    a: account = found ?? account {}
+    assert !a.system
+    data.apply(conn, grant(a, "read", "luma_rights"))
+    g: [str] = grants(conn, a)
+    assert g.join("\n").contains("GRANT SELECT ON `luma_rights`.* TO")
+    data.apply(conn, grant(a, "change", "luma_rights"))
+    assert grants(conn, a).join("\n").contains("SELECT, INSERT, UPDATE, DELETE ON `luma_rights`.*")
+    // the new user logs in with the password, and may read
+    address: str = env.get("MYSQL_TEST")
+    at: int = address.index("@")
+    theirs: db = db.open(mysql.connect("luma_test:s3cret'pw${address.part(at, len(address))}"))
+    theirs.query("SELECT 1")
+    theirs.close()
+    data.apply(conn, set_password(a, "other"))
+    data.apply(conn, revoke(a, "luma_rights"))
+    assert !grants(conn, a).join("\n").contains("luma_rights")
+    data.apply(conn, drop_user(a))
+    assert find(conn, "luma_test") == nil
+    system: [account] = accounts(conn).filter(fn(x) => x.system)
+    assert len(system) >= 1 && accounts(conn)[len(accounts(conn)) - 1].system
+    conn.close()
+}
+
+fn test_databases() {
+    conn: db = open()
+    conn.exec("DROP DATABASE IF EXISTS luma_new")
+    data.apply(conn, create_database("luma_new"))
+    conn.exec("CREATE TABLE luma_new.a (id INT)")
+    conn.exec("CREATE TABLE luma_new.b (id INT)")
+    assert drop_database("luma_new").shown == "DROP DATABASE `luma_new`"
+    data.apply(conn, drop_database("luma_new"))                         // 2 tables "changed": no limit here
+    assert data.databases(conn).filter(fn(b) => b.name == "luma_new").map(fn(b) => b.name).join("") == ""
+    conn.exec("DROP DATABASE luma_rights")
+    conn.close()
+}
+
+fn test_words() {
+    assert span(45) == "45 s" && span(720) == "12 min" && span(18600) == "5 h 10 min"
+    assert span(86400 + 3600 * 4) == "1 day 4 h" && span(86400 * 3) == "3 days 0 h"
+    assert plain_number("10.000000") == "10" && plain_number("0.500000") == "0.5" && plain_number("12") == "12"
+    assert rights("read") == "SELECT" && rights("all") == "ALL PRIVILEGES"
+    a: account = account { user: "o'k", host: "%" }
+    assert a.name() == "'o''k'@'%'"
+}

@@ -1,0 +1,52 @@
+// Tests of chat.luma: a room on a free port, and links to it.
+
+fn test_clean() {
+    assert clean("  hi\tthere\e[31m\0  ", 100) == "hi there[31m"
+    assert clean("abcdef", 3) == "abc"
+    assert clean("õun 中文 😀", 100) == "õun 中文 😀"
+}
+
+fn test_take() {
+    r: room = host(0)
+    l: link = join("127.0.0.1", r.port, "Ann")
+    wait(0.2)
+    l.events = []
+    l.people = []
+    defer r.close()
+    defer l.close()
+    take(l, "NAME Ann 2")
+    take(l, "WHO Bo\tAnn 2")
+    take(l, "JOIN Cy")
+    take(l, "MSG 14:05\tBo\thello, all")
+    take(l, "LEAVE Bo")
+    take(l, "nonsense")
+    assert l.name == "Ann 2"
+    assert l.people.join(",") == "Ann 2,Cy"
+    assert len(l.events) == 3
+    m: event = l.events[1]
+    assert m.kind == "msg" && m.time == "14:05" && m.name == "Bo" && m.text == "hello, all"
+}
+
+fn test_a_room() {
+    r: room = host(0)
+    ann: link = join("127.0.0.1", r.port, "Ann")
+    wait(0.2)
+    ann.say("tere, õun 中文")
+    bo: link = join("127.0.0.1", r.port, "Ann") // the same name
+    wait(0.2)
+    assert bo.name == "Ann 2"
+    assert r.who().join(",") == "Ann,Ann 2"
+    assert ann.people.join(",") == "Ann,Ann 2"
+    assert len(bo.events) >= 1 && bo.events[0].text == "tere, õun 中文" // what was said before
+    bo.say("hi\tthere")
+    wait(0.2)
+    last: event = ann.events[len(ann.events) - 1]
+    assert last.name == "Ann 2" && last.text == "hi there"
+    bo.close()
+    wait(0.2)
+    assert r.who().join(",") == "Ann" && ann.people.join(",") == "Ann"
+    assert ann.events[len(ann.events) - 1].kind == "leave"
+    r.close()
+    wait(0.2)
+    assert !ann.open && ann.events[len(ann.events) - 1].text == "the room closed"
+}

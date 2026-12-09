@@ -1,0 +1,191 @@
+// data: what the browser shows of a database, without the screen: its
+// tables and views, a table's rows and schema, and the result of any SQL,
+// each value made into text that fits a cell.
+
+// An item: a table or a view.
+pub obj item {
+    name: str = ""
+    kind: str = "table" // or "view"
+    rows: int = 0
+    sql: str = ""       // the CREATE statement
+}
+
+// A result: the rows of a query, as text under a header; or, for a
+// statement that changes something, how many rows it changed.
+pub obj result {
+    header: [str] = []
+    rows: [[str]] = []
+    changed: int = -1 // -1: it was a query
+}
+
+// tables gives the tables and views, sorted by name, with how many rows
+// each has
+pub fn tables(conn: db): [item] {
+    out: [item] = []
+    found: json = conn.query("SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    found.walk(row) {
+        it: item = item { name: convert(row["name"]), kind: convert(row["type"]), sql: text(row["sql"]) }
+        it.rows = count(conn, it.name)
+        out[] = it
+    }
+    return out
+}
+
+// count gives how many rows a table or view has (-1 if it can't be read)
+pub fn count(conn: db, name: str): int {
+    err: error = nil
+    n: int = -1
+    try err {
+        n = convert(conn.query("SELECT count(*) AS n FROM ${quote(name)}")[0]["n"])
+    }
+    return n
+}
+
+// quote writes a name for SQL: "order" for order, "a""b" for a"b
+pub fn quote(name: str): str {
+    return "\"${name.replace("\"", "\"\"")}\""
+}
+
+// browse gives the first limit rows of a table or view
+pub fn browse(conn: db, name: str, limit: int): result {
+    r: result = query(conn, "SELECT * FROM ${quote(name)} LIMIT ${limit}")
+    if len(r.header) == 0 { // no rows: the columns from the schema
+        conn.query("PRAGMA table_info(${quote(name)})").walk(c) {
+            r.header[] = convert(c["name"])
+        }
+    }
+    return r
+}
+
+// columns gives a table's columns: name, type, NOT NULL, key and default
+pub fn columns(conn: db, name: str): result {
+    r: result = result { header: ["Column", "Type", "Null", "Key", "Default"] }
+    conn.query("PRAGMA table_info(${quote(name)})").walk(c) {
+        nulls: str = "yes"
+        if text(c["notnull"]) == "1" {
+            nulls = "no"
+        }
+        key: str = ""
+        if text(c["pk"]) != "0" {
+            key = "primary"
+        }
+        r.rows[] = [text(c["name"]), text(c["type"]), nulls, key, text(c["dflt_value"])]
+    }
+    return r
+}
+
+// ddl gives the SQL that made a table or view, then its indexes and
+// triggers
+pub fn ddl(conn: db, it: item): str {
+    parts: [str] = [it.sql]
+    conn.query("SELECT sql FROM sqlite_master WHERE tbl_name = :t AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, name", {"t": it.name}).walk(row) {
+        parts[] = text(row["sql"])
+    }
+    return "${parts.join(";\n\n")};"
+}
+
+// run runs any SQL: a query gives its rows, other statements how many
+// rows they changed. Errors are the database's (error 15).
+pub fn run(conn: db, sql: str): result {
+    if gives_rows(sql) {
+        return query(conn, sql)
+    }
+    return result { changed: conn.exec(sql) }
+}
+
+// gives_rows: whether SQL is a query: SELECT, WITH, VALUES, PRAGMA,
+// EXPLAIN, or a change with RETURNING
+pub fn gives_rows(sql: str): bool {
+    s: str = sql.trim().lower()
+    starts: [str] = ["select", "with", "values", "pragma", "explain"]
+    yes: bool = false
+    starts.walk(w) {
+        if s.starts(w) {
+            yes = true
+        }
+    }
+    return yes || s.contains("returning")
+}
+
+fn query(conn: db, sql: str): result {
+    r: result = result {}
+    rows: json = conn.query(sql)
+    rows.walk(row) {
+        if len(r.rows) == 0 && len(r.header) == 0 { // the first row names the columns
+            row.walk(name, v) {
+                r.header[] = name
+            }
+        }
+        cells: [str] = []
+        row.walk(name, v) {
+            cells[] = cell(v, 40)
+        }
+        r.rows[] = cells
+    }
+    return r
+}
+
+// cell gives a value as text for a cell of at most width columns: NULL,
+// BLOB and its size for bytes that aren't text, line breaks as ↵, and
+// what is too long cut with …
+pub fn cell(v: json, width: int): str {
+    kind: str = v.kind()
+    if kind == "null" {
+        return "NULL"
+    }
+    if kind != "string" {
+        return "${v}"
+    }
+    s: str = convert(v)
+    if binary(s) {
+        b: [byte] = convert(s)
+        return "BLOB (${len(b)} bytes)"
+    }
+    s = s.replace("\r\n", "↵").replace("\n", "↵").replace("\t", " ")
+    if s.width() <= width {
+        return s
+    }
+    out: [str] = []
+    used: int = 0
+    s.chars().walk(ch) {
+        if used + ch.width() > width - 1 {
+            stop
+        }
+        out[] = ch
+        used = used + ch.width()
+    }
+    return "${out.join("")}…"
+}
+
+// binary: whether text is bytes rather than UTF-8 text: a 0 byte, a
+// control character, or a byte that UTF-8 can't have there
+fn binary(s: str): bool {
+    found: bool = false
+    s.chars().walk(k, ch) {
+        if k >= 1000 {
+            stop
+        }
+        if ch == "\0" || (ch.category() == "Cc" && ch != "\n" && ch != "\r" && ch != "\t") {
+            found = true
+            stop
+        }
+        b: [byte] = convert(ch)
+        if len(b) == 1 && b[0] >= 128 {
+            found = true
+            stop
+        }
+    }
+    return found
+}
+
+// text gives a value's text: "" for NULL
+fn text(v: json): str {
+    if v.kind() == "null" {
+        return ""
+    }
+    if v.kind() == "string" {
+        s: str = convert(v)
+        return s
+    }
+    return "${v}"
+}

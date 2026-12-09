@@ -1,0 +1,543 @@
+// data: what the browser shows of a MySQL or MariaDB server, without the
+// screen: its databases, their tables and views, a page of a table's rows,
+// its structure, and the result of any SQL, each value made into text
+// that fits a cell.
+
+// A database on the server, with how many tables it has and their size.
+pub obj base {
+    name: str = ""
+    tables: int = 0
+    bytes: int = 0
+    system: bool = false // the server's own: mysql, sys, information_schema, performance_schema
+}
+
+// A table or a view.
+pub obj item {
+    name: str = ""
+    kind: str = "table" // or "view"
+    rows: int = 0       // as the server guesses it (InnoDB's is an estimate)
+    bytes: int = 0      // data and indexes
+    engine: str = ""
+}
+
+// A result: rows as text under a header; or, for a statement that changes
+// something, how many rows it changed.
+pub obj result {
+    header: [str] = []
+    rows: [[str]] = []
+    changed: int = -1 // -1: it gave rows
+    found: [json] = [] // a page's rows as the server gave them
+}
+
+// A page of a table's rows: which part, sorted how, searched for what.
+pub obj page {
+    offset: int = 0
+    size: int = 100
+    sort: str = ""     // a column, "" for the table's own order
+    down: bool = false // sorted from the largest
+    search: str = ""   // text that a row has in any column
+}
+
+lock SYSTEM: str = ",information_schema,mysql,performance_schema,sys,"
+
+// databases gives the databases, the server's own last, each with its
+// tables and their size
+pub fn databases(conn: db): [base] {
+    sizes: {str: base} = {}
+    conn.query("SELECT TABLE_SCHEMA AS s, COUNT(*) AS n, COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS b FROM information_schema.TABLES GROUP BY TABLE_SCHEMA").walk(row) {
+        name: str = text(row["s"])
+        sizes[name] = base { name: name, tables: number(row["n"]), bytes: number(row["b"]) }
+    }
+    mine: [base] = []
+    theirs: [base] = []
+    conn.query("SHOW DATABASES").walk(row) {
+        name: str = ""
+        row.walk(k, v) {
+            name = text(v)
+        }
+        b: base = base { name: name }
+        if has(sizes, name) {
+            b = sizes[name]
+        }
+        b.system = SYSTEM.contains(",${name},")
+        if b.system {
+            theirs[] = b
+        } else {
+            mine[] = b
+        }
+    }
+    theirs.walk(b) {
+        mine[] = b
+    }
+    return mine
+}
+
+// tables gives a database's tables and views, by name
+pub fn tables(conn: db, dbname: str): [item] {
+    out: [item] = []
+    conn.query("SELECT TABLE_NAME AS name, TABLE_TYPE AS kind, COALESCE(TABLE_ROWS, 0) AS n, COALESCE(DATA_LENGTH + INDEX_LENGTH, 0) AS b, COALESCE(ENGINE, '') AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA = :s ORDER BY TABLE_NAME", {"s": dbname}).walk(row) {
+        kind: str = "table"
+        if text(row["kind"]) == "VIEW" {
+            kind = "view"
+        }
+        out[] = item { name: text(row["name"]), kind: kind, rows: number(row["n"]), bytes: number(row["b"]), engine: text(row["engine"]) }
+    }
+    return out
+}
+
+// quote writes a name for MySQL: `order` for order, `a``b` for a`b
+pub fn quote(name: str): str {
+    return "`${name.replace("`", "``")}`"
+}
+
+// whole gives a table's name with its database's: `shop`.`orders`
+pub fn whole(dbname: str, table: str): str {
+    return "${quote(dbname)}.${quote(table)}"
+}
+
+// names gives a table's columns, in their order
+pub fn names(conn: db, dbname: str, table: str): [str] {
+    out: [str] = []
+    conn.query("SELECT COLUMN_NAME AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = :s AND TABLE_NAME = :t ORDER BY ORDINAL_POSITION", {"s": dbname, "t": table}).walk(row) {
+        out[] = text(row["c"])
+    }
+    return out
+}
+
+// fetch gives a page of a table's rows, and how many rows there are with
+// the search (all of them without one). The rows are kept as the server
+// gave them too (result.found), to change them by.
+pub fn fetch(conn: db, dbname: str, table: str, cols: [str], p: page): (result, int) {
+    where: str = ""
+    values: {str: json} = {}
+    if p.search != "" {
+        parts: [str] = cols.map(fn(c) => "CAST(${quote(c)} AS CHAR) LIKE :q")
+        where = " WHERE ${parts.join(" OR ")}"
+        values["q"] = "%${p.search}%"
+    }
+    order: str = ""
+    if p.sort != "" {
+        order = " ORDER BY ${quote(p.sort)}"
+        if p.down {
+            order = "${order} DESC"
+        }
+    }
+    total: int = number(conn.query("SELECT COUNT(*) AS n FROM ${whole(dbname, table)}${where}", values)[0]["n"])
+    r: result = result { header: cols }
+    conn.query("SELECT * FROM ${whole(dbname, table)}${where}${order} LIMIT ${p.size} OFFSET ${p.offset}", values).walk(row) {
+        cells: [str] = []
+        row.walk(name, v) {
+            cells[] = cell(v, 40)
+        }
+        r.rows[] = cells
+        r.found[] = row
+    }
+    return r, total
+}
+
+// record gives a row in full, a column a line: name and value
+pub fn record(row: json): [[str]] {
+    out: [[str]] = []
+    row.walk(name, v) {
+        out[] = [name, full(v)]
+    }
+    return out
+}
+
+// A column, as the form needs it.
+pub obj column {
+    name: str = ""
+    kind: str = ""        // its type, as MySQL writes it: int, varchar(60), decimal(8,2), ...
+    nulls: bool = false   // can be NULL
+    key: bool = false     // a part of the primary key
+    dflt: str = ""        // the default, as MySQL writes it ("" with none)
+    has_default: bool = false // left out of an INSERT, it gets one (its default, NULL, or the next number)
+    auto: bool = false    // auto_increment: the next number
+    made: bool = false    // generated from other columns: never written
+    bytes: bool = false   // binary or blob: bytes, not text
+
+    // describe gives what it gets when left out of an INSERT
+    fn describe(): str {
+        if self.auto {
+            return "the next number"
+        }
+        if self.dflt != "" {
+            return self.dflt
+        }
+        return "NULL"
+    }
+}
+
+// fields gives a table's columns, in their order
+pub fn fields(conn: db, dbname: str, table: str): [column] {
+    out: [column] = []
+    conn.query("SELECT COLUMN_NAME AS c, COLUMN_TYPE AS t, IS_NULLABLE AS n, COLUMN_KEY AS k, COLUMN_DEFAULT AS d, EXTRA AS e, DATA_TYPE AS dt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = :s AND TABLE_NAME = :t ORDER BY ORDINAL_POSITION", {"s": dbname, "t": table}).walk(row) {
+        extra: str = text(row["e"]).lower()
+        dt: str = text(row["dt"]).lower()
+        c: column = column { name: text(row["c"]), kind: text(row["t"]), nulls: text(row["n"]) == "YES", key: text(row["k"]) == "PRI" }
+        if row["d"].kind() != "null" && text(row["d"]) != "NULL" { // MariaDB writes a NULL default as NULL
+            c.dflt = text(row["d"])
+        }
+        c.auto = extra.contains("auto_increment")
+        c.made = extra.contains("virtual generated") || extra.contains("stored generated") || extra.contains("persistent")
+        c.bytes = dt.contains("blob") || dt == "binary" || dt == "varbinary"
+        c.has_default = c.dflt != "" || c.nulls || c.auto || c.made
+        out[] = c
+    }
+    return out
+}
+
+// primary gives the columns of the primary key ([] without one)
+pub fn primary(cols: [column]): [str] {
+    return cols.filter(fn(c) => c.key).map(fn(c) => c.name)
+}
+
+// A change to a table: SQL with its values apart, as it is sent, and the
+// same with the values written in, as people read it.
+pub obj change {
+    sql: str = ""
+    values: {str: json} = {}
+    shown: str = ""
+    rows: int = 1 // how many rows it is meant to change, at most
+}
+
+// update changes the columns named in a row, found by its primary key
+pub fn update(dbname: str, table: str, keys: [str], row: json, named: [str], values: [json]): change {
+    c: change = change {}
+    sets: [str] = []
+    seen: [str] = []
+    named.walk(k, name) {
+        c.values["v${k + 1}"] = values[k]
+        sets[] = "${quote(name)} = :v${k + 1}"
+        seen[] = "${quote(name)} = ${literal(values[k])}"
+    }
+    where: str = ""
+    told: str = ""
+    where, told = by_key(c, keys, [row])
+    c.sql = "UPDATE ${whole(dbname, table)} SET ${sets.join(", ")} WHERE ${where} LIMIT 1"
+    c.shown = "UPDATE ${whole(dbname, table)}\nSET ${seen.join(",\n    ")}\nWHERE ${told}\nLIMIT 1"
+    return c
+}
+
+// insert adds a row with the columns named; the others get their default
+pub fn insert(dbname: str, table: str, named: [str], values: [json]): change {
+    c: change = change {}
+    marks: [str] = []
+    seen: [str] = []
+    named.walk(k, name) {
+        c.values["v${k + 1}"] = values[k]
+        marks[] = ":v${k + 1}"
+        seen[] = literal(values[k])
+    }
+    cols: str = named.map(fn(n) => quote(n)).join(", ")
+    c.sql = "INSERT INTO ${whole(dbname, table)} (${cols}) VALUES (${marks.join(", ")})"
+    c.shown = "INSERT INTO ${whole(dbname, table)}\n(${cols})\nVALUES (${seen.join(", ")})"
+    return c
+}
+
+// delete takes rows away, found by their primary key
+pub fn delete(dbname: str, table: str, keys: [str], rows: [json]): change {
+    c: change = change { rows: len(rows) }
+    where: str = ""
+    told: str = ""
+    where, told = by_key(c, keys, rows)
+    c.sql = "DELETE FROM ${whole(dbname, table)} WHERE ${where} LIMIT ${len(rows)}"
+    c.shown = "DELETE FROM ${whole(dbname, table)}\nWHERE ${told}\nLIMIT ${len(rows)}"
+    return c
+}
+
+// by_key gives the WHERE that finds rows by their key: id = 7, id IN (7,
+// 9), or (a = 1 AND b = 2) OR ...; as sent and as read. The values go into
+// c, as k1, k2, ...
+fn by_key(c: change, keys: [str], rows: [json]): (str, str) {
+    n: int = 0
+    if len(keys) == 1 {
+        marks: [str] = []
+        seen: [str] = []
+        rows.walk(row) {
+            n = n + 1
+            c.values["k${n}"] = row[keys[0]]
+            marks[] = ":k${n}"
+            seen[] = literal(row[keys[0]])
+        }
+        if len(rows) == 1 {
+            return "${quote(keys[0])} = ${marks[0]}", "${quote(keys[0])} = ${seen[0]}"
+        }
+        return "${quote(keys[0])} IN (${marks.join(", ")})", "${quote(keys[0])} IN (${seen.join(", ")})"
+    }
+    sent: [str] = []
+    read: [str] = []
+    rows.walk(row) {
+        a: [str] = []
+        b: [str] = []
+        keys.walk(key) {
+            n = n + 1
+            c.values["k${n}"] = row[key]
+            a[] = "${quote(key)} = :k${n}"
+            b[] = "${quote(key)} = ${literal(row[key])}"
+        }
+        sent[] = "(${a.join(" AND ")})"
+        read[] = "(${b.join(" AND ")})"
+    }
+    return sent.join(" OR "), read.join("\n   OR ")
+}
+
+// apply makes a change: how many rows it changed. More than it is meant
+// to is undone, and an error.
+pub fn apply(conn: db, c: change): int {
+    conn.begin()
+    n: int = 0
+    err: error = nil
+    try err {
+        n = conn.exec(c.sql, c.values)
+        if n > c.rows {
+            db.fail("mysql: ${n} rows would change, not ${c.rows}: nothing is changed")
+        }
+    }
+    if err != nil {
+        conn.rollback()
+        throw err
+    }
+    conn.commit()
+    return n
+}
+
+// literal writes a value as SQL does: NULL, 12, 'it''s', X'00FF'
+pub fn literal(v: json): str {
+    kind: str = v.kind()
+    if kind == "null" {
+        return "NULL"
+    }
+    if kind != "string" {
+        return "${v}"
+    }
+    s: str = convert(v)
+    if binary(s) {
+        b: [byte] = convert(s)
+        digits: [str] = "0123456789ABCDEF".chars()
+        out: [str] = []
+        b.walk(x) {
+            n: int = convert(x)
+            out[] = "${digits[n / 16]}${digits[n % 16]}"
+        }
+        return "X'${out.join("")}'"
+    }
+    return "'${s.replace("\\", "\\\\").replace("'", "''")}'"
+}
+
+// columns gives a table's columns: name, type, NULL, key, default, extra
+pub fn columns(conn: db, dbname: str, table: str): result {
+    r: result = result { header: ["Column", "Type", "Null", "Key", "Default", "Extra"] }
+    conn.query("SELECT COLUMN_NAME AS c, COLUMN_TYPE AS t, IS_NULLABLE AS n, COLUMN_KEY AS k, COLUMN_DEFAULT AS d, EXTRA AS e FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = :s AND TABLE_NAME = :t ORDER BY ORDINAL_POSITION", {"s": dbname, "t": table}).walk(row) {
+        key: str = text(row["k"])
+        if key == "PRI" {
+            key = "primary"
+        } else if key == "UNI" {
+            key = "unique"
+        } else if key == "MUL" {
+            key = "index"
+        }
+        d: str = "NULL"
+        if row["d"].kind() != "null" {
+            d = text(row["d"])
+        }
+        nulls: str = "no"
+        if text(row["n"]) == "YES" {
+            nulls = "yes"
+        } else if d == "NULL" {
+            d = ""
+        }
+        r.rows[] = [text(row["c"]), text(row["t"]), nulls, key, d, text(row["e"])]
+    }
+    return r
+}
+
+// indexes gives a table's indexes: name, columns, unique
+pub fn indexes(conn: db, dbname: str, table: str): result {
+    r: result = result { header: ["Index", "Columns", "Unique"] }
+    conn.query("SELECT INDEX_NAME AS i, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', ') AS c, MIN(NON_UNIQUE) AS u FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = :s AND TABLE_NAME = :t GROUP BY INDEX_NAME ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME", {"s": dbname, "t": table}).walk(row) {
+        unique: str = "no"
+        if number(row["u"]) == 0 {
+            unique = "yes"
+        }
+        r.rows[] = [text(row["i"]), text(row["c"]), unique]
+    }
+    return r
+}
+
+// ddl gives the SQL that makes a table or view
+pub fn ddl(conn: db, dbname: str, it: item): str {
+    if it.kind == "view" {
+        row: json = conn.query("SHOW CREATE VIEW ${whole(dbname, it.name)}")[0]
+        return "${text(row["Create View"])};"
+    }
+    row: json = conn.query("SHOW CREATE TABLE ${whole(dbname, it.name)}")[0]
+    return "${text(row["Create Table"])};"
+}
+
+// run runs any SQL: what gives rows gives them, other statements how many
+// rows they changed. Errors are the server's (error 15).
+pub fn run(conn: db, sql: str): result {
+    if gives_rows(sql) {
+        return query(conn, sql)
+    }
+    return result { changed: conn.exec(sql) }
+}
+
+// gives_rows: whether SQL gives rows: SELECT, SHOW, DESCRIBE, EXPLAIN,
+// WITH, VALUES, TABLE, CALL, or a change with RETURNING (MariaDB)
+pub fn gives_rows(sql: str): bool {
+    s: str = sql.trim().lower()
+    yes: bool = false
+    ["select", "show", "describe", "desc ", "explain", "with", "values", "table ", "call", "("].walk(w) {
+        if s.starts(w) {
+            yes = true
+        }
+    }
+    return yes || s.contains(" returning ")
+}
+
+fn query(conn: db, sql: str): result {
+    r: result = result {}
+    rows: json = conn.query(sql)
+    rows.walk(row) {
+        if len(r.header) == 0 { // the first row names the columns
+            row.walk(name, v) {
+                r.header[] = name
+            }
+        }
+        cells: [str] = []
+        row.walk(name, v) {
+            cells[] = cell(v, 40)
+        }
+        r.rows[] = cells
+    }
+    return r
+}
+
+// full gives a value as text, all of it: NULL, BLOB and its size for
+// bytes that aren't text
+pub fn full(v: json): str {
+    kind: str = v.kind()
+    if kind == "null" {
+        return "NULL"
+    }
+    if kind != "string" {
+        return "${v}"
+    }
+    s: str = convert(v)
+    if binary(s) {
+        b: [byte] = convert(s)
+        return "BLOB (${len(b)} bytes)"
+    }
+    return s
+}
+
+// size_text gives bytes as people read them: 0 B, 16 KB, 1.2 MB, 3.4 GB
+pub fn size_text(n: int): str {
+    f: float = convert(n)
+    if n >= 1073741824 {
+        return "${(f / 1073741824.0).decimals(1)} GB"
+    }
+    if n >= 1048576 {
+        return "${(f / 1048576.0).decimals(1)} MB"
+    }
+    if n >= 1024 {
+        return "${n / 1024} KB"
+    }
+    return "${n} B"
+}
+
+// about gives a count as people read it: 980, 12k, 3.4M
+pub fn about(n: int): str {
+    f: float = convert(n)
+    if n >= 1000000 {
+        return "${(f / 1000000.0).decimals(1)}M"
+    }
+    if n >= 10000 {
+        return "${n / 1000}k"
+    }
+    return "${n}"
+}
+
+fn number(v: json): int {
+    if v.kind() == "string" {
+        s: str = convert(v)
+        n: int = 0
+        err: error = nil
+        try err {
+            n = convert(s)
+        }
+        return n
+    }
+    if v.kind() == "number" {
+        n: int = convert(v)
+        return n
+    }
+    return 0
+}
+
+// cell gives a value as text for a cell of at most width columns: NULL,
+// BLOB and its size for bytes that aren't text, line breaks as ↵, and
+// what is too long cut with …
+pub fn cell(v: json, width: int): str {
+    kind: str = v.kind()
+    if kind == "null" {
+        return "NULL"
+    }
+    if kind != "string" {
+        return "${v}"
+    }
+    s: str = convert(v)
+    if binary(s) {
+        b: [byte] = convert(s)
+        return "BLOB (${len(b)} bytes)"
+    }
+    s = s.replace("\r\n", "↵").replace("\n", "↵").replace("\t", " ")
+    if s.width() <= width {
+        return s
+    }
+    out: [str] = []
+    used: int = 0
+    s.chars().walk(ch) {
+        if used + ch.width() > width - 1 {
+            stop
+        }
+        out[] = ch
+        used = used + ch.width()
+    }
+    return "${out.join("")}…"
+}
+
+// binary: whether text is bytes rather than UTF-8 text: a 0 byte, a
+// control character, or a byte that UTF-8 can't have there
+fn binary(s: str): bool {
+    found: bool = false
+    s.chars().walk(k, ch) {
+        if k >= 1000 {
+            stop
+        }
+        if ch == "\0" || (ch.category() == "Cc" && ch != "\n" && ch != "\r" && ch != "\t") {
+            found = true
+            stop
+        }
+        b: [byte] = convert(ch)
+        if len(b) == 1 && b[0] >= 128 {
+            found = true
+            stop
+        }
+    }
+    return found
+}
+
+// text gives a value's text: "" for NULL
+fn text(v: json): str {
+    if v.kind() == "null" {
+        return ""
+    }
+    if v.kind() == "string" {
+        s: str = convert(v)
+        return s
+    }
+    return "${v}"
+}

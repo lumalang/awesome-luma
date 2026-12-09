@@ -1,0 +1,289 @@
+// chat: a chat over TCP, without the screen: the room (the server) and a
+// link to it (a client), and the lines between them.
+//
+// A client sends "HELLO name" once, then "MSG text" for each message. The
+// room answers "NAME name" (the name it got: "Ann 2" if there is an Ann)
+// and "WHO name<tab>name..." (who is there), then sends everyone
+// "JOIN name", "LEAVE name" and "MSG time<tab>name<tab>text"; a newcomer
+// gets the last 50 messages first. Each is one line of UTF-8, ending in
+// \n; names and text have no tabs or control characters (clean).
+
+pub lock PORT: int = 7777
+lock KEEP: int = 50 // messages a newcomer is shown
+
+// An event: something that happened in the room, as a link shows it.
+pub obj event {
+    kind: str = ""    // "msg", "join", "leave", "who", "info" (from the link itself)
+    name: str = ""
+    text: str = ""
+    time: str = ""    // "14:05", when it came
+}
+
+// A member: someone in the room, as the room keeps them.
+obj member {
+    name: str = ""
+    conn: tcp
+}
+
+// A room: the server. host starts one; close ends it.
+pub obj room {
+    members: [member] = []
+    recent: [str] = []        // the last messages, as lines
+    port: int = 0
+    open: bool = true
+    log: bool = false         // print who comes and goes, and what is said
+    listener: tcp.listener
+
+    // who gives the names of those in the room
+    fn who(): [str] {
+        names: [str] = []
+        self.members.walk(m) {
+            names[] = m.name
+        }
+        return names
+    }
+
+    // send sends a line to everyone in the room
+    fn send(line: str) {
+        self.members.walk(m) {
+            err: error = nil
+            try err { // one that has gone is taken out by its own coroutine
+                m.conn.write("${line}\n")
+            }
+        }
+    }
+
+    // close closes the room: no one else can come in, and everyone is let go
+    fn close() {
+        self.open = false
+        self.listener.close()
+        self.members.walk(m) {
+            m.conn.close()
+        }
+    }
+}
+
+// host opens a room on the port (0: one the system chooses, r.port says
+// which), and takes those who come in, in the background
+pub fn host(port: int): room {
+    l: tcp.listener = tcp.listen(port)
+    r: room = room { port: l.port(), listener: l }
+    spawn(welcome, r)
+    return r
+}
+
+// welcome takes each client that connects, until the room stops
+fn welcome(r: room) {
+    while r.open {
+        err: error = nil
+        conn: ?tcp = nil
+        try err {
+            conn = r.listener.accept()
+        }
+        if err != nil || conn == nil {
+            stop // the room was closed
+        }
+        spawn(serve, r, conn)
+    }
+}
+
+// serve is a client's own coroutine: its name, then its messages, until
+// it goes
+fn serve(r: room, conn: tcp) {
+    err: error = nil
+    m: ?member = nil
+    try err {
+        conn.timeout(10)
+        hello: str = conn.line()
+        conn.timeout(0)
+        if !hello.starts("HELLO ") {
+            conn.close()
+            return
+        }
+        name: str = unique(r, clean(hello.part(6, len(hello)), 24))
+        conn.write("NAME ${name}\n")
+        conn.write("WHO ${r.who().join("\t")}\n")
+        r.recent.walk(line) {
+            conn.write("${line}\n")
+        }
+        me: member = member { name: name, conn: conn }
+        r.members[] = me
+        m = me
+        r.send("JOIN ${name}")
+        if r.log {
+            print("${name} came in from ${conn.peer()}")
+        }
+        while r.open {
+            line: str = conn.line()
+            if line.starts("MSG ") {
+                text: str = clean(line.part(4, len(line)), 1000)
+                if text != "" {
+                    said: str = "MSG ${now()}\t${name}\t${text}"
+                    r.recent[] = said
+                    if len(r.recent) > KEEP {
+                        remove(r.recent, 0)
+                    }
+                    r.send(said)
+                    if r.log {
+                        print("${name}: ${text}")
+                    }
+                }
+            }
+        }
+    }
+    if m != nil { // gone: closed, broken off, or the room closed
+        k: int = 0
+        while k < len(r.members) {
+            if r.members[k].name == m.name {
+                remove(r.members, k)
+                stop
+            }
+            k = k + 1
+        }
+        if r.open {
+            r.send("LEAVE ${m.name}")
+            if r.log {
+                print("${m.name} left")
+            }
+        }
+    }
+    conn.close()
+}
+
+// unique gives a name no one in the room has: "Ann", else "Ann 2", ...
+fn unique(r: room, name: str): str {
+    if name == "" {
+        name = "guest"
+    }
+    names: [str] = r.who()
+    if !names.has(name) {
+        return name
+    }
+    n: int = 2
+    while names.has("${name} ${n}") {
+        n = n + 1
+    }
+    return "${name} ${n}"
+}
+
+// clean takes away what can't be in a line (control characters, the
+// spaces at the ends), and cuts the text to at most n characters
+pub fn clean(text: str, n: int): str {
+    out: [str] = []
+    text.chars().walk(c) {
+        if len(out) >= n {
+            stop
+        }
+        if c.category() == "Cc" {
+            if c == "\t" {
+                out[] = " "
+            }
+            skip
+        }
+        out[] = c
+    }
+    return out.join("").trim()
+}
+
+// A link: a client's connection to a room. What comes is put in events,
+// by a coroutine of its own, while the program does other things.
+pub obj link {
+    conn: tcp
+    events: [event] = []
+    people: [str] = []
+    name: str = ""
+    open: bool = true
+
+    // say sends a message to the room
+    fn say(text: str) {
+        text = clean(text, 1000)
+        if text == "" || !self.open {
+            return
+        }
+        err: error = nil
+        try err {
+            self.conn.write("MSG ${text}\n")
+        }
+        if err != nil {
+            self.gone(err.message)
+        }
+    }
+
+    // close leaves the room
+    fn close() {
+        self.open = false
+        self.conn.close()
+    }
+
+    fn gone(why: str) {
+        if self.open {
+            self.open = false
+            self.events[] = event { kind: "info", text: "${why}", time: now() }
+        }
+    }
+}
+
+// join connects to a room, as name; the link fills in as lines come
+pub fn join(server: str, port: int, name: str): link {
+    conn: tcp = tcp.connect(server, port, 5)
+    conn.write("HELLO ${clean(name, 24)}\n")
+    l: link = link { conn: conn, name: name }
+    spawn(listen, l)
+    return l
+}
+
+// listen reads the room's lines into the link, until the connection ends
+fn listen(l: link) {
+    err: error = nil
+    try err {
+        while l.open {
+            take(l, l.conn.line())
+        }
+    }
+    if err != nil && !err.message.contains("closed") {
+        l.gone(err.message)  // reset, or timed out
+    } else {
+        l.gone("the room closed")
+    }
+}
+
+// take puts one line from the room into the link
+pub fn take(l: link, line: str) {
+    space: int = line.index(" ")
+    if space < 0 {
+        return
+    }
+    word: str = line.part(0, space)
+    rest: str = line.part(space + 1, len(line))
+    t: str = now()
+    if word == "NAME" {
+        l.name = rest
+    } else if word == "WHO" {
+        l.people = []
+        rest.split("\t").walk(n) {
+            if n != "" {
+                l.people[] = n
+            }
+        }
+    } else if word == "JOIN" {
+        if !l.people.has(rest) {
+            l.people[] = rest
+        }
+        l.events[] = event { kind: "join", name: rest, time: t }
+    } else if word == "LEAVE" {
+        i: int = l.people.index(rest)
+        if i >= 0 {
+            remove(l.people, i)
+        }
+        l.events[] = event { kind: "leave", name: rest, time: t }
+    } else if word == "MSG" {
+        f: [str] = rest.split("\t")
+        if len(f) >= 3 {
+            l.events[] = event { kind: "msg", time: f[0], name: f[1], text: f[2] }
+        }
+    }
+}
+
+fn now(): str {
+    return datetime.now().format("hh:mm")
+}

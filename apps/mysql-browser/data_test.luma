@@ -1,0 +1,206 @@
+// Tests of data.luma: they need a server. MYSQL_TEST is the address of a
+// user that may make and drop the database luma_shop, e.g.
+//   MYSQL_TEST="root:secret@127.0.0.1:3306/" luma test data_test.luma
+import "mysql"
+import "seed"
+
+fn open(): db {
+    address: str = env.get("MYSQL_TEST")
+    assert address != "", "set MYSQL_TEST to user:password@host:port/"
+    conn: db = db.open(mysql.connect(address))
+    seed.seed(conn)
+    return conn
+}
+
+fn test_databases_and_tables() {
+    conn: db = open()
+    all: [base] = databases(conn)
+    seen: [str] = all.map(fn(b) => b.name)
+    assert seen.has("luma_shop")
+    assert seen.has("mysql")
+    shop: base = all.filter(fn(b) => b.name == "luma_shop")[0]
+    assert shop.tables == 5 && !shop.system
+    assert all[len(all) - 1].system                       // the server's own last
+    found: [item] = tables(conn, "luma_shop")
+    assert found.map(fn(t) => t.name).join(",") == "customers,log,orders,products,sales"
+    assert found[4].kind == "view"
+    assert found[0].engine == "InnoDB"
+    conn.close()
+}
+
+fn test_pages() {
+    conn: db = open()
+    cols: [str] = names(conn, "luma_shop", "log")
+    assert cols.join(",") == "id,level,message"
+    p: page = page { size: 100 }
+    r: result = result {}
+    total: int = 0
+    r, total = fetch(conn, "luma_shop", "log", cols, p)
+    assert total == 2500 && len(r.rows) == 100
+    assert r.rows[0][2] == "event 1"
+    p.offset = 2400
+    r, total = fetch(conn, "luma_shop", "log", cols, p)
+    assert len(r.rows) == 100 && r.rows[99][2] == "event 2500"
+    // sorted and searched
+    s: page = page { size: 10, sort: "id", down: true, search: "error" }
+    r, total = fetch(conn, "luma_shop", "log", cols, s)
+    assert total == 500
+    assert r.rows[0][0] == "2499" && r.rows[0][1] == "error"         // levels[i % 5]: 2499 is the last error
+    conn.close()
+}
+
+fn test_values_as_text() {
+    conn: db = open()
+    cols: [str] = names(conn, "luma_shop", "customers")
+    r: result = result {}
+    total: int = 0
+    r, total = fetch(conn, "luma_shop", "customers", cols, page {})
+    first: json = r.found[0]
+    assert r.rows[3][1] == "Jüri" && r.rows[3][2] == "NULL"
+    assert r.rows[7][1] == "李明"
+    assert r.rows[0][5] == "line one↵line two"
+    pc: [str] = names(conn, "luma_shop", "products")
+    r, total = fetch(conn, "luma_shop", "products", pc, page {})
+    assert r.rows[0][1] == "Apples (õunad)"
+    assert r.rows[0][2] == "1.05"                         // DECIMAL, as it is
+    assert r.rows[0][5] == "BLOB (6 bytes)"
+    one: [[str]] = record(first)
+    assert one[0][0] == "id" && one[0][1] == "1"
+    assert one[5][1] == "line one\nline two"             // all of it
+    conn.close()
+}
+
+fn test_structure() {
+    conn: db = open()
+    c: result = columns(conn, "luma_shop", "customers")
+    assert c.rows[0][0] == "id" && c.rows[0][3] == "primary" && c.rows[0][5] == "auto_increment"
+    assert c.rows[1][2] == "no" && c.rows[2][2] == "yes"
+    assert c.rows[3][3] == "unique"
+    ix: result = indexes(conn, "luma_shop", "products")
+    assert ix.rows[0][0] == "PRIMARY" && ix.rows[0][2] == "yes"
+    assert ix.rows[1][1] == "name" && ix.rows[1][2] == "no"
+    t: str = ddl(conn, "luma_shop", item { name: "orders" })
+    assert t.starts("CREATE TABLE `orders`") && t.contains("FOREIGN KEY")
+    v: str = ddl(conn, "luma_shop", item { name: "sales", kind: "view" })
+    assert v.contains(" VIEW ") && v.contains("`sales` AS")             // MariaDB names the database too
+    conn.close()
+}
+
+fn test_sql() {
+    conn: db = open()
+    conn.exec("USE luma_shop")
+    r: result = run(conn, "SELECT level, COUNT(*) AS n FROM log GROUP BY level ORDER BY level")
+    assert r.header.join(",") == "level,n"
+    assert r.rows[0][0] == "error" && r.rows[0][1] == "500"
+    s: result = run(conn, "SHOW TABLES")
+    assert len(s.rows) == 5
+    ch: result = run(conn, "UPDATE products SET stock = stock + 1 WHERE id <= 2")
+    assert ch.changed == 2
+    err: error = nil
+    try err {
+        run(conn, "SELECT * FROM nope")
+    }
+    assert err != nil && err.message.contains("1146")
+    conn.close()
+}
+
+fn test_words() {
+    assert quote("order") == "`order`"
+    assert quote("a`b") == "`a``b`"
+    assert whole("shop", "orders") == "`shop`.`orders`"
+    assert gives_rows("  show databases")
+    assert gives_rows("DESC orders")
+    assert !gives_rows("update x set y = 1")
+    assert size_text(16384) == "16 KB" && size_text(1572864) == "1.5 MB"
+    assert about(980) == "980" && about(12345) == "12k" && about(3400000) == "3.4M"
+}
+
+fn test_fields() {
+    conn: db = open()
+    f: [column] = fields(conn, "luma_shop", "products")
+    assert f[0].name == "id" && f[0].key && f[0].auto && f[0].has_default
+    assert f[0].describe() == "the next number"
+    assert f[2].name == "price" && !f[2].has_default                // NOT NULL, no default: must be given
+    assert f[3].dflt == "0" && f[3].has_default
+    assert f[4].nulls && f[4].describe() == "NULL"
+    assert f[5].bytes && !f[1].bytes
+    assert primary(f).join(",") == "id"
+    conn.exec("CREATE TABLE luma_shop.pairs (a INT, b INT, total INT AS (a + b), note VARCHAR(10), PRIMARY KEY (a, b))")
+    g: [column] = fields(conn, "luma_shop", "pairs")
+    assert primary(g).join(",") == "a,b"
+    assert g[2].made && !g[3].made
+    assert len(primary(fields(conn, "luma_shop", "sales"))) == 0     // a view: no key
+    conn.close()
+}
+
+fn test_update() {
+    conn: db = open()
+    cols: [str] = names(conn, "luma_shop", "customers")
+    r: result = result {}
+    total: int = 0
+    r, total = fetch(conn, "luma_shop", "customers", cols, page {})
+    row: json = r.found[3]                                           // Jüri, city NULL
+    c: change = update("luma_shop", "customers", ["id"], row, ["name", "city"], ["Jüri's", "Tartu"])
+    assert c.shown == "UPDATE `luma_shop`.`customers`\nSET `name` = 'Jüri''s',\n    `city` = 'Tartu'\nWHERE `id` = 4\nLIMIT 1"
+    assert apply(conn, c) == 1
+    again: json = conn.query("SELECT name, city FROM luma_shop.customers WHERE id = 4")[0]
+    assert full(again["name"]) == "Jüri's" && full(again["city"]) == "Tartu"
+    nothing: json = convert("null")
+    d: change = update("luma_shop", "customers", ["id"], row, ["city"], [nothing])
+    assert d.shown.contains("`city` = NULL")
+    assert apply(conn, d) == 1
+    assert conn.query("SELECT city FROM luma_shop.customers WHERE id = 4")[0]["city"].kind() == "null"
+    conn.close()
+}
+
+fn test_insert_and_delete() {
+    conn: db = open()
+    c: change = insert("luma_shop", "products", ["name", "price"], ["Tea", "2.50"])
+    assert c.shown == "INSERT INTO `luma_shop`.`products`\n(`name`, `price`)\nVALUES ('Tea', '2.50')"
+    assert apply(conn, c) == 1
+    id: int = conn.inserted()
+    assert id == 7
+    tea: json = conn.query("SELECT stock, price FROM luma_shop.products WHERE id = 7")[0]
+    assert full(tea["stock"]) == "0" && full(tea["price"]) == "2.50"   // the default
+    rows: json = conn.query("SELECT id FROM luma_shop.log WHERE id IN (5, 6, 7)")
+    gone: [json] = []
+    rows.walk(x) {
+        gone[] = x
+    }
+    d: change = delete("luma_shop", "log", ["id"], gone)
+    assert d.shown == "DELETE FROM `luma_shop`.`log`\nWHERE `id` IN (5, 6, 7)\nLIMIT 3"
+    assert apply(conn, d) == 3
+    assert full(conn.query("SELECT COUNT(*) AS n FROM luma_shop.log")[0]["n"]) == "2497"
+    // a key of two columns
+    conn.exec("CREATE TABLE luma_shop.pairs (a INT, b INT, note VARCHAR(10), PRIMARY KEY (a, b))")
+    conn.exec("INSERT INTO luma_shop.pairs VALUES (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'z')")
+    two: json = conn.query("SELECT a, b FROM luma_shop.pairs WHERE note <> 'y'")
+    p: [json] = [two[0], two[1]]
+    e: change = delete("luma_shop", "pairs", ["a", "b"], p)
+    assert e.shown.contains("WHERE (`a` = 1 AND `b` = 1)\n   OR (`a` = 2 AND `b` = 1)")
+    assert apply(conn, e) == 2
+    assert full(conn.query("SELECT note FROM luma_shop.pairs")[0]["note"]) == "y"
+    conn.close()
+}
+
+fn test_errors_change_nothing() {
+    conn: db = open()
+    c: change = insert("luma_shop", "products", ["name"], ["No price"])  // price has no default
+    err: error = nil
+    try err {
+        apply(conn, c)
+    }
+    assert err != nil && err.message.contains("price")
+    assert !conn.active()
+    assert full(conn.query("SELECT COUNT(*) AS n FROM luma_shop.products")[0]["n"]) == "6"
+    conn.close()
+}
+
+fn test_literals() {
+    nothing: json = convert("null")
+    assert literal(nothing) == "NULL"
+    assert literal(convert("12")) == "12"
+    assert literal("it's") == "'it''s'"
+    assert literal("a\\b") == "'a\\\\b'"
+    assert literal("\0\e") == "X'001B'"
+}

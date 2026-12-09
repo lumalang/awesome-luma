@@ -1,0 +1,53 @@
+// Tests of pick.luma: paths, and finding databases in a folder made for
+// them.
+import "sqlite"
+
+fn test_paths() {
+    assert up("/home/ann/shop.db") == "/home/ann"
+    assert up("/home") == "/" && up("/") == "/"
+    assert up("C:/Users") == "C:/" && up("C:/") == "C:/"
+    assert root("/") && root("C:/") && !root("/home")
+    assert into("/", "home") == "/home" && into("/home", "ann") == "/home/ann"
+    assert last("/home/ann/shop.db") == "shop.db"
+    assert whole("/home/ann", "shop.db") == "/home/ann/shop.db"
+    assert whole("/home/ann", "./data/x.db") == "/home/ann/data/x.db"
+    assert whole("/home/ann", "/tmp/x.db") == "/tmp/x.db"
+    assert whole("/home/ann", "C:/x.db") == "C:/x.db"
+    assert size_text(1536) == "1.5 KB"
+}
+
+fn test_spots() {
+    d: folder = folder("pick-test-tmp")
+    d.make()
+    defer d.delete() // runs last: defers run from the last one up
+    defer d.clear()
+    d.folder("sub").make()
+    d.folder(".git").make()
+    d.file("notes.txt").write("not a database\n")
+    d.file("fake.db").write("SQLite format 2, but no\n")
+    conn: db = db.open(sqlite.connect("pick-test-tmp/real.sqlite"))
+    conn.exec("CREATE TABLE t (a)")
+    conn.close()
+    conn = db.open(sqlite.connect("pick-test-tmp/.hidden.db"))
+    conn.exec("CREATE TABLE t (a)")
+    conn.close()
+    found: [str] = []
+    spots("pick-test-tmp").walk(sp) {
+        found[] = "${sp.name}:${sp.kind}:${sp.size > 0}"
+    }
+    assert found.join(" ") == "sub:folder:false real.sqlite:db:true"
+    assert sqlite_file("pick-test-tmp/real.sqlite") && !sqlite_file("pick-test-tmp/fake.db") && !sqlite_file("pick-test-tmp/none.db")
+}
+
+fn test_db_name() {
+    n: str = ""
+    why: str = ""
+    n, why = db_name(" notes ")
+    assert n == "notes.db" && why == ""
+    n, why = db_name("shop.sqlite")
+    assert n == "shop.sqlite"
+    n, why = db_name("a/b.db")
+    assert why.starts("just a name")
+    n, why = db_name("  ")
+    assert why == "no name"
+}

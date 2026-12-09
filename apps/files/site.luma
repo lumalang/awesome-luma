@@ -1,0 +1,723 @@
+// site: where a panel's files are: this computer, or a server over SFTP
+// or FTP. The panels, the viewer, the editor and the jobs ask a site, so
+// all of them work the same on both.
+import "ssh"
+import "sftp"
+import "ftp"
+import "files"
+
+pub obj site {
+    kind: str = "local"        // "local", "sftp" or "ftp"
+    name: str = ""             // "mari@example.com", as the panel shows it ("" here)
+    address: str = ""          // to connect again: "sftp://mari@example.com"
+    scheme: str = "sftp"       // as typed: "sftp", "ftp" or "ftps"
+    user_given: bool = false   // the address had a user in it (mari@...)
+    trust: str = ""            // FTPS: the certificate's key trusted before (sha256//...), or ""
+    user: str = ""
+    host: str = ""
+    port: int = 0
+    home: str = ""             // the folder the server starts in
+    conn: ?ssh.conn = nil
+    sc: ?sftp.client = nil
+    fc: ?ftp.client = nil
+
+    fn local(): bool {
+        return self.kind == "local"
+    }
+
+    // named sets the user, and the name and address that have it in them
+    fn named(user: str) {
+        self.user = user
+        self.name = "${user}@${self.host}"
+        if (self.scheme == "sftp" && self.port != 22) || (self.scheme == "ftp" && self.port != 21) || (self.scheme == "ftps" && self.port != 990) {
+            self.name = "${self.name}:${self.port}"
+        }
+        self.address = "${self.scheme}://${self.name}"
+    }
+
+    // list gives a folder's entries: folders, then files (sorted by the
+    // panel), names with "." first only when hidden
+    fn list(path: str, hidden: bool): [files.entry] {
+        if self.local() {
+            return files.list(path, hidden)
+        }
+        out: [files.entry] = []
+        found: [files.entry] = []
+        s: ?sftp.client = self.sc
+        f: ?ftp.client = self.fc
+        if s != nil {
+            s.list(path).walk(e) {
+                found[] = self.entry_of(e.name, e.path, e.kind, e.size, e.modified)
+            }
+        } else if f != nil {
+            f.list(path).walk(e) {
+                found[] = self.entry_of(e.name, e.path, e.kind, e.size, e.modified)
+            }
+        }
+        found.walk(e) {
+            if hidden || !e.name.starts(".") {
+                out[] = e
+            }
+        }
+        return out
+    }
+
+    // entry_of makes a panel's entry; a link counts as what it points to
+    fn entry_of(name: str, path: str, kind: str, size: int, when: datetime): files.entry {
+        e: files.entry = files.entry { name: name, path: path, folder: kind == "folder", size: size, when: when.format("YYYY-MM-DD hh:mm") }
+        if kind == "link" {
+            err: error = nil
+            try err {
+                e.folder = self.is_folder(path)
+            }
+        }
+        if e.folder {
+            e.size = 0
+            e.when = ""
+        }
+        return e
+    }
+
+    // info gives the entry at path
+    fn info(path: str): files.entry {
+        name: str = files.last(path)
+        if self.local() {
+            if folder(path).exists() {
+                return files.entry { name: name, path: path, folder: true }
+            }
+            f: file = file(path)
+            return files.entry { name: name, path: path, size: f.size(), when: f.modified().format("YYYY-MM-DD hh:mm") }
+        }
+        s: ?sftp.client = self.sc
+        if s != nil {
+            e: sftp.entry = s.info(path)
+            return self.entry_of(name, path, e.kind, e.size, e.modified)
+        }
+        c: ftp.client = self.ftp_of()
+        e: ftp.entry = c.info(path)
+        return self.entry_of(name, path, e.kind, e.size, e.modified)
+    }
+
+    fn ftp_of(): ftp.client {
+        f: ?ftp.client = self.fc
+        if f == nil {
+            throw error(100, "not connected")
+        }
+        return f
+    }
+
+    fn sftp_of(): sftp.client {
+        s: ?sftp.client = self.sc
+        if s == nil {
+            throw error(100, "not connected")
+        }
+        return s
+    }
+
+    // is_folder: whether there is a folder at path
+    fn is_folder(path: str): bool {
+        if self.local() {
+            return folder(path).exists()
+        }
+        if self.kind == "sftp" {
+            s: sftp.client = self.sftp_of()
+            err: error = nil
+            kind: str = ""
+            try err {
+                kind = s.info(path).kind
+            }
+            return err == nil && kind == "folder"
+        }
+        c: ftp.client = self.ftp_of()
+        err: error = nil
+        kind: str = ""
+        try err {
+            kind = c.info(path).kind
+        }
+        return err == nil && kind == "folder"
+    }
+
+    // exists: whether there is a file or folder at path
+    fn exists(path: str): bool {
+        if self.local() {
+            return file(path).exists() || folder(path).exists()
+        }
+        if self.kind == "sftp" {
+            return self.sftp_of().exists(path)
+        }
+        return self.ftp_of().exists(path)
+    }
+
+    // head gives the first max bytes of a file
+    fn head(path: str, max: int): str {
+        if self.local() {
+            return files.head(path, max)
+        }
+        if self.kind == "sftp" {
+            return self.sftp_of().head(path, max)
+        }
+        return self.ftp_of().head(path, max)
+    }
+
+    fn read(path: str): str {
+        if self.local() {
+            t: str = file(path).read()
+            return t
+        }
+        if self.kind == "sftp" {
+            return self.sftp_of().read(path)
+        }
+        return self.ftp_of().read(path)
+    }
+
+    fn write(path: str, text: str) {
+        if self.local() {
+            file(path).write(text)
+        } else if self.kind == "sftp" {
+            self.sftp_of().write(path, text)
+        } else {
+            self.ftp_of().write(path, text)
+        }
+    }
+
+    // make makes a folder, and those above it that aren't there
+    fn make(path: str) {
+        if self.local() {
+            folder(path).make()
+        } else if self.kind == "sftp" {
+            self.sftp_of().make(path)
+        } else {
+            self.ftp_of().make(path)
+        }
+    }
+
+    fn delete(path: str) {
+        if self.local() {
+            file(path).delete()
+        } else if self.kind == "sftp" {
+            self.sftp_of().delete(path)
+        } else {
+            self.ftp_of().delete(path)
+        }
+    }
+
+    // delete_folder deletes an empty folder
+    fn delete_folder(path: str) {
+        if self.local() {
+            folder(path).delete()
+        } else if self.kind == "sftp" {
+            self.sftp_of().delete_folder(path)
+        } else {
+            self.ftp_of().delete_folder(path)
+        }
+    }
+
+    // mode_of gives the permission bits of a file or folder, "755"; ""
+    // where there are none (Windows) or the server doesn't tell
+    fn mode_of(path: str, is_folder: bool): str {
+        if self.local() {
+            if is_folder {
+                return folder(path).mode()
+            }
+            return file(path).mode()
+        }
+        if self.kind == "sftp" {
+            return self.sftp_of().info(path).mode
+        }
+        c: ftp.client = self.ftp_of()
+        m: str = c.info(path).mode
+        if m == "" { // no MLST: the folder's listing has it (Unix servers)
+            name: str = files.last(path)
+            c.list(files.up(path)).walk(e) {
+                if e.name == name {
+                    m = e.mode
+                }
+            }
+        }
+        return m
+    }
+
+    // set_mode sets them: three digits, "644"
+    fn set_mode(path: str, is_folder: bool, bits: str) {
+        if self.local() {
+            if is_folder {
+                folder(path).mode(bits)
+            } else {
+                file(path).mode(bits)
+            }
+        } else if self.kind == "sftp" {
+            self.sftp_of().mode(path, bits)
+        } else {
+            self.ftp_of().mode(path, bits)
+        }
+    }
+
+    // move moves or renames, on this site
+    fn move(from: str, to: str, is_folder: bool) {
+        if self.local() {
+            if is_folder {
+                folder(from).move(folder(to))
+            } else {
+                file(from).move(file(to))
+            }
+        } else if self.kind == "sftp" {
+            self.sftp_of().move(from, to)
+        } else {
+            self.ftp_of().move(from, to)
+        }
+    }
+
+    // run runs a command line in a folder over SSH: what it wrote, and
+    // its exit code
+    fn run(dir: str, command: str): str {
+        c: ?ssh.conn = self.conn
+        if c == nil {
+            throw error(100, "commands run over SSH: this server is FTP")
+        }
+        r: ssh.result = c.run("cd ${quoted(dir)} || exit 1\n${command}")
+        out: str = r.output
+        if r.errors != "" {
+            out = "${out}${r.errors}"
+        }
+        ended: str = "exit ${r.code}"
+        if r.signal != "" {
+            ended = "ended by ${r.signal}"
+        }
+        return "${out}\n(${ended})"
+    }
+
+    // close ends the connection
+    fn close() {
+        err: error = nil
+        try err {
+            s: ?sftp.client = self.sc
+            if s != nil {
+                s.close()
+            }
+            c: ?ssh.conn = self.conn
+            if c != nil {
+                c.close()
+            }
+            f: ?ftp.client = self.fc
+            if f != nil {
+                f.close()
+            }
+        }
+        self.sc = nil
+        self.conn = nil
+        self.fc = nil
+    }
+
+    // ---- connecting, a step at a time (the app asks in between) ----
+
+    // start connects; for SFTP the server's key is in self.conn.known
+    // then ("known", "new" or "changed"). An FTP server without TLS is
+    // error ftp.UNSAFE: start_plain goes on without it, if the user says so.
+    // FTPS: a certificate that isn't trusted is error ftp.CERTIFICATE, and
+    // one whose key isn't the one trusted before is error 14 ("not the
+    // pinned"): start_any connects without the checks, to show its key.
+    fn start(home: str) {
+        if self.kind == "sftp" {
+            c: ssh.conn = ssh.connect("${self.host}:${self.port}", "any")
+            self.conn = c
+            return
+        }
+        self.trust = saved_pin(home, self.where())
+        self.fc = ftp.connect(self.target(), self.trust)
+    }
+
+    fn start_any() {
+        self.fc = ftp.connect(self.target(), "any")
+    }
+
+    // target: what ftp.connect takes; where: host:port, as pins are kept
+    fn target(): str {
+        if self.scheme == "ftps" {
+            return "ftps://${self.host}:${self.port}"
+        }
+        return "${self.host}:${self.port}"
+    }
+
+    fn where(): str {
+        return "${self.host}:${self.port}"
+    }
+
+    // pin: the key of the FTPS server's certificate (sha256//...)
+    fn pin(): str {
+        f: ?ftp.client = self.fc
+        if f == nil {
+            return ""
+        }
+        return f.pin
+    }
+
+    // save_pin remembers the certificate's key for this server: it is
+    // trusted next time, without a question
+    fn save_pin(home: str) {
+        if home == "" {
+            return
+        }
+        path: str = "${home}/.config/luma-files/pins"
+        all: [str] = []
+        if file(path).exists() {
+            old: [str] = file(path).read()
+            old.walk(l) {
+                if !l.starts("${self.where()} ") && l.trim() != "" {
+                    all[] = l
+                }
+            }
+        }
+        all[] = "${self.where()} ${self.pin()}"
+        folder("${home}/.config/luma-files").make()
+        file(path).write(all)
+    }
+
+    fn start_plain() {
+        self.fc = ftp.plain("${self.host}:${self.port}")
+    }
+
+    // fingerprint and known: the SFTP server's key, and what known_hosts says of it
+    fn fingerprint(): str {
+        c: ?ssh.conn = self.conn
+        if c == nil {
+            return ""
+        }
+        return c.fingerprint
+    }
+
+    fn known(): str {
+        c: ?ssh.conn = self.conn
+        if c == nil {
+            return "known"
+        }
+        return c.known
+    }
+
+    fn remember() {
+        c: ?ssh.conn = self.conn
+        if c != nil {
+            c.remember()
+        }
+    }
+
+    // try_keys logs in with the keys in ~/.ssh that have no password: true
+    // if one was taken
+    fn try_keys(home: str): bool {
+        c: ?ssh.conn = self.conn
+        if c == nil {
+            return false
+        }
+        taken: bool = false
+        key_files(home).walk(path) {
+            if taken {
+                stop
+            }
+            err: error = nil
+            try err {
+                text: str = file(path).read()
+                if !locked(text) {
+                    c.login_key(self.user, text)
+                    taken = true
+                }
+            }
+        }
+        if taken {
+            self.ready()
+        }
+        return taken
+    }
+
+    // login logs in with a password: for SFTP first as the password of a
+    // key in ~/.ssh that has one, then as the user's password
+    fn login(password: str, home: str) {
+        c: ?ssh.conn = self.conn
+        if c != nil {
+            taken: bool = false
+            key_files(home).walk(path) {
+                if taken {
+                    stop
+                }
+                err: error = nil
+                try err {
+                    text: str = file(path).read()
+                    if locked(text) {
+                        c.login_key(self.user, text, password)
+                        taken = true
+                    }
+                }
+            }
+            if !taken {
+                c.login(self.user, password)
+            }
+        } else {
+            self.ftp_of().login(self.user, password)
+        }
+        self.ready()
+    }
+
+    // ready: logged in; SFTP starts, the home folder is asked
+    fn ready() {
+        c: ?ssh.conn = self.conn
+        if c != nil {
+            s: sftp.client = sftp.open(c)
+            self.sc = s
+            self.home = s.home()
+        } else {
+            self.home = self.ftp_of().home()
+        }
+    }
+}
+
+// key_files: the private keys in ~/.ssh, the usual names
+fn key_files(home: str): [str] {
+    out: [str] = []
+    ["id_ed25519", "id_ecdsa", "id_rsa"].walk(name) {
+        path: str = "${home}/.ssh/${name}"
+        if file(path).exists() {
+            out[] = path
+        }
+    }
+    return out
+}
+
+// locked: whether a key file has a password
+fn locked(text: str): bool {
+    if text.contains("ENCRYPTED") {
+        return true
+    }
+    err: error = nil
+    try err {
+        k: str = crypto.unlock(text, "")
+    }
+    return err != nil && err.message.contains("password")
+}
+
+// parse reads what was typed: "sftp://mari@host:2222", "ftp://host",
+// "ftps://...", or "mari@host" (SFTP). Without a user in it, user_given is
+// false and the user is a guess: user (the one here), anonymous for FTP. Error 100 says what is wrong.
+pub fn parse(text: str, user: str): site {
+    t: str = text.trim()
+    kind: str = "sftp"
+    if t.starts("sftp://") {
+        t = t.part(7, len(t))
+    } else if t.starts("ftps://") {
+        kind = "ftps"
+        t = t.part(7, len(t))
+    } else if t.starts("ftp://") {
+        kind = "ftp"
+        t = t.part(6, len(t))
+    } else if t.starts("ssh://") {
+        t = t.part(6, len(t))
+    }
+    t = t.split("/")[0]
+    s: site = site { kind: kind, scheme: kind, address: text.trim(), user: user }
+    if kind == "ftps" {
+        s.kind = "ftp" // the same client; scheme says TLS from the start
+    }
+    if kind != "sftp" {
+        s.user = "anonymous"
+    }
+    at: int = t.index("@")
+    if at >= 0 {
+        s.user = t.part(0, at)
+        s.user_given = true
+        t = t.part(at + 1, len(t))
+    }
+    s.port = {"sftp": 22, "ftp": 21, "ftps": 990}[kind]
+    colon: int = t.index(":")
+    if colon >= 0 {
+        s.host = t.part(0, colon)
+        p: str = t.part(colon + 1, len(t))
+        err: error = nil
+        try err {
+            s.port = convert(p)
+        }
+        if err != nil {
+            throw error(100, "\"${p}\" isn't a port")
+        }
+    } else {
+        s.host = t
+    }
+    if s.host == "" {
+        throw error(100, "no server: type it as sftp://user@host, ftp://user@host or user@host")
+    }
+    if s.user_given && s.user == "" {
+        throw error(100, "no user before the @: type it as user@${s.host}")
+    }
+    s.named(s.user)
+    return s
+}
+
+// quoted puts a path in quotes for the shell
+fn quoted(path: str): str {
+    return "'${path.replace("'", "'\\''")}'"
+}
+
+lock PIECE: int = 1048576
+
+// A file being copied, a piece at a time, between any two sites: more(n)
+// moves about n bytes more, false when it is done; cancel() stops it.
+pub obj copier {
+    moved: int = 0
+    done: bool = false
+    size: int = 0
+    st: ?sftp.transfer = nil
+    ft: ?ftp.transfer = nil
+    src: ?handle = nil     // both here
+    dst: ?handle = nil
+
+    fn more(n: int): bool {
+        if self.done {
+            return false
+        }
+        st: ?sftp.transfer = self.st
+        ft: ?ftp.transfer = self.ft
+        if st != nil {
+            self.done = !st.more(n)
+            self.moved = st.moved
+            return !self.done
+        }
+        if ft != nil {
+            self.done = !ft.more(n)
+            self.moved = ft.moved
+            return !self.done
+        }
+        s: ?handle = self.src
+        d: ?handle = self.dst
+        if s == nil || d == nil {
+            self.done = true
+            return false
+        }
+        data: str = s.read(self.moved, n)
+        k: int = len(buffer(data))
+        if k > 0 {
+            d.write(self.moved, data)
+            self.moved = self.moved + k
+        }
+        if k < n {
+            d.cut(self.moved)
+            s.close()
+            d.close()
+            self.done = true
+        }
+        return !self.done
+    }
+
+    fn cancel() {
+        if self.done {
+            return
+        }
+        self.done = true
+        err: error = nil
+        try err {
+            st: ?sftp.transfer = self.st
+            if st != nil {
+                st.cancel()
+            }
+            ft: ?ftp.transfer = self.ft
+            if ft != nil {
+                ft.cancel()
+            }
+            s: ?handle = self.src
+            if s != nil {
+                s.close()
+            }
+            d: ?handle = self.dst
+            if d != nil {
+                d.close()
+            }
+        }
+    }
+}
+
+// copying starts copying the file from on site a to to on site b
+pub fn copying(a: site, from: str, b: site, to: str): copier {
+    c: copier = copier {}
+    if a.local() && b.local() {
+        c.src = file(from).open()
+        c.dst = file(to).open()
+        return c
+    }
+    if a.local() {
+        if b.kind == "sftp" {
+            c.st = b.sftp_of().uploading(from, to)
+        } else {
+            c.ft = b.ftp_of().uploading(from, to)
+        }
+        return c
+    }
+    if b.local() {
+        if a.kind == "sftp" {
+            c.st = a.sftp_of().downloading(from, to)
+        } else {
+            c.ft = a.ftp_of().downloading(from, to)
+        }
+        return c
+    }
+    throw error(100, "from one server to another isn't possible yet: copy to this computer first")
+}
+
+// same_place: whether a and b are the same place (a move is a rename there)
+pub fn same_place(a: site, b: site): bool {
+    if a.local() && b.local() {
+        return true
+    }
+    return !a.local() && !b.local() && a.kind == b.kind && a.name == b.name
+}
+
+// saved_pin: the key trusted for a server's certificate (host:port), or ""
+fn saved_pin(home: str, where: str): str {
+    path: str = "${home}/.config/luma-files/pins"
+    if home == "" || !file(path).exists() {
+        return ""
+    }
+    found: str = ""
+    err: error = nil
+    try err {
+        lines: [str] = file(path).read()
+        lines.walk(l) {
+            if l.starts("${where} ") {
+                found = l.part(len(where) + 1, len(l)).trim()
+            }
+        }
+    }
+    return found
+}
+
+// saved_servers reads the servers connected to before, newest first
+pub fn saved_servers(home: str): [str] {
+    path: str = "${home}/.config/luma-files/servers"
+    out: [str] = []
+    if !file(path).exists() {
+        return out
+    }
+    err: error = nil
+    try err {
+        lines: [str] = file(path).read()
+        lines.walk(l) {
+            if l.trim() != "" {
+                out[] = l.trim()
+            }
+        }
+    }
+    return out
+}
+
+// save_server puts an address first in the saved servers (no passwords
+// are saved), at most 12
+pub fn save_server(home: str, address: str) {
+    if home == "" {
+        return
+    }
+    all: [str] = [address]
+    saved_servers(home).walk(a) {
+        if a != address && len(all) < 12 {
+            all[] = a
+        }
+    }
+    err: error = nil
+    try err {
+        folder("${home}/.config/luma-files").make()
+        file("${home}/.config/luma-files/servers").write(all)
+    }
+}

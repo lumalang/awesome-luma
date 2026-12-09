@@ -1,0 +1,264 @@
+// Tests of ftp.luma: mods_ftp_test.go runs them against an FTP server of
+// its own over a temporary folder (FTP_TEST_DIR): FTPS that wants its
+// sessions resumed, the same with MLSD, and plain FTP (FTP_TEST_HOW).
+
+fn opened(): client {
+    address: str = "127.0.0.1:${env.get("FTP_TEST_PORT")}"
+    c: client = client {}
+    if env.get("FTP_TEST_HOW") == "plain" {
+        c = plain(address)
+    } else {
+        c = connect(address)
+    }
+    c.login("mari", "tere õun 1")
+    return c
+}
+
+// a new empty folder for one test, by its path on the server and here
+fn place(name: str): str {
+    p: str = "${env.get("FTP_TEST_DIR")}/${name}"
+    if folder(p).exists() {
+        folder(p).clear()
+    }
+    folder(p).make()
+    return name
+}
+
+fn here(name: str): str {
+    return "${env.get("FTP_TEST_DIR")}/${name}"
+}
+
+fn code_of(f: fn()): int {
+    err: error = nil
+    try err {
+        f()
+    }
+    if err == nil {
+        return 0
+    }
+    return err.code
+}
+
+fn bytes_of(n: int): str {
+    b: buffer = buffer()
+    i: int = 0
+    while i < n {
+        b.write((i * 7 + i / 251) % 256, 1)
+        i = i + 1
+    }
+    b.reset()
+    return b.read()
+}
+
+fn test_connection() {
+    c: client = opened()
+    assert c.tls == (env.get("FTP_TEST_HOW") != "plain")
+    assert c.welcome == "220 Luma test FTP"
+    assert c.features.has("SIZE")
+    assert c.home() == "/"
+    assert c.command("NOOP") == "200 NOOP ok."
+    assert code_of(fn() {
+        r: str = c.command("XYZZY")
+    }) == FAILED
+    c.close()
+    c.close()                                      // again: nothing
+    assert code_of(fn() {
+        r: str = c.read("x")
+    }) == FAILED
+    if env.get("FTP_TEST_HOW") == "plain" {
+        assert code_of(fn() {
+            t: client = connect("127.0.0.1:${env.get("FTP_TEST_PORT")}")
+        }) == UNSAFE                               // no TLS: not without asking
+    }
+    w: client = client {}
+    if env.get("FTP_TEST_HOW") == "plain" {
+        w = plain("127.0.0.1:${env.get("FTP_TEST_PORT")}")
+    } else {
+        w = connect("127.0.0.1:${env.get("FTP_TEST_PORT")}")
+    }
+    assert code_of(fn() {
+        w.login("mari", "wrong")
+    }) == LOGIN
+    w.close()
+}
+
+fn test_read_and_write() {
+    c: client = opened()
+    p: str = place("rw")
+    c.write("${p}/a.txt", "tere, õun\n")
+    assert file(here("${p}/a.txt")).read() == "tere, õun\n"
+    assert c.read("${p}/a.txt") == "tere, õun\n"
+    c.add("${p}/a.txt", "teine")
+    c.add("${p}/new.txt", "esimene")
+    assert c.read("${p}/a.txt") == "tere, õun\nteine\n"
+    assert c.read("/${p}/new.txt") == "esimene\n"
+    c.write("${p}/empty", "")
+    assert c.read("${p}/empty") == ""
+    [1, 65535, 65536, 65537, 200001].walk(n) {
+        data: str = bytes_of(n)
+        c.write("${p}/b${n}", data)
+        assert file(here("${p}/b${n}")).size() == n
+        assert c.read("${p}/b${n}") == data
+    }
+    c.close()
+}
+
+fn test_download_and_upload() {
+    c: client = opened()
+    p: str = place("updown")
+    mine: str = here(place("mine"))
+    data: str = bytes_of(1000003)
+    file("${mine}/src.bin").write(data)
+    assert c.upload("${mine}/src.bin", "${p}/up.bin") == 1000003
+    assert file(here("${p}/up.bin")).read() == data
+    file("${mine}/back.bin").write(bytes_of(2000000))   // longer: cut to the new size
+    assert c.download("${p}/up.bin", "${mine}/back.bin") == 1000003
+    assert file("${mine}/back.bin").read() == data
+    file(here("${p}/zero")).write("")
+    assert c.download("${p}/zero", "${mine}/zero") == 0
+    assert file("${mine}/zero").size() == 0
+    assert code_of(fn() {
+        n: int = c.upload("${mine}/nothing", "${p}/x")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        n: int = c.download("${p}/nothing", "${mine}/x")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        n: int = c.upload("${mine}/src.bin", "${p}/no/such/folder/x")
+    }) == NOT_FOUND
+    assert c.read("${p}/up.bin") == data                // the connection goes on after errors
+    c.close()
+}
+
+fn test_folders_and_info() {
+    c: client = opened()
+    p: str = place("info")
+    c.make("${p}/a/b/c")
+    c.make("${p}/a/b/c")                           // there already: nothing
+    assert folder(here("${p}/a/b/c")).exists()
+    c.write("${p}/a/f.txt", "12345")
+    c.mode("${p}/a/f.txt", "640")
+    l: [entry] = c.list("${p}/a")
+    assert len(l) == 2
+    assert l[0].name == "b" && l[0].kind == "folder" && l[0].path == "${p}/a/b"
+    assert l[1].name == "f.txt" && l[1].kind == "file" && l[1].size == 5 && l[1].mode == "640"
+    late: int = l[1].modified.until(file(here("${p}/a/f.txt")).modified()).millis()
+    assert late >= 0 && late < 60000               // LIST: to the minute; MLSD: to the second
+    e: entry = c.info("${p}/a/f.txt")
+    assert e.name == "f.txt" && e.size == 5 && e.kind == "file"
+    d: entry = c.info("${p}/a/")
+    assert d.name == "a" && d.kind == "folder"
+    assert c.exists("${p}/a/f.txt") && !c.exists("${p}/a/g.txt") && c.exists("${p}/a")
+    assert code_of(fn() {
+        x: entry = c.info("${p}/nothing")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        x: [entry] = c.list("${p}/nothing")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        c.make("${p}/a/f.txt")
+    }) == FAILED
+    assert code_of(fn() {
+        c.mode("${p}/a/f.txt", "9")
+    }) == FAILED
+    assert code_of(fn() {
+        c.delete_folder("${p}/a")                  // not empty
+    }) == FAILED
+    assert code_of(fn() {
+        c.delete("${p}/a/nothing")
+    }) == NOT_FOUND
+    c.delete_folder("${p}/a/b/c")
+    assert !folder(here("${p}/a/b/c")).exists()
+    c.delete("${p}/a/f.txt")
+    assert !file(here("${p}/a/f.txt")).exists()
+    c.move("${p}/a", "${p}/z")
+    assert folder(here("${p}/z/b")).exists()
+    assert code_of(fn() {
+        c.move("${p}/nothing", "${p}/y")
+    }) == NOT_FOUND
+    c.close()
+}
+
+fn test_listings() {
+    now: datetime = datetime(2026, 12, 8, 12, 0)
+    u: entry = from_list("-rw-r--r--    1 1000     1000            3 Dec 08 09:56 hi there.txt", now)
+    assert u.name == "hi there.txt" && u.kind == "file" && u.size == 3 && u.mode == "644"
+    assert u.modified == datetime(2026, 12, 8, 9, 56)
+    old: entry = from_list("drwxr-sr-x    2 0        0            4096 Jan 15  2024 pub", now)
+    assert old.kind == "folder" && old.mode == "755" && old.modified == datetime(2024, 1, 15, 0, 0)
+    ahead: entry = from_list("-rw-r--r--    1 0        0               1 Dec 31 23:00 x", now)
+    assert ahead.modified == datetime(2025, 12, 31, 23, 0) // not ahead of now: last year
+    ln: entry = from_list("lrwxrwxrwx    1 0        0               7 Dec 08 09:56 latest -> v2/data", now)
+    assert ln.kind == "link" && ln.name == "latest"
+    dos: entry = from_list("12-08-26  09:56PM       <DIR>          Program Files", now)
+    assert dos.kind == "folder" && dos.name == "Program Files" && dos.modified == datetime(2026, 12, 8, 21, 56)
+    dosf: entry = from_list("01-02-99  12:05AM                 1234 a.txt", now)
+    assert dosf.size == 1234 && dosf.modified == datetime(1999, 1, 2, 0, 5)
+    f: entry = from_facts("type=file;size=42;modify=20261208095600;UNIX.mode=0640; my file.txt")
+    assert f.name == "my file.txt" && f.size == 42 && f.mode == "640" && f.kind == "file"
+    assert f.modified == convert(1796723760)       // UTC, on the local clock
+    assert from_facts("type=dir;modify=20261208095600; sub").kind == "folder"
+    assert utc_time("19700101000000") == convert(0)
+    assert utc_time("20000301000000") == convert(951868800)
+    assert quoted("257 \"/home/a \"\"b\"\"\" is the current directory") == "/home/a \"b\""
+    assert parent("/a/b") == "/a" && parent("a") == "" && last_part("/a/b/") == "b"
+}
+
+fn test_head_and_transfers() {
+    c: client = opened()
+    p: str = place("transfers")
+    mine: str = here(place("transfers_here"))
+    data: str = bytes_of(1000003)
+    file(here("${p}/big")).write(data)
+    assert c.head("${p}/big", 10) == bytes_of(10)
+    assert c.head("${p}/big", 100000) == bytes_of(100000)
+    assert c.head("${p}/big", 2000000) == data
+    assert c.read("${p}/big") == data                  // the connection goes on after a cut transfer
+    t: transfer = c.downloading("${p}/big", "${mine}/big")
+    assert t.size == 1000003 && t.moved == 0
+    steps: int = 0
+    while t.more(100000) {
+        steps = steps + 1
+    }
+    assert steps >= 5 && t.done && t.moved == 1000003
+    assert file("${mine}/big").read() == data
+    u: transfer = c.uploading("${mine}/big", "${p}/up")
+    while u.more(65536) {
+    }
+    assert u.moved == 1000003 && file(here("${p}/up")).read() == data
+    x: transfer = c.downloading("${p}/big", "${mine}/half")
+    x.more(200000)
+    x.cancel()
+    assert x.done && !x.more(1) && file("${mine}/half").size() == 262144
+    y: transfer = c.uploading("${mine}/big", "${p}/half")
+    y.more(200000)
+    y.cancel()
+    assert c.read("${p}/up") == data
+    c.close()
+}
+
+fn test_certificates() {
+    if env.get("FTP_TEST_HOW") == "plain" {
+        return
+    }
+    address: str = "127.0.0.1:${env.get("FTP_TEST_PORT")}"
+    c: client = connect(address)
+    assert c.pin.starts("sha256//") && len(c.pin) == 52
+    c.close()
+    p: client = connect(address, c.pin)                // its own key, pinned: taken
+    p.login("mari", "tere õun 1")
+    l: [entry] = p.list("/")                           // data connections too (they resume the pinned session)
+    assert p.pin == c.pin
+    p.close()
+    a: client = connect(address, "any")                // no checks: the pin is there to show
+    assert a.pin == c.pin
+    a.close()
+    assert code_of(fn() {
+        x: client = connect(address, env.get("FTP_TEST_OTHER_PEM")) // only another certificate trusted
+    }) == CERTIFICATE
+    err: error = nil
+    try err {
+        y: client = connect(address, "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    }
+    assert err.code == 14 && err.message.contains("not the pinned") // another key than the pinned one: not CERTIFICATE
+}

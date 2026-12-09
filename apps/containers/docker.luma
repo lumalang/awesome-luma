@@ -1,0 +1,697 @@
+// docker: the docker command, without the screen. Every command goes
+// through a host, which runs it: on this computer, or on a server over
+// SSH. A fake host gives set answers, for the tests.
+import "ssh"
+
+// A host runs docker commands. fake: answers come from answers, by the
+// longest key that the command starts with; an answer that starts with
+// "!" is an error with that message.
+pub obj host {
+    name: str = "this computer"
+    conn: ?ssh.conn = nil // a server's: the commands run there
+    fake: bool = false
+    answers: {str: str} = {}
+    ran: [str] = [] // every command run, the last at the end
+
+    fn run(command: str): str {
+        self.ran[] = command
+        if self.fake {
+            best: str = ""
+            found: bool = false
+            self.answers.walk(k, v) {
+                if command.starts(k) && len(k) >= len(best) {
+                    best = k
+                    found = true
+                }
+            }
+            if !found {
+                return ""
+            }
+            a: str = self.answers[best]
+            if a.starts("!") {
+                throw error(100, a.part(1, len(a)))
+            }
+            return a
+        }
+        c: ?ssh.conn = self.conn
+        if c != nil {
+            // through sh, whatever the user's shell on the server is
+            r: ssh.result = c.run("sh -c ${quoted(on_server(command))}")
+            if r.code != 0 {
+                why: str = r.errors.trim()
+                if why == "" {
+                    why = r.output.trim()
+                }
+                if why == "" {
+                    why = "exit ${r.code}"
+                }
+                throw error(100, plain(why))
+            }
+            return r.output.trim()
+        }
+        out: str = ""
+        err: error = nil
+        try err {
+            out = shell(command)
+        }
+        if err != nil {
+            throw error(100, plain(err.message))
+        }
+        return out
+    }
+
+    // remote: whether the commands run on a server
+    fn remote(): bool {
+        return self.conn != nil
+    }
+}
+
+// plain gives a failed command's message without shell's prefix, and with
+// what to do for the usual problems
+pub fn plain(msg: str): str {
+    m: str = msg
+    if m.starts("command failed (exit ") {
+        at: int = m.index("): ")
+        if at >= 0 {
+            m = m.part(at + 3, len(m)).trim()
+        }
+    }
+    if m.contains("cannot run docker") || m.contains("docker: not found") || m.contains("docker: command not found") {
+        return "the docker command isn't here: is Docker installed, and in PATH?"
+    }
+    if m.contains("permission denied") && m.contains("docker") {
+        return "${m}\nThis user may not use Docker. Add it to the docker group (sudo usermod -aG docker $USER, then log in again), or start this app with sudo."
+    }
+    if m.contains("Cannot connect to the Docker daemon") || m.contains("Is the docker daemon running") {
+        return "${m}\nDocker isn't running: start it (sudo systemctl start docker)."
+    }
+    return m
+}
+
+// quoted gives s as one word for the shell
+pub fn quoted(s: str): str {
+    return "'${s.replace("'", "'\\''")}'"
+}
+
+// A container, as docker ps gives it, with the labels Compose puts on
+// what it made: which project and service, its files and its folder.
+pub obj container {
+    id: str = ""
+    name: str = ""
+    image: str = ""
+    state: str = ""   // running, exited, paused, restarting, created, dead
+    status: str = ""  // as docker says it: "Up 2 hours", "Exited (0) 5 days ago"
+    ports: str = ""
+    created: str = ""
+    project: str = "" // Compose's project, "" if Compose didn't make it
+    service: str = ""
+    files: str = ""   // the Compose files, with commas between them
+    dir: str = ""     // the project's folder
+    oom: bool = false // it was killed for using too much memory
+
+    fn running(): bool {
+        return self.state == "running" || self.state == "restarting" || self.state == "paused"
+    }
+
+    // short_ports gives the ports shorter: "8080→80", once for IPv4 and
+    // IPv6, "/tcp" left out
+    fn short_ports(): str {
+        out: [str] = []
+        self.ports.split(", ").walk(p) {
+            x: str = p.replace("0.0.0.0:", "").replace("[::]:", "").replace(":::", "").replace("->", "→").replace("/tcp", "")
+            if x != "" && !out.has(x) {
+                out[] = x
+            }
+        }
+        return out.join(" ")
+    }
+
+    fn composed(): bool {
+        return self.project != ""
+    }
+
+    fn compose_files(): [str] {
+        if self.files == "" {
+            return []
+        }
+        return self.files.split(",")
+    }
+
+    // code gives the exit code of a container that ended, from its
+    // status ("Exited (143) 2 minutes ago", or "Restarting (2) 5 seconds
+    // ago" for one that ended and is started again); -1 for one that
+    // didn't
+    fn code(): int {
+        start: int = self.status.index(" (")
+        end: int = self.status.index(")")
+        if start < 0 || end < start || !(self.status.starts("Exited (") || self.status.starts("Restarting (")) {
+            return -1
+        }
+        n: int = -1
+        err: error = nil
+        try err {
+            n = convert(self.status.part(start + 2, end))
+        }
+        return n
+    }
+
+    // failed: whether it ended with an error. 0 is a program that ended
+    // by itself, 143 one that ended when it was asked to (docker stop):
+    // neither is. 137 is a program killed, by docker stop after 10 s or
+    // for using too much memory: it is.
+    fn failed(): bool {
+        if self.state == "dead" {
+            return true
+        }
+        n: int = self.code()
+        return self.state == "exited" && n != 0 && n != 143
+    }
+
+    // ending says how a container that ended did, "" for one that runs
+    fn ending(): str {
+        n: int = self.code()
+        if self.state == "dead" {
+            return "Dead: Docker couldn't stop or remove it completely."
+        }
+        if self.state == "created" {
+            return "Made, but never started."
+        }
+        if self.state == "paused" {
+            return "Paused: its programs are frozen until docker unpause."
+        }
+        if self.state == "restarting" {
+            if n > 0 {
+                return "Restarting: it failed (exit ${n}), and Docker keeps starting it again. Its log says why."
+            }
+            return "Restarting: it ended, and Docker keeps starting it again."
+        }
+        if n < 0 {
+            return ""
+        }
+        if n == 0 {
+            return "Ended by itself (exit 0)."
+        }
+        if n == 143 {
+            return "Stopped when asked to (exit 143)."
+        }
+        if self.oom {
+            return "Out of memory: the system killed it (exit 137)."
+        }
+        if n == 137 {
+            return "Killed (exit 137): it didn't stop in time when asked, or something killed it."
+        }
+        return "Ended with an error (exit ${n}): its log says why."
+    }
+}
+
+lock FORMAT: str = "{\"id\":{{json .ID}},\"name\":{{json .Names}},\"image\":{{json .Image}},\"state\":{{json .State}},\"status\":{{json .Status}},\"ports\":{{json .Ports}},\"created\":{{json .CreatedAt}},\"project\":{{json (.Label \"com.docker.compose.project\")}},\"service\":{{json (.Label \"com.docker.compose.service\")}},\"files\":{{json (.Label \"com.docker.compose.project.config_files\")}},\"dir\":{{json (.Label \"com.docker.compose.project.working_dir\")}}}"
+
+// containers gives all containers, running and stopped: by project (those
+// without one last), then by name
+pub fn containers(h: host): [container] {
+    out: str = h.run("docker ps -a --no-trunc --format ${quoted(FORMAT)}")
+    all: [container] = []
+    out.split("\n").walk(line) {
+        if line.trim() != "" {
+            j: json = convert(line)
+            c: container = convert(j)
+            c.id = c.id.part(0, 12)
+            all[] = c
+        }
+    }
+    // which of those killed (137) ran out of memory: Docker knows
+    killed: [str] = all.filter(fn(c) => c.code() == 137).map(fn(c) => quoted(c.id))
+    if len(killed) > 0 {
+        out = h.run("docker inspect --format '{{.Id}} {{.State.OOMKilled}}' ${killed.join(" ")}")
+        out.split("\n").walk(line) {
+            parts: [str] = line.trim().split(" ")
+            if len(parts) == 2 && parts[1] == "true" {
+                all.walk(c) {
+                    if parts[0].starts(c.id) {
+                        c.oom = true
+                    }
+                }
+            }
+        }
+    }
+    return all.sort(fn(a, b) => order(a) < order(b))
+}
+
+fn order(c: container): str {
+    if c.project == "" {
+        return "~\t${c.name}"
+    }
+    return "${c.project}\t${c.name}"
+}
+
+pub fn start_it(h: host, c: container) {
+    h.run("docker start ${quoted(c.id)}")
+}
+
+pub fn stop_it(h: host, c: container) {
+    h.run("docker stop ${quoted(c.id)}")
+}
+
+pub fn restart_it(h: host, c: container) {
+    h.run("docker restart ${quoted(c.id)}")
+}
+
+// remove_it removes a container; a running one is stopped first (-f)
+pub fn remove_it(h: host, c: container) {
+    if c.running() {
+        h.run("docker rm -f ${quoted(c.id)}")
+    } else {
+        h.run("docker rm ${quoted(c.id)}")
+    }
+}
+
+// A line of a container's log, with the time Docker took it at (UTC,
+// "2026-12-09T10:15:02.123456789Z"; "" for a line without one).
+pub obj log_line {
+    at: str = ""
+    text: str = ""
+}
+
+// logs gives the last tail lines of a container's log, both its output
+// and its errors, in the order they came
+pub fn logs(h: host, c: container, tail: int): [log_line] {
+    return log_lines(h.run("docker logs --timestamps --tail ${tail} ${quoted(c.id)} 2>&1"))
+}
+
+// logs_since gives the lines from the time since on (that time too)
+pub fn logs_since(h: host, c: container, since: str): [log_line] {
+    return log_lines(h.run("docker logs --timestamps --since ${quoted(since)} ${quoted(c.id)} 2>&1"))
+}
+
+pub fn log_lines(out: str): [log_line] {
+    lines: [log_line] = []
+    if out == "" {
+        return lines
+    }
+    out.split("\n").walk(raw) {
+        line: str = clean(raw)
+        sp: int = line.index(" ")
+        if sp == 30 && line.part(4, 5) == "-" && line.part(10, 11) == "T" {
+            lines[] = log_line { at: line.part(0, sp), text: line.part(sp + 1, len(line)) }
+        } else {
+            lines[] = log_line { text: line }
+        }
+    }
+    return lines
+}
+
+// clean takes the terminal's color codes and carriage returns out of a
+// line, which programs in containers often write
+pub fn clean(line: str): str {
+    if !line.contains("\e") && !line.contains("\r") {
+        return line
+    }
+    out: str = ""
+    skipping: bool = false
+    after_esc: bool = false
+    line.chars().walk(ch) {
+        if after_esc {
+            after_esc = false
+            skipping = ch == "["
+        } else if skipping {
+            if ch.category().starts("L") || ch == "~" {
+                skipping = false
+            }
+        } else if ch == "\e" {
+            after_esc = true
+        } else if ch != "\r" {
+            out = "${out}${ch}"
+        }
+    }
+    return out
+}
+
+// newer gives the lines of more that came after the lines already had:
+// those after last (the time of the last one had), and of those at last,
+// the ones past the seen first
+pub fn newer(more: [log_line], last: str, seen: int): [log_line] {
+    out: [log_line] = []
+    same: int = 0
+    more.walk(l) {
+        if l.at == "" || l.at > last {
+            out[] = l
+        } else if l.at == last {
+            same = same + 1
+            if same > seen {
+                out[] = l
+            }
+        }
+    }
+    return out
+}
+
+// Streams: a command whose output shows as it comes -------------------
+
+// A stream is a command running, its output (and errors) a line at a
+// time in lines, filled in the background; done when it ended, with its
+// exit code.
+pub obj stream {
+    command: str = ""
+    lines: [str] = []
+    done: bool = false
+    code: int = 0
+    p: ?process = nil      // the command here
+    conn: ?ssh.conn = nil  // or on a server: its channel
+    ch: int = -1
+
+    // end stops the command, and all it started: its input is closed,
+    // and the script it runs in (guarded) stops it then. Killing only
+    // the shell would leave docker compose (and its plugin) running, and
+    // over SSH there is no process to kill from here.
+    fn end() {
+        if self.done {
+            return
+        }
+        err: error = nil
+        try err {
+            c: ?ssh.conn = self.conn
+            p: ?process = self.p
+            if c != nil {
+                c.eof(self.ch)
+            } else if p != nil {
+                p.close()
+            }
+        }
+    }
+}
+
+// on_server gives a command for a server: an SSH session's PATH is
+// short, without /snap/bin (Docker from snap, as on Ubuntu) and often
+// without /usr/local/bin
+pub fn on_server(command: str): str {
+    return "PATH=\"$PATH:/snap/bin:/usr/local/bin\"; export PATH; ${command}"
+}
+
+// guarded gives a script for sh that runs command, with its errors in
+// its output, and stops it with all it started when the script's input
+// ends: that is how a stream is stopped, here or on a server.
+pub fn guarded(command: str): str {
+    return "exec 3<&0 2>/dev/null; k() { for q in $(pgrep -P $1); do k $q; done; kill -TERM $1 2>/dev/null; }; { ${command} ; } 2>&1 & p=$!; { cat <&3 >/dev/null; k $p; } >/dev/null 2>&1 & w=$!; wait $p; rc=$?; k $w; exit $rc"
+}
+
+// streaming starts a command on h, its output read into a stream as it
+// comes; a fake host gives its answer at once (a "!" answer: exit 1)
+pub fn streaming(h: host, command: str): stream {
+    h.ran[] = command
+    st: stream = stream { command: command }
+    if h.fake {
+        best: str = ""
+        h.answers.walk(k, v) {
+            if command.starts(k) && len(k) >= len(best) {
+                best = k
+            }
+        }
+        a: str = ""
+        if best != "" {
+            a = h.answers[best]
+        }
+        if a.starts("!") {
+            a = a.part(1, len(a))
+            st.code = 1
+        }
+        if a != "" {
+            st.lines = a.split("\n")
+        }
+        st.done = true
+        return st
+    }
+    c: ?ssh.conn = h.conn
+    if c != nil {
+        st.conn = c
+        st.ch = c.start("sh -c ${quoted(on_server(guarded(command)))}")
+        spawn(pump_ssh, st, c, st.ch)
+        return st
+    }
+    p: process = shell.start(["sh", "-c", guarded(command)])
+    st.p = p
+    spawn(pump, st, p)
+    return st
+}
+
+// pump_ssh reads a command's output on a server, a line at a time; while
+// it runs, nothing else uses the connection
+fn pump_ssh(st: stream, c: ssh.conn, ch: int) {
+    rest: str = ""
+    while true {
+        piece: str = ""
+        err: error = nil
+        try err {
+            piece = c.more(ch)
+        }
+        if err != nil || piece == "" {
+            stop
+        }
+        parts: [str] = "${rest}${piece}".split("\n")
+        rest = parts[len(parts) - 1]
+        parts.part(0, len(parts) - 1).walk(line) {
+            st.lines[] = clean(line)
+        }
+    }
+    if rest != "" {
+        st.lines[] = clean(rest)
+    }
+    code: int = 1
+    err: error = nil
+    try err {
+        code = c.wait_end(ch)
+    }
+    st.code = code
+    st.done = true
+}
+
+fn pump(st: stream, p: process) {
+    while true {
+        err: error = nil
+        line: str = ""
+        try err {
+            line = p.line()
+        }
+        if err != nil {
+            stop
+        }
+        st.lines[] = clean(line)
+    }
+    st.code = p.wait()
+    st.done = true
+}
+
+// Compose: building a container's service again ------------------------
+
+// compose gives the start of a docker compose command for c's project:
+// its name, folder and files, as Compose made it with
+pub fn compose(c: container): str {
+    out: str = "docker compose -p ${quoted(c.project)}"
+    if c.dir != "" {
+        out = "${out} --project-directory ${quoted(c.dir)}"
+    }
+    c.compose_files().walk(f) {
+        out = "${out} -f ${quoted(f)}"
+    }
+    return out
+}
+
+// build_command builds c's service again and starts it anew
+pub fn build_command(c: container): str {
+    return "${compose(c)} up -d --build ${quoted(c.service)}"
+}
+
+// fresh_command builds c's service from nothing, without Docker's cache
+// and with its base images pulled again, and makes its container anew
+pub fn fresh_command(c: container): str {
+    return "${compose(c)} build --no-cache --pull ${quoted(c.service)} && ${compose(c)} up -d --force-recreate ${quoted(c.service)}"
+}
+
+// pull_command gets the service's image again, and starts it anew
+pub fn pull_command(c: container): str {
+    return "${compose(c)} pull ${quoted(c.service)} && ${compose(c)} up -d ${quoted(c.service)}"
+}
+
+// missing gives the files of c's that aren't there (anymore)
+pub fn missing(h: host, c: container): [str] {
+    out: [str] = []
+    c.compose_files().walk(f) {
+        if h.run("[ -f ${quoted(f)} ] && echo yes || echo no").trim() != "yes" {
+            out[] = f
+        }
+    }
+    return out
+}
+
+// exists: whether a file is there on h
+pub fn exists(h: host, path: str): bool {
+    return h.run("[ -f ${quoted(path)} ] && echo yes || echo no").trim() == "yes"
+}
+
+// moved_to makes c's project come from another Compose file: the file
+// given, in its folder
+pub fn moved_to(c: container, path: str): container {
+    m: container = c
+    m.files = path
+    m.dir = up(path)
+    return m
+}
+
+fn up(path: str): str {
+    at: int = -1
+    k: int = 0
+    path.chars().walk(ch) {
+        if ch == "/" {
+            at = k
+        }
+        k = k + 1
+    }
+    if at <= 0 {
+        return "/"
+    }
+    return path.part(0, at)
+}
+
+// Images ---------------------------------------------------------------
+
+pub obj image {
+    id: str = ""      // sha256:..., in full
+    repo: str = ""    // "<none>" for one without a name
+    tag: str = ""
+    size: str = ""    // as Docker says it: "22.7MB"
+    created: str = "" // "5 days ago"
+    users: [str] = [] // the containers made from it, running or not
+
+    fn short(): str {
+        x: str = self.id.replace("sha256:", "")
+        if len(x) > 12 {
+            return x.part(0, 12)
+        }
+        return x
+    }
+
+    fn name(): str {
+        if self.repo == "<none>" {
+            return "<none>"
+        }
+        return "${self.repo}:${self.tag}"
+    }
+
+    fn used(): bool {
+        return len(self.users) > 0
+    }
+}
+
+lock IMAGE_FORMAT: str = "{\"id\":{{json .ID}},\"repo\":{{json .Repository}},\"tag\":{{json .Tag}},\"size\":{{json .Size}},\"created\":{{json .CreatedSince}}}"
+
+// images gives the images, by name, with the containers of cs made from
+// each
+pub fn images(h: host, cs: [container]): [image] {
+    users: {str: [str]} = {}
+    if len(cs) > 0 {
+        ids: [str] = cs.map(fn(c) => quoted(c.id))
+        out: str = h.run("docker inspect --format '{{.Image}} {{.Name}}' ${ids.join(" ")}")
+        out.split("\n").walk(line) {
+            parts: [str] = line.trim().split(" ")
+            if len(parts) == 2 {
+                name: str = parts[1].replace("/", "")
+                if has(users, parts[0]) {
+                    users[parts[0]][] = name
+                } else {
+                    users[parts[0]] = [name]
+                }
+            }
+        }
+    }
+    all: [image] = []
+    seen: {str: bool} = {}
+    h.run("docker images --no-trunc --format ${quoted(IMAGE_FORMAT)}").split("\n").walk(line) {
+        if line.trim() != "" {
+            j: json = convert(line)
+            im: image = convert(j)
+            key: str = "${im.id} ${im.repo}:${im.tag}"
+            if !has(seen, key) {
+                seen[key] = true
+                if has(users, im.id) {
+                    im.users = users[im.id]
+                }
+                all[] = im
+            }
+        }
+    }
+    return all.sort(fn(a, b) => a.name() < b.name())
+}
+
+// remove_image removes an image by its id, or by its name when more than
+// one name has that id
+pub fn remove_image(h: host, im: image, by_name: bool) {
+    if by_name {
+        h.run("docker rmi ${quoted(im.name())}")
+    } else {
+        h.run("docker rmi ${quoted(im.short())}")
+    }
+}
+
+// bytes gives Docker's size text in bytes: "22.7MB", "1.2GB", "512kB"
+pub fn bytes(size: str): int {
+    units: [str] = ["kB", "MB", "GB", "TB", "B"]
+    times: [float] = [1000.0, 1000000.0, 1000000000.0, 1000000000000.0, 1.0]
+    out: int = 0
+    found: bool = false
+    units.walk(k, u) {
+        if !found && size.ends(u) {
+            found = true
+            n: float = 0.0
+            err: error = nil
+            try err {
+                n = convert(size.part(0, len(size) - len(u)))
+            }
+            out = convert(n * times[k])
+        }
+    }
+    return out
+}
+
+// size_text gives bytes as Docker writes them
+pub fn size_text(n: int): str {
+    f: float = convert(n)
+    if n >= 1000000000 {
+        return "${(f / 1000000000.0).decimals(1)}GB"
+    }
+    if n >= 1000000 {
+        return "${(f / 1000000.0).decimals(1)}MB"
+    }
+    if n >= 1000 {
+        return "${(f / 1000.0).decimals(1)}kB"
+    }
+    return "${n}B"
+}
+
+// Remembered Compose files: for a project whose files moved -----------
+
+// moved gives the remembered files, by project, from the file at path
+pub fn moved(path: str): {str: str} {
+    out: {str: str} = {}
+    if !file(path).exists() {
+        return out
+    }
+    lines: [str] = file(path).read()
+    lines.walk(line) {
+        tab: int = line.index("\t")
+        if tab > 0 {
+            out[line.part(0, tab)] = line.part(tab + 1, len(line))
+        }
+    }
+    return out
+}
+
+// remember writes where project's Compose file is now
+pub fn remember(path: str, project: str, compose_file: str) {
+    all: {str: str} = moved(path)
+    all[project] = compose_file
+    lines: [str] = []
+    all.walk(k, v) {
+        lines[] = "${k}\t${v}"
+    }
+    folder(up(path)).make()
+    file(path).write(lines)
+}

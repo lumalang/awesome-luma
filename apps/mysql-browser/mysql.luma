@@ -1,0 +1,880 @@
+// mysql: a driver for MySQL and MariaDB, for Luma's db layer.
+//
+//   import "mysql"
+//   conn: db = db.open(mysql.connect("user:password@localhost:3306/shop"))
+//
+// connect takes user:password@host:port/database?options:
+//   - the host is localhost and the port 3306 when left out ("user@/shop");
+//   - the password can hold @ and : (the text splits at the last @);
+//   - options: tls=true (encrypted, the certificate checked as https
+//     does), tls=insecure (encrypted, the certificate not checked),
+//     ca=file.pem (encrypted, trusting that authority as well),
+//     timeout=seconds (to connect, and for each answer; none by default
+//     for answers).
+//
+// Logins: mysql_native_password, caching_sha2_password (MySQL 8's) and
+// sha256_password. caching_sha2_password sends the password itself the
+// first time a user logs in after the server started, and sha256_password
+// always does: that needs tls (Luma has no RSA).
+//
+// Statements with values are prepared statements: the values go apart
+// from the SQL, as the server's own types. Each connection keeps up to 64
+// of them, by their SQL. Statements without values go as text.
+//
+// Rows: integers, FLOAT and DOUBLE are numbers; NULL is null; DECIMAL is a
+// str (no digits are lost); dates and times are str ("2024-12-25
+// 14:30:00"); text, BLOBs, JSON, ENUM and SET are str; BIT is a number.
+// BIGINT UNSIGNED above 2^63 - 1 is a str.
+
+// what the client can do (capability flags)
+lock LONG_PASSWORD: int = 0x1
+lock LONG_FLAG: int = 0x4
+lock WITH_DB: int = 0x8
+lock PROTOCOL_41: int = 0x200
+lock SSL: int = 0x800
+lock TRANSACTIONS: int = 0x2000
+lock SECURE: int = 0x8000
+lock MULTI_RESULTS: int = 0x20000
+lock PS_MULTI_RESULTS: int = 0x40000
+lock PLUGIN_AUTH: int = 0x80000
+lock LENENC_DATA: int = 0x200000
+
+lock MORE_RESULTS: int = 0x8 // a status flag: another result follows
+lock UNSIGNED: int = 32      // a column flag
+lock MAX_PACKET: int = 0xFFFFFF
+lock KEEP: int = 64          // prepared statements kept per connection
+lock UTF8MB4: int = 45       // utf8mb4_general_ci
+
+// column types
+lock T_DECIMAL: int = 0
+lock T_TINY: int = 1
+lock T_SHORT: int = 2
+lock T_LONG: int = 3
+lock T_FLOAT: int = 4
+lock T_DOUBLE: int = 5
+lock T_NULL: int = 6
+lock T_TIMESTAMP: int = 7
+lock T_LONGLONG: int = 8
+lock T_INT24: int = 9
+lock T_DATE: int = 10
+lock T_TIME: int = 11
+lock T_DATETIME: int = 12
+lock T_YEAR: int = 13
+lock T_NEWDATE: int = 14
+lock T_BIT: int = 16
+lock T_NEWDECIMAL: int = 246
+lock T_STRING: int = 254
+
+// column is what a result says about one of its columns
+obj column {
+    name: str = ""
+    kind: int = 0
+    flags: int = 0
+    decimals: int = 0
+}
+
+// stmt is a prepared statement
+obj stmt {
+    id: int = 0
+    params: int = 0
+    columns: int = 0
+}
+
+// answer is a statement's result: its rows, or what it changed
+obj answer {
+    rows: [json] = []
+    changed: int = 0
+    id: int = 0
+}
+
+pub obj conn: db.driver {
+    sock: tcp
+    host: str = ""
+    seq: int = 0               // the next packet's number
+    secure: bool = false
+    version: str = ""          // the server's
+    stmts: {str: stmt} = {}
+
+    fn query(sql: str, params: [json]): [json] {
+        return self.run(sql, params).rows
+    }
+
+    fn exec(sql: str, params: [json]): db.result {
+        a: answer = self.run(sql, params)
+        return db.result { changed: a.changed, id: a.id }
+    }
+
+    fn mark(n: int): str {
+        return "?"
+    }
+
+    fn close() {
+        err: error = nil
+        try err {
+            self.seq = 0
+            self.send(buffer([0x01])) // COM_QUIT
+        }
+        self.sock.close()
+    }
+
+    // run sends a statement: as text without values, prepared with them
+    fn run(sql: str, params: [json]): answer {
+        if len(params) == 0 {
+            p: buffer = buffer([0x03]) // COM_QUERY
+            p.write(sql)
+            self.seq = 0
+            self.send(p)
+            return self.result(false)
+        }
+        s: stmt = self.prepare(sql)
+        if s.params != len(params) {
+            db.fail("mysql: the SQL has ${s.params} placeholders, but ${len(params)} values came")
+        }
+        self.seq = 0
+        self.send(execute(s, params))
+        return self.result(true)
+    }
+
+    // prepare gives the prepared statement of sql, preparing it the first
+    // time
+    fn prepare(sql: str): stmt {
+        if has(self.stmts, sql) {
+            return self.stmts[sql]
+        }
+        if len(self.stmts) >= KEEP { // let go of the oldest
+            old: str = ""
+            self.stmts.walk(k, s) {
+                old = k
+                stop
+            }
+            gone: stmt = self.stmts[old]
+            remove(self.stmts, old)
+            p: buffer = buffer([0x19]) // COM_STMT_CLOSE: no answer
+            p.write(gone.id, 4)
+            self.seq = 0
+            self.send(p)
+        }
+        p: buffer = buffer([0x16]) // COM_STMT_PREPARE
+        p.write(sql)
+        self.seq = 0
+        self.send(p)
+        r: buffer = self.receive()
+        first: int = r.read(1)
+        if first == 0xFF {
+            fail(r)
+        }
+        s: stmt = stmt {}
+        s.id = r.read(4)
+        s.columns = r.read(2)
+        s.params = r.read(2)
+        if s.params > 0 {
+            self.pass(s.params)
+        }
+        if s.columns > 0 {
+            self.pass(s.columns)
+        }
+        self.stmts[sql] = s
+        return s
+    }
+
+    // pass reads n column definitions and the EOF after them
+    fn pass(n: int) {
+        i: int = 0
+        while i < n {
+            self.receive()
+            i = i + 1
+        }
+        self.receive()
+    }
+
+    // result reads a statement's answer: an OK, an error, or rows (as
+    // text, or binary for a prepared statement), and any results after it
+    fn result(binary: bool): answer {
+        a: answer = answer {}
+        first: bool = true
+        more: bool = true
+        while more {
+            r: buffer = self.receive()
+            head: int = r.read(1)
+            if head == 0xFF {
+                // an error after the first result ends the answer as well
+                fail(r)
+            }
+            if head == 0x00 {
+                changed: int = lenenc(r)
+                id: int = lenenc(r)
+                status: int = r.read(2)
+                if first {
+                    a.changed = changed
+                    a.id = id
+                }
+                more = (status & MORE_RESULTS) != 0
+                first = false
+                skip
+            }
+            if head == 0xFB {
+                db.fail("mysql: the server asked for a local file (LOAD DATA LOCAL), which this driver doesn't send")
+            }
+            r.reset()
+            count: int = lenenc(r)
+            cols: [column] = []
+            i: int = 0
+            while i < count {
+                cols[] = describe(self.receive())
+                i = i + 1
+            }
+            self.receive() // EOF
+            while true {
+                row: buffer = self.receive()
+                kind: int = row.read(1)
+                if kind == 0xFE && len(row) < 9 { // EOF: the end of the rows
+                    row.skip(2)
+                    status: int = row.read(2)
+                    more = (status & MORE_RESULTS) != 0
+                    stop
+                }
+                if kind == 0xFF {
+                    fail(row)
+                }
+                if first {
+                    if binary {
+                        a.rows[] = binrow(row, cols)
+                    } else {
+                        row.reset()
+                        a.rows[] = textrow(row, cols)
+                    }
+                }
+            }
+            first = false
+        }
+        return a
+    }
+
+    // send writes a packet (in parts of up to 16 MB)
+    fn send(payload: buffer) {
+        out: buffer = buffer()
+        while true {
+            n: int = payload.remaining()
+            if n > MAX_PACKET {
+                n = MAX_PACKET
+            }
+            out.write(n, 3)
+            out.write(self.seq & 255, 1)
+            if n > 0 {
+                part: [byte] = payload.read(n)
+                out.write(part)
+            }
+            self.seq = self.seq + 1
+            if n < MAX_PACKET {
+                stop
+            }
+        }
+        self.sock.write(out)
+    }
+
+    // receive reads a packet (joining the parts of one over 16 MB)
+    fn receive(): buffer {
+        all: buffer = buffer()
+        while true {
+            h: buffer = self.sock.read(4)
+            n: int = h.read(3)
+            seq: int = h.read(1)
+            self.seq = seq + 1
+            if n > 0 {
+                part: buffer = self.sock.read(n)
+                all.write(part)
+            }
+            if n < MAX_PACKET {
+                stop
+            }
+        }
+        return all
+    }
+
+    // login answers the server's greeting
+    fn login(user: str, password: str, database: str, tls: str, ca: str) {
+        g: buffer = self.receive()
+        proto: int = g.read(1)
+        if proto == 0xFF {
+            fail(g)
+        }
+        if proto != 10 {
+            db.fail("mysql: the server speaks protocol ${proto}, not 10")
+        }
+        self.version = g.until(0)
+        g.skip(4) // the connection's id
+        nonce: buffer = buffer()
+        part1: [byte] = g.read(8)
+        nonce.write(part1)
+        g.skip(1)
+        caps: int = g.read(2)
+        plugin: str = "mysql_native_password"
+        if g.remaining() > 0 {
+            g.skip(3) // character set, status
+            high: int = g.read(2)
+            caps = caps | (high << 16)
+            data: int = g.read(1)
+            g.skip(10)
+            if (caps & SECURE) != 0 {
+                n: int = data - 9 // without the 8 of part 1 and the 0 at the end
+                if n < 12 {
+                    n = 12
+                }
+                part2: [byte] = g.read(n)
+                nonce.write(part2)
+                g.skip(1)
+            }
+            if (caps & PLUGIN_AUTH) != 0 && g.remaining() > 0 {
+                plugin = g.until(0)
+            }
+        }
+        mine: int = LONG_PASSWORD | LONG_FLAG | PROTOCOL_41 | TRANSACTIONS | SECURE | MULTI_RESULTS | PS_MULTI_RESULTS | PLUGIN_AUTH | LENENC_DATA
+        if database != "" {
+            mine = mine | WITH_DB
+        }
+        if tls != "" {
+            if (caps & SSL) == 0 {
+                db.fail("mysql: ${self.host} doesn't offer TLS")
+            }
+            mine = mine | SSL
+            ask: buffer = intro(mine)
+            self.send(ask)
+            if tls == "insecure" {
+                self.sock.insecure()
+            } else if ca != "" {
+                self.sock.trust(ca)
+            }
+            self.sock.secure(self.host)
+            self.secure = true
+        }
+        hello: buffer = intro(mine)
+        hello.write(user)
+        hello.write(0)
+        proof: [byte] = []
+        if plugin == "sha256_password" {
+            proof = convert(self.plain(password))
+        } else {
+            proof = scramble(plugin, password, convert(nonce))
+        }
+        writelen(hello, len(proof))
+        hello.write(proof)
+        if database != "" {
+            hello.write(database)
+            hello.write(0)
+        }
+        hello.write(plugin)
+        hello.write(0)
+        self.send(hello)
+        self.follow(plugin, password)
+    }
+
+    // plain is the password itself, for a login method that wants it:
+    // only over TLS
+    fn plain(password: str): buffer {
+        if !self.secure {
+            db.fail("mysql: the server wants the password itself, which needs TLS: add ?tls=true")
+        }
+        p: buffer = buffer(password)
+        p.write(0)
+        return p
+    }
+
+    // follow follows the server through the login to its OK
+    fn follow(plugin: str, password: str) {
+        while true {
+            r: buffer = self.receive()
+            head: int = r.read(1)
+            if head == 0x00 {
+                return
+            }
+            if head == 0xFF {
+                fail(r)
+            }
+            if head == 0xFE { // another login method
+                plugin = r.until(0)
+                nonce: [byte] = r.read()
+                if len(nonce) > 0 && nonce[len(nonce) - 1] == 0 {
+                    nonce = nonce.part(0, len(nonce) - 1)
+                }
+                if plugin == "sha256_password" {
+                    self.send(self.plain(password))
+                    skip
+                }
+                if plugin != "mysql_native_password" && plugin != "caching_sha2_password" {
+                    db.fail("mysql: the server wants the login method ${plugin}, which this driver doesn't have")
+                }
+                self.send(buffer(scramble(plugin, password, nonce)))
+                skip
+            }
+            if head == 0x01 && plugin == "caching_sha2_password" {
+                status: int = r.read(1)
+                if status == 3 { // known: the OK follows
+                    skip
+                }
+                self.send(self.plain(password))
+                skip
+            }
+            db.fail("mysql: an unexpected answer to the login (${head})")
+        }
+    }
+}
+
+// connect logs in: user:password@host:port/database?options
+pub fn connect(address: str): conn {
+    user: str = ""
+    password: str = ""
+    rest: str = address
+    at: int = last(address, "@")
+    if at >= 0 {
+        user = address.part(0, at)
+        rest = address.part(at + 1, len(address))
+        colon: int = user.index(":")
+        if colon >= 0 {
+            password = user.part(colon + 1, len(user))
+            user = user.part(0, colon)
+        }
+    }
+    options: {str: str} = {}
+    q: int = rest.index("?")
+    if q >= 0 {
+        rest.part(q + 1, len(rest)).split("&").walk(o) {
+            eq: int = o.index("=")
+            if eq < 0 {
+                options[o] = "true"
+            } else {
+                options[o.part(0, eq)] = o.part(eq + 1, len(o))
+            }
+        }
+        rest = rest.part(0, q)
+    }
+    database: str = ""
+    slash: int = rest.index("/")
+    if slash >= 0 {
+        database = rest.part(slash + 1, len(rest))
+        rest = rest.part(0, slash)
+    }
+    host: str = "localhost"
+    port: int = 3306
+    if rest != "" {
+        host = rest
+        colon: int = rest.index(":")
+        if colon >= 0 {
+            host = rest.part(0, colon)
+            err: error = nil
+            try err {
+                port = convert(rest.part(colon + 1, len(rest)))
+            }
+            if err != nil {
+                db.fail("mysql: the port in ${rest} isn't a number")
+            }
+        }
+    }
+    if host == "" {
+        host = "localhost"
+    }
+    tls: str = ""
+    ca: str = ""
+    timeout: float = 0.0
+    options.walk(k, v) {
+        if k == "tls" {
+            if v == "true" || v == "insecure" {
+                tls = v
+            } else if v != "false" {
+                db.fail("mysql: tls is true, insecure or false, not ${v}")
+            }
+        } else if k == "ca" {
+            ca = v
+            tls = "true"
+        } else if k == "timeout" {
+            err: error = nil
+            try err {
+                timeout = convert(v)
+            }
+            if err != nil || timeout < 0.0 {
+                db.fail("mysql: the timeout is seconds, not ${v}")
+            }
+        } else {
+            db.fail("mysql: no option ${k} (there are tls, ca and timeout)")
+        }
+    }
+    limit: float = timeout
+    if limit == 0.0 {
+        limit = 10.0
+    }
+    sock: tcp = tcp.connect(host, port, limit)
+    sock.timeout(limit)
+    c: conn = conn { sock: sock, host: host }
+    c.login(user, password, database, tls, ca)
+    sock.timeout(timeout)
+    return c
+}
+
+// last is the position of the last s in text, or -1
+fn last(text: str, s: str): int {
+    found: int = -1
+    from: int = 0
+    while true {
+        i: int = text.part(from, len(text)).index(s)
+        if i < 0 {
+            return found
+        }
+        found = from + i
+        from = found + 1
+    }
+}
+
+// intro is the start of the login packet (and all of the TLS request)
+fn intro(caps: int): buffer {
+    b: buffer = buffer()
+    b.write(caps, 4)
+    b.write(MAX_PACKET + 1, 4)
+    b.write(UTF8MB4, 1)
+    i: int = 0
+    while i < 23 {
+        b.write(0)
+        i = i + 1
+    }
+    return b
+}
+
+// scramble proves the password without sending it
+fn scramble(plugin: str, password: str, nonce: [byte]): [byte] {
+    if password == "" {
+        return []
+    }
+    if plugin == "caching_sha2_password" {
+        // SHA256(pw) xor SHA256(SHA256(SHA256(pw)) + nonce)
+        a: [byte] = crypto.sha256(password)
+        b: buffer = buffer()
+        twice: [byte] = crypto.sha256(a)
+        b.write(twice)
+        b.write(nonce)
+        return xor(a, crypto.sha256(b))
+    }
+    // SHA1(pw) xor SHA1(nonce + SHA1(SHA1(pw)))
+    a: [byte] = crypto.sha1(password)
+    b: buffer = buffer(nonce)
+    twice: [byte] = crypto.sha1(a)
+    b.write(twice)
+    return xor(a, crypto.sha1(b))
+}
+
+fn xor(a: [byte], b: [byte]): [byte] {
+    out: [byte] = []
+    i: int = 0
+    while i < len(a) {
+        out[] = a[i] ^ b[i]
+        i = i + 1
+    }
+    return out
+}
+
+// fail raises the server's error (its packet, after the 0xFF)
+fn fail(r: buffer) {
+    code: int = r.read(2)
+    message: str = r.read()
+    if message.starts("#") && len(message) >= 6 { // the SQL state first
+        message = message.part(6, len(message))
+    }
+    db.fail("mysql: ${code} ${message}")
+}
+
+// lenenc reads a length-encoded number
+fn lenenc(r: buffer): int {
+    first: int = r.read(1)
+    return lenrest(r, first)
+}
+
+fn lenrest(r: buffer, first: int): int {
+    if first < 0xFB {
+        return first
+    }
+    if first == 0xFC {
+        return r.read(2)
+    }
+    if first == 0xFD {
+        return r.read(3)
+    }
+    if first == 0xFE {
+        return r.read(8)
+    }
+    return 0
+}
+
+fn lenstr(r: buffer): str {
+    n: int = lenenc(r)
+    s: str = r.read(n)
+    return s
+}
+
+// describe reads a column definition
+fn describe(r: buffer): column {
+    lenstr(r) // catalog
+    lenstr(r) // schema
+    lenstr(r) // table
+    lenstr(r) // the table's own name
+    c: column = column {}
+    c.name = lenstr(r)
+    lenstr(r) // the column's own name
+    lenenc(r)
+    r.skip(2) // character set
+    r.skip(4) // length
+    c.kind = r.read(1)
+    c.flags = r.read(2)
+    c.decimals = r.read(1)
+    return c
+}
+
+// textrow reads a row as text, and gives the values their types
+fn textrow(r: buffer, cols: [column]): json {
+    row: json = {}
+    cols.walk(c) {
+        first: int = r.read(1)
+        if first == 0xFB {
+            row[c.name] = null
+            skip
+        }
+        n: int = lenrest(r, first)
+        s: str = r.read(n)
+        k: int = c.kind
+        if k == T_FLOAT || k == T_DOUBLE {
+            f: float = convert(s)
+            row[c.name] = f
+        } else if k == T_BIT {
+            row[c.name] = bits(convert(s))
+        } else if integer(k) {
+            err: error = nil
+            v: int = 0
+            try err {
+                v = convert(s)
+            }
+            if err == nil {
+                row[c.name] = v
+            } else {
+                row[c.name] = s // BIGINT UNSIGNED above an int
+            }
+        } else {
+            row[c.name] = s
+        }
+    }
+    return row
+}
+
+fn integer(k: int): bool {
+    return k == T_TINY || k == T_SHORT || k == T_LONG || k == T_LONGLONG || k == T_INT24 || k == T_YEAR
+}
+
+// bits is a BIT value: its bytes, highest first
+fn bits(data: [byte]): int {
+    n: int = 0
+    data.walk(b) {
+        v: int = convert(b)
+        n = (n << 8) | v
+    }
+    return n
+}
+
+// binrow reads a row of a prepared statement (after its 0x00)
+fn binrow(r: buffer, cols: [column]): json {
+    nulls: [byte] = r.read((len(cols) + 9) / 8)
+    row: json = {}
+    i: int = 0
+    while i < len(cols) {
+        c: column = cols[i]
+        bit: int = i + 2
+        mask: int = convert(nulls[bit / 8])
+        if (mask & (1 << (bit % 8))) != 0 {
+            row[c.name] = null
+            i = i + 1
+            skip
+        }
+        k: int = c.kind
+        unsigned: bool = (c.flags & UNSIGNED) != 0
+        if k == T_TINY {
+            row[c.name] = number(r, 1, unsigned)
+        } else if k == T_SHORT || k == T_YEAR {
+            row[c.name] = number(r, 2, unsigned)
+        } else if k == T_LONG || k == T_INT24 {
+            row[c.name] = number(r, 4, unsigned)
+        } else if k == T_LONGLONG {
+            v: int = r.signed(8)
+            if unsigned && v < 0 {
+                row[c.name] = big(v)
+            } else {
+                row[c.name] = v
+            }
+        } else if k == T_FLOAT {
+            f: float = r.read(4)
+            row[c.name] = f
+        } else if k == T_DOUBLE {
+            f: float = r.read(8)
+            row[c.name] = f
+        } else if k == T_DATE || k == T_NEWDATE || k == T_DATETIME || k == T_TIMESTAMP {
+            row[c.name] = moment(r, k, c.decimals)
+        } else if k == T_TIME {
+            row[c.name] = clock(r, c.decimals)
+        } else if k == T_BIT {
+            row[c.name] = bits(lenbytes(r))
+        } else {
+            row[c.name] = lenstr(r)
+        }
+        i = i + 1
+    }
+    return row
+}
+
+fn lenbytes(r: buffer): [byte] {
+    n: int = lenenc(r)
+    b: [byte] = r.read(n)
+    return b
+}
+
+fn number(r: buffer, size: int, unsigned: bool): int {
+    if unsigned {
+        n: int = r.read(size)
+        return n
+    }
+    return r.signed(size)
+}
+
+// big writes an unsigned 64-bit number that an int holds as negative
+fn big(v: int): str {
+    q: int = ((v >> 1) & 0x7FFFFFFFFFFFFFFF) / 5 // v / 10, unsigned
+    d: int = v - q * 10
+    return "${q}${d}"
+}
+
+fn two(n: int): str {
+    return "${n}".lpad(2, "0")
+}
+
+// fraction is the microseconds as the column shows them
+fn fraction(micro: int, decimals: int): str {
+    if decimals <= 0 || decimals > 6 {
+        return ""
+    }
+    digits: str = "${micro}".lpad(6, "0").part(0, decimals)
+    return ".${digits}"
+}
+
+// moment reads a binary DATE, DATETIME or TIMESTAMP, as text
+fn moment(r: buffer, k: int, decimals: int): str {
+    n: int = r.read(1)
+    year: int = 0
+    month: int = 0
+    day: int = 0
+    hour: int = 0
+    minute: int = 0
+    second: int = 0
+    micro: int = 0
+    if n >= 4 {
+        year = r.read(2)
+        month = r.read(1)
+        day = r.read(1)
+    }
+    if n >= 7 {
+        hour = r.read(1)
+        minute = r.read(1)
+        second = r.read(1)
+    }
+    if n >= 11 {
+        micro = r.read(4)
+    }
+    ymd: str = "${"${year}".lpad(4, "0")}-${two(month)}-${two(day)}"
+    if k == T_DATE || k == T_NEWDATE {
+        return ymd
+    }
+    return "${ymd} ${two(hour)}:${two(minute)}:${two(second)}${fraction(micro, decimals)}"
+}
+
+// clock reads a binary TIME, as text (it can be negative, and over 24 hours)
+fn clock(r: buffer, decimals: int): str {
+    n: int = r.read(1)
+    sign: str = ""
+    hours: int = 0
+    minute: int = 0
+    second: int = 0
+    micro: int = 0
+    if n >= 8 {
+        negative: int = r.read(1)
+        if negative == 1 {
+            sign = "-"
+        }
+        days: int = r.read(4)
+        hour: int = r.read(1)
+        hours = days * 24 + hour
+        minute = r.read(1)
+        second = r.read(1)
+    }
+    if n >= 12 {
+        micro = r.read(4)
+    }
+    return "${sign}${two(hours)}:${two(minute)}:${two(second)}${fraction(micro, decimals)}"
+}
+
+// execute is the packet that runs a prepared statement with its values
+fn execute(s: stmt, params: [json]): buffer {
+    p: buffer = buffer([0x17]) // COM_STMT_EXECUTE
+    p.write(s.id, 4)
+    p.write(0)    // no cursor
+    p.write(1, 4) // once
+    nulls: [byte] = []
+    i: int = 0
+    while i < (len(params) + 7) / 8 {
+        nulls[] = 0
+        i = i + 1
+    }
+    types: buffer = buffer()
+    values: buffer = buffer()
+    i = 0
+    params.walk(v) {
+        if v is null {
+            one: byte = convert(1 << (i % 8))
+            nulls[i / 8] = nulls[i / 8] | one
+            types.write(T_NULL, 2)
+        } else if v is bool {
+            yes: bool = convert(v)
+            types.write(T_TINY, 2)
+            if yes {
+                values.write(1)
+            } else {
+                values.write(0)
+            }
+        } else if v is int {
+            n: int = convert(v)
+            types.write(T_LONGLONG, 2)
+            values.write(n, 8)
+        } else if v is float {
+            f: float = convert(v)
+            types.write(T_DOUBLE, 2)
+            values.write(f)
+        } else {
+            text: str = convert(v) // a str; an array or object as its JSON
+            types.write(T_STRING, 2)
+            data: buffer = buffer(text)
+            writelen(values, len(data))
+            values.write(data)
+        }
+        i = i + 1
+    }
+    p.write(nulls)
+    p.write(1) // the types follow
+    p.write(types)
+    p.write(values)
+    return p
+}
+
+fn writelen(b: buffer, n: int) {
+    if n < 0xFB {
+        b.write(n, 1)
+    } else if n < 0x10000 {
+        b.write(0xFC)
+        b.write(n, 2)
+    } else if n < 0x1000000 {
+        b.write(0xFD)
+        b.write(n, 3)
+    } else {
+        b.write(0xFE)
+        b.write(n, 8)
+    }
+}

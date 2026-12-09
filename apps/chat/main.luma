@@ -1,0 +1,236 @@
+// Luma Chat: a chat in the terminal, over TCP, for a room of people on one
+// computer or a network. The first one to start opens the room; the others
+// come in.
+//
+//   luma run main.luma [--name=Ann] [--server=HOST] [--port=7777]
+//   luma run main.luma --serve [--port=7777]    a room only, no screen
+//
+// Without --server it comes into the room on this computer, and opens one
+// if there is none yet.
+import "tui"
+import "chat"
+
+// A piece of a row of the messages: text in a style.
+obj piece {
+    text: str = ""
+    st: tui.style = tui.style {}
+}
+
+obj talk: tui.app {
+    link: chat.link
+    place: str = ""                // where the room is: "127.0.0.1:7777"
+    hosting: bool = false
+    line: tui.input = tui.input {}
+    back: int = 0                  // rows scrolled up from the newest
+    seen: int = 0                  // events there were at the last tick
+
+    fn view(s: tui.screen) {
+        parts: [tui.rect] = s.area().rows([1, 0, 1, 1])
+        where: str = self.place
+        if self.hosting {
+            where = "${where}, in this program"
+        }
+        s.text(parts[0], " Luma Chat  ${self.link.name} at ${where}", s.theme.title)
+
+        sides: [tui.rect] = parts[1].cols([0, 22])
+        inside: tui.rect = s.box(sides[0], "Messages", s.theme.accent)
+        inside = tui.rect { x: inside.x + 1, y: inside.y, w: inside.w - 2, h: inside.h }
+        rows: [[piece]] = self.rows(s, inside.w)
+        most: int = len(rows) - inside.h
+        if most < 0 {
+            most = 0
+        }
+        if self.back > most {
+            self.back = most
+        }
+        from: int = most - self.back
+        y: int = inside.y
+        rows.part(from, from + smaller(inside.h, len(rows))).walk(row) {
+            x: int = inside.x
+            row.walk(p) {
+                s.at(x, y, p.text, p.st)
+                x = x + p.text.width()
+            }
+            y = y + 1
+        }
+
+        // who is in the room
+        people: tui.rect = s.box(sides[1], "People (${len(self.link.people)})")
+        names: [str] = []
+        self.link.people.walk(n) {
+            if n == self.link.name {
+                names[] = "${n} (you)"
+            } else {
+                names[] = n
+            }
+        }
+        names.walk(k, n) {
+            if k < people.h {
+                s.at(people.x + 1, people.y + k, n, color(s, n == "${self.link.name} (you)", n))
+            }
+        }
+
+        if self.link.open {
+            self.line.draw(s, parts[2], " > ")
+        } else {
+            s.text(parts[2], " The chat has ended: ctrl+c closes it.", s.theme.alert)
+        }
+        help: str = " enter send  pageup/pagedown scroll  ctrl+c quit"
+        if !self.link.open {
+            help = " ctrl+c quit"
+        } else if self.back > 0 {
+            help = " scrolled up ${self.back} rows: pagedown or end goes back to the newest"
+        }
+        s.text(parts[3], help, s.theme.dim)
+    }
+
+    // rows gives the messages as rows of pieces, wrapped to width
+    fn rows(s: tui.screen, width: int): [[piece]] {
+        out: [[piece]] = []
+        self.link.events.walk(e) {
+            at: piece = piece { text: "${e.time} ", st: s.theme.dim }
+            if e.kind == "msg" {
+                me: bool = e.name == self.link.name
+                who: piece = piece { text: "${e.name}: ", st: color(s, me, e.name) }
+                room: int = width - at.text.width() - who.text.width()
+                if room < 10 { // too narrow: the text under the name
+                    room = width - 6
+                }
+                tui.wrap(e.text, room).walk(k, part) {
+                    if k == 0 {
+                        out[] = [at, who, piece { text: part }]
+                    } else {
+                        out[] = [piece { text: "".rpad(width - room) }, piece { text: part }]
+                    }
+                }
+            } else if e.kind == "join" {
+                out[] = [at, piece { text: "→ ${e.name} came in", st: s.theme.dim }]
+            } else if e.kind == "leave" {
+                out[] = [at, piece { text: "← ${e.name} left", st: s.theme.dim }]
+            } else {
+                out[] = [at, piece { text: e.text, st: s.theme.alert }]
+            }
+        }
+        return out
+    }
+
+    fn key(k: str): bool {
+        if k == "pageup" || k == "up" {
+            self.back = self.back + step(k)
+        } else if k == "pagedown" || k == "down" {
+            self.back = larger(self.back - step(k), 0)
+        } else if k == "end" && self.line.value == "" {
+            self.back = 0
+        } else if self.line.key(k) == "enter" {
+            text: str = self.line.value.trim()
+            if text == "/quit" {
+                return false
+            }
+            self.link.say(text)
+            self.line.clear()
+            self.back = 0
+        }
+        return true
+    }
+
+    // tick shows what came: tui.run draws after each one
+    fn tick(): bool {
+        if self.back > 0 && len(self.link.events) > self.seen {
+            self.back = self.back + len(self.link.events) - self.seen // stay where you read
+        }
+        self.seen = len(self.link.events)
+        return true
+    }
+    fn tick_seconds(): float => 0.1
+}
+
+fn step(k: str): int {
+    if k.starts("page") {
+        return 10
+    }
+    return 1
+}
+
+fn larger(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn smaller(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// color gives a name its own color, the same each time; your own is bold
+fn color(s: tui.screen, me: bool, name: str): tui.style {
+    if me {
+        return s.theme.title
+    }
+    colors: [str] = ["cyan", "green", "yellow", "magenta", "blue", "red"]
+    sum: int = 0
+    b: [byte] = convert(name)
+    b.walk(x) {
+        sum = sum + convert(x)
+    }
+    return tui.style { fg: colors[sum % len(colors)], bold: true }
+}
+
+// own_name: the name to use without --name: the user's own
+fn own_name(): str {
+    n: str = env.get("USER")
+    if n == "" {
+        n = env.get("USERNAME")
+    }
+    if n == "" {
+        n = "guest"
+    }
+    return n
+}
+
+port: int = flag("port", 7777)
+if flag("serve", false) {
+    r: chat.room = chat.host(port)
+    r.log = true
+    print("A room on port ${r.port}: ctrl+c closes it.")
+} else {
+    server: str = flag("server", "")
+    name: str = flag("name", "")
+    if name == "" {
+        name = own_name()
+    }
+    hosting: bool = false
+    room: ?chat.room = nil
+    err: error = nil
+    l: ?chat.link = nil
+    try err {
+        if server == "" { // the room on this computer, or a new one
+            server = "127.0.0.1"
+            try err {
+                l = chat.join(server, port, name)
+            }
+            if err != nil {
+                err = nil
+                room = chat.host(port)
+                hosting = true
+                l = chat.join(server, port, name)
+            }
+        } else {
+            l = chat.join(server, port, name)
+        }
+    }
+    if err != nil || l == nil {
+        print("cannot come into the room at ${server}:${port}: ${err.message}")
+    } else {
+        wait(0.2) // the room's answer: the name it gave, who is there
+        t: talk = talk { link: l, place: "${server}:${port}", hosting: hosting }
+        tui.run(t)
+        l.close()
+        if room != nil {
+            room.close()
+        }
+    }
+}

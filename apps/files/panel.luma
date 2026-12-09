@@ -1,0 +1,281 @@
+// panel: one of the two panels: a folder's entries, the one the cursor is
+// on, the marked ones, and how they are sorted. It draws itself, and
+// takes the keys that move in it.
+import "tui"
+import "files"
+import "site"
+
+pub obj panel {
+    path: str = "."
+    all: [files.entry] = []       // what is shown: ".." first, then the folder's entries
+    at: int = 0                   // the entry the cursor is on
+    top: int = 0                  // the first entry in sight
+    page: int = 1                 // how many are in sight
+    marks: {str: bool} = {}       // the names marked
+    sort: str = "name"            // "name", "size" or "time"
+    hidden: bool = false          // names that start with "."
+    home: str = ""                // the user's home folder: shown as ~
+    on: site.site = site.site {}  // where the files are: here, or a server
+
+    // open shows the folder at path, the cursor on the entry named chosen;
+    // it gives what went wrong, or ""
+    fn open(path: str, chosen: str): str {
+        err: error = nil
+        found: [files.entry] = []
+        try err {
+            found = files.sorted(self.on.list(path, self.hidden), self.sort)
+        }
+        if err != nil {
+            return err.message
+        }
+        if path != self.path {
+            self.marks = {}
+        }
+        self.path = path
+        self.all = []
+        if !files.root(path) {
+            self.all[] = files.entry { name: "..", folder: true, path: files.up(path) }
+        }
+        found.walk(e) {
+            self.all[] = e
+        }
+        self.at = 0
+        self.all.walk(k, e) {
+            if e.name == chosen {
+                self.at = k
+            }
+        }
+        still: {str: bool} = {}
+        self.all.walk(e) {
+            if has(self.marks, e.name) {
+                still[e.name] = true
+            }
+        }
+        self.marks = still
+        return ""
+    }
+
+    // reread reads the folder again, the cursor staying on its entry
+    // reread reads the folder again, keeping the cursor on its name; a
+    // folder that is gone (deleted or moved, here or by another program)
+    // gives way to the nearest one above it that is still there
+    fn reread(): str {
+        name: str = ""
+        c: ?files.entry = self.chosen()
+        if c != nil {
+            name = c.name
+        }
+        path: str = self.path
+        while !self.on.is_folder(path) && files.up(path) != path {
+            name = files.last(path)
+            path = files.up(path)
+        }
+        return self.open(path, name)
+    }
+
+    // chosen gives the entry the cursor is on
+    fn chosen(): ?files.entry {
+        if self.at < len(self.all) {
+            return self.all[self.at]
+        }
+        return nil
+    }
+
+    // marked gives the marked entries, or the one the cursor is on when
+    // none is marked (not ".."): what an operation works on
+    fn marked(): [files.entry] {
+        out: [files.entry] = []
+        self.all.walk(e) {
+            if has(self.marks, e.name) {
+                out[] = e
+            }
+        }
+        if len(out) == 0 {
+            c: ?files.entry = self.chosen()
+            if c != nil && c.name != ".." {
+                out[] = c
+            }
+        }
+        return out
+    }
+
+    // mark marks the entry the cursor is on, or unmarks it, and moves down
+    fn mark() {
+        c: ?files.entry = self.chosen()
+        if c == nil {
+            return
+        }
+        if c.name != ".." {
+            if has(self.marks, c.name) {
+                remove(self.marks, c.name)
+            } else {
+                self.marks[c.name] = true
+            }
+        }
+        if self.at < len(self.all) - 1 {
+            self.at = self.at + 1
+        }
+    }
+
+    // mark_all marks all files, or none if some are marked
+    fn mark_all() {
+        if len(self.marks) > 0 {
+            self.marks = {}
+            return
+        }
+        self.all.walk(e) {
+            if !e.folder {
+                self.marks[e.name] = true
+            }
+        }
+    }
+
+    // jump moves to the next entry whose name starts with letter (in any case)
+    fn jump(letter: str) {
+        n: int = len(self.all)
+        k: int = 1
+        while k <= n {
+            i: int = (self.at + k) % n
+            if self.all[i].name.lower().starts(letter.lower()) {
+                self.at = i
+                return
+            }
+            k = k + 1
+        }
+    }
+
+    // key moves the cursor: up, down, pageup, pagedown, home, end; true
+    // if it was one of them
+    fn key(k: str): bool {
+        n: int = len(self.all)
+        if k == "up" {
+            self.at = self.at - 1
+        } else if k == "down" {
+            self.at = self.at + 1
+        } else if k == "pageup" {
+            self.at = self.at - self.page
+        } else if k == "pagedown" {
+            self.at = self.at + self.page
+        } else if k == "home" {
+            self.at = 0
+        } else if k == "end" {
+            self.at = n - 1
+        } else {
+            return false
+        }
+        if self.at >= n {
+            self.at = n - 1
+        }
+        if self.at < 0 {
+            self.at = 0
+        }
+        return true
+    }
+
+    // draw draws the panel in r: a box with its folder, the entries in
+    // columns (name, size, when, as wide as there is room), the cursor if
+    // active
+    fn draw(s: tui.screen, r: tui.rect, active: bool) {
+        frame: tui.style = s.theme.border
+        if active {
+            frame = s.theme.accent
+        }
+        title: str = files.tail(files.homely(self.path, self.home), r.w - 6)
+        if !self.on.local() {
+            title = files.tail("${self.on.name}:${self.path}", r.w - 6)
+        }
+        inside: tui.rect = s.box(r, title, frame)
+        if inside.h < 2 || inside.w < 8 {
+            return
+        }
+        when: int = 16
+        if inside.w < 46 {
+            when = 0
+        }
+        size: int = 7
+        name: int = inside.w - size - when - 3
+        if when > 0 {
+            name = name - 2
+        }
+        header: str = " ${files.cut("Name", name)} ${"Size".lpad(size)}"
+        if when > 0 {
+            header = "${header}  ${files.cut("Changed", when)}"
+        }
+        s.at(inside.x, inside.y, header, s.theme.title)
+
+        self.page = inside.h - 1
+        if self.at < self.top {
+            self.top = self.at
+        }
+        if self.at >= self.top + self.page {
+            self.top = self.at - self.page + 1
+        }
+        if self.top > len(self.all) - self.page {
+            self.top = len(self.all) - self.page
+        }
+        if self.top < 0 {
+            self.top = 0
+        }
+        y: int = inside.y + 1
+        k: int = self.top
+        while k < len(self.all) && y < inside.y + inside.h {
+            e: files.entry = self.all[k]
+            mark: str = " "
+            st: tui.style = s.theme.normal
+            shown: str = e.name
+            bytes: str = files.size_text(e.size)
+            if e.folder {
+                shown = "${e.name}/"
+                bytes = ""
+                st = s.theme.title
+            }
+            if e.name == ".." {
+                shown = ".."
+                bytes = "up"
+            }
+            if has(self.marks, e.name) {
+                mark = "*"
+                st = s.theme.accent
+            }
+            if k == self.at && active {
+                st = s.theme.selected
+            }
+            row: str = "${mark}${files.cut(shown, name)} ${bytes.lpad(size)}"
+            if when > 0 {
+                row = "${row}  ${files.cut(e.when, when)}"
+            }
+            s.at(inside.x, y, files.cut(row, inside.w), st)
+            y = y + 1
+            k = k + 1
+        }
+        if len(self.all) == 0 {
+            s.at(inside.x + 1, inside.y + 1, "(empty)", s.theme.dim)
+        }
+    }
+
+    // summary gives a line about the panel: the marked ones and their size,
+    // or the entry the cursor is on
+    fn summary(): str {
+        if len(self.marks) > 0 {
+            total: int = 0
+            self.marked().walk(e) {
+                total = total + e.size
+            }
+            if total == 0 {
+                return "${len(self.marks)} marked"
+            }
+            return "${len(self.marks)} marked, ${files.size_text(total)} in files"
+        }
+        c: ?files.entry = self.chosen()
+        if c == nil {
+            return ""
+        }
+        if c.name == ".." {
+            return "the folder above: ${self.path}"
+        }
+        if c.folder {
+            return "${c.name}/"
+        }
+        return "${c.name}  ${files.size_text(c.size)}  ${c.when}"
+    }
+}

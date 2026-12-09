@@ -1,0 +1,55 @@
+// Tests of rights.luma: the bits as a grid and as digits.
+import "tui"
+
+fn keys(r: rights, ks: [str]) {
+    ks.walk(k) {
+        r.key(k)
+    }
+}
+
+fn test_digits_and_grid() {
+    r: rights = rights {}
+    r.set("754")
+    assert r.mode() == "754"
+    assert r.bits[0] && r.bits[1] && r.bits[2] && r.bits[3] && !r.bits[4] && r.bits[5] && r.bits[6] && !r.bits[7] && !r.bits[8]
+    keys(r, ["6", "4"])
+    assert r.mode() == "754" && r.typed == "64"          // not three yet
+    keys(r, ["0"])
+    assert r.mode() == "640" && r.typed == ""
+    keys(r, ["right", "right", " "])                     // the owner's run
+    assert r.mode() == "740"
+    keys(r, ["down", "down", "x"])                       // others' run
+    assert r.mode() == "741"
+    keys(r, ["down"])                                    // no folders: no "all inside" to go to
+    assert r.at == 8
+    keys(r, ["up", "left", "left", " "])                 // the group's read, off
+    assert r.mode() == "701"
+    assert r.key("enter") == "enter" && r.key("escape") == "escape"
+    r.set("x")
+    assert r.mode() == "000"
+}
+
+fn test_inside() {
+    r: rights = rights { folders: true }
+    r.set("775")
+    keys(r, ["down", "down", "down", " "])
+    assert r.at == 9 && r.inside
+    keys(r, ["up", " "])                                 // back in the grid: others' read
+    assert r.mode() == "771"
+    assert without_run("775") == "664" && without_run("700") == "600" && without_run("644") == "644"
+}
+
+fn test_draw() {
+    r: rights = rights { folders: true }
+    r.set("755")
+    s: tui.screen = tui.screen(70, 20)
+    r.draw(s, "\"uploads\", a folder")
+    all: str = s.lines().join("\n")
+    assert all.contains("Rights") && all.contains("\"uploads\", a folder")
+    assert all.contains("owner     [x]   [x]    [x]") && all.contains("group     [x]   [ ]    [x]")
+    assert all.contains("755") && all.contains("and all inside")
+    keys(r, ["7", "7"])
+    s = tui.screen(70, 20)
+    r.draw(s, "x")
+    assert s.lines().join("\n").contains("77_")              // what is typed shows
+}

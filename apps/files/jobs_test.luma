@@ -1,0 +1,166 @@
+// Tests of jobs.luma: copying, moving and deleting in a folder made for
+// them.
+import "files"
+
+// tree makes jobs-test-tmp: from/ with a.txt, big.bin (2.5 MB), sub/b.txt,
+// and an empty to/
+fn tree(): str {
+    d: folder = folder("jobs-test-tmp")
+    d.make()
+    d.folder("from/sub").make()
+    d.folder("to").make()
+    d.folder("from").file("a.txt").write("Tere, õun!\n")
+    d.folder("from/sub").file("b.txt").write("inside\n")
+    big: [str] = []
+    (1..50000).walk(n) {
+        big[] = "line ${n} of a big file, to be copied a MB at a time"
+    }
+    d.folder("from").file("big.bin").write(big)
+    if env.os() != "windows" {
+        d.folder("from").file("a.txt").mode("750")
+    }
+    here: str = convert(folder.current())
+    return "${here}/jobs-test-tmp"
+}
+
+fn entries(path: str): [files.entry] {
+    return files.sorted(files.list(path, true), "name")
+}
+
+fn test_copy_a_tree() {
+    root: str = tree()
+    defer folder("jobs-test-tmp").delete()
+    defer folder("jobs-test-tmp").clear()
+    es: [files.entry] = entries("${root}/from")       // sub/, a.txt, big.bin
+    to: [str] = []
+    why: str = ""
+    to, why = targets(es, "${root}/to")
+    assert why == "" && to[0] == "${root}/to/sub"
+    j: job = copying(es, to)
+    kinds: [str] = []
+    j.steps.walk(st) {
+        kinds[] = st.kind
+    }
+    assert kinds.join(" ") == "make copy copy copy"
+    big: int = file("${root}/from/big.bin").size()
+    assert j.total == big + 12 + 7 && big > 2 * 1048576
+    j.work(0)                                         // one piece at a time
+    assert !j.finished() && j.at == 1
+    rounds: int = 1
+    while !j.finished() {
+        j.work(0)
+        rounds = rounds + 1
+    }
+    assert rounds >= 5 && j.done == j.total && len(j.failed) == 0 && j.copied == 3 && j.copied_bytes == j.total  // big.bin took 3 pieces and its end
+    assert file("${root}/to/sub/b.txt").read() == "inside\n"
+    assert file("${root}/to/big.bin").size() == big
+    a: str = file("${root}/to/a.txt").read()
+    assert a == "Tere, õun!\n"
+    assert file("${root}/to/a.txt").modified() == file("${root}/from/a.txt").modified()
+    if env.os() != "windows" {
+        assert file("${root}/to/a.txt").mode() == "750"
+    }
+}
+
+fn test_there_already() {
+    root: str = tree()
+    defer folder("jobs-test-tmp").delete()
+    defer folder("jobs-test-tmp").clear()
+    folder("jobs-test-tmp/to").file("a.txt").write("old")
+    one: [files.entry] = [files.entry { name: "a.txt", path: "${root}/from/a.txt" }]
+    to: [str] = []
+    why: str = ""
+    to, why = targets(one, "${root}/to")
+    j: job = copying(one, to)
+    j.work(100)
+    assert j.question.starts("a.txt is there already (3 B, ") && !j.finished()
+    j.answer("Skip")
+    j.work(100)
+    assert j.finished() && j.skipped == 1 && file("${root}/to/a.txt").read() == "old"
+    j = copying(one, to)
+    j.work(100)
+    j.answer("Overwrite")
+    j.work(100)
+    assert j.finished() && file("${root}/to/a.txt").read() == "Tere, õun!\n"
+    j = copying(one, to)
+    j.policy = "skip"
+    j.work(100)
+    assert j.finished() && j.question == ""
+}
+
+fn test_cancel_in_the_middle() {
+    root: str = tree()
+    defer folder("jobs-test-tmp").delete()
+    defer folder("jobs-test-tmp").clear()
+    big: [files.entry] = [files.entry { name: "big.bin", path: "${root}/from/big.bin" }]
+    j: job = copying(big, ["${root}/to/big.bin"])
+    j.work(0)
+    assert j.part == 1048576 && file("${root}/to/big.bin").exists()
+    j.cancel()
+    assert j.finished() && !file("${root}/to/big.bin").exists()   // no half file
+}
+
+fn test_move_and_delete() {
+    root: str = tree()
+    defer folder("jobs-test-tmp").delete()
+    defer folder("jobs-test-tmp").clear()
+    es: [files.entry] = entries("${root}/from")
+    j: job = moving([es[0], es[1]], ["${root}/to/sub", "${root}/to/renamed.txt"])
+    j.work(100)
+    assert j.finished() && len(j.failed) == 0
+    assert folder("${root}/to/sub").exists() && file("${root}/to/renamed.txt").exists() && !file("${root}/from/a.txt").exists()
+    d: job = deleting(entries("${root}/to"))
+    kinds: [str] = []
+    d.steps.walk(st) {
+        kinds[] = st.kind
+    }
+    assert kinds.join(" ") == "delete remove delete"   // sub's file, sub, renamed.txt
+    d.work(100)
+    assert d.finished() && len(entries("${root}/to")) == 0
+}
+
+fn test_targets() {
+    root: str = tree()
+    defer folder("jobs-test-tmp").delete()
+    defer folder("jobs-test-tmp").clear()
+    es: [files.entry] = entries("${root}/from")
+    to: [str] = []
+    why: str = ""
+    to, why = targets([es[1]], "${root}/to/new-name.txt")      // one, to a name
+    assert why == "" && to[0] == "${root}/to/new-name.txt"
+    to, why = targets(es, "${root}/to/nothing")
+    assert why == "no folder ${root}/to/nothing: 3 things go into a folder"
+    to, why = targets([es[1]], "${root}/from")
+    assert why == "a.txt would go onto itself"
+    to, why = targets([es[0]], "${root}/from/sub")
+    assert why == "sub can't go into itself"
+    to, why = targets([es[0]], "${root}/from/sub/deeper")
+    assert why == "sub can't go into itself"
+    to, why = targets([es[1]], "${root}/nowhere/x.txt")
+    assert why == "no folder ${root}/nowhere"
+}
+
+fn test_rights() {
+    if env.os() == "windows" {
+        return
+    }
+    root: str = tree()
+    defer folder("jobs-test-tmp").delete()
+    defer folder("jobs-test-tmp").clear()
+    es: [files.entry] = entries("${root}/from")             // big.bin, a.txt, sub/
+    sub: files.entry = files.entry {}
+    es.walk(e) {
+        if e.name == "sub" {
+            sub = e
+        }
+    }
+    j: job = moding([sub], "770", false)
+    j.work(1000)
+    assert j.finished() && len(j.failed) == 0 && len(j.steps) == 1
+    assert folder("${root}/from/sub").mode() == "770" && file("${root}/from/sub/b.txt").mode() != "660"
+    j = moding(es, "775", true)                               // all inside too: files without run
+    j.work(1000)
+    assert len(j.failed) == 0
+    assert folder("${root}/from/sub").mode() == "775" && file("${root}/from/sub/b.txt").mode() == "664"
+    assert file("${root}/from/a.txt").mode() == "775"         // chosen itself: as given
+}

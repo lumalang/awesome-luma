@@ -1,0 +1,254 @@
+// Tests of ssh.luma against a real OpenSSH server: mods_ssh_test.go starts
+// one of its own (SSH_TEST_PORT) with keys in SSH_TEST_DIR, and HOME set to
+// a folder of the test's (known_hosts).
+
+fn address(): str {
+    return "127.0.0.1:${env.get("SSH_TEST_PORT")}"
+}
+
+fn key(name: str): str {
+    k: str = file("${env.get("SSH_TEST_DIR")}/${name}").read()
+    return k
+}
+
+fn user(): str {
+    return env.get("SSH_TEST_USER")
+}
+
+fn code_of(f: fn()): int {
+    err: error = nil
+    try err {
+        f()
+    }
+    if err == nil {
+        return 0
+    }
+    return err.code
+}
+
+fn test_the_servers_key() {
+    k: str = home_known()
+    if file(k).exists() {
+        file(k).delete()
+    }
+    assert code_of(fn() {
+        c: conn = connect(address())
+    }) == UNKNOWN
+    c: conn = connect(address(), "any")
+    assert c.known == "new"
+    assert c.fingerprint.starts("SHA256:") && len(c.fingerprint) == 50
+    assert c.server_key.starts("ssh-ed25519 AAAA")
+    fp: str = c.fingerprint
+    c.remember()
+    c.close()
+    again: conn = connect(address())             // now in known_hosts
+    assert again.known == "known" && again.fingerprint == fp
+    again.close()
+    pinned: conn = connect(address(), fp)        // or given
+    pinned.close()
+    assert code_of(fn() {
+        w: conn = connect(address(), "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    }) == CHANGED
+    // another key of the same kind for it: someone may be in between
+    file(k).write("[127.0.0.1]:${env.get("SSH_TEST_PORT")} ${key("client_ed25519.pub").trim()}\n")
+    assert code_of(fn() {
+        x: conn = connect(address())
+    }) == CHANGED
+    // its own key, revoked: refused even with "any"
+    file(k).write("@revoked * ${again.server_key}\n")
+    assert code_of(fn() {
+        y: conn = connect(address(), "any")
+    }) == CHANGED
+    file(k).delete()
+}
+
+fn test_logins_with_keys() {
+    ["client_ed25519", "client_rsa"].walk(name) {
+        c: conn = connect(address(), "any")
+        c.login_key(user(), key(name))
+        r: result = c.run("echo ${name}")
+        assert r.output == "${name}\n" && r.code == 0
+        c.close()
+    }
+    c: conn = connect(address(), "any")
+    assert code_of(fn() {
+        c.login_key(user(), key("client_ecdsa_pw"), "wrong")
+    }) == 20                                     // crypto.unlock: the password is wrong
+    c.login_key(user(), key("client_ecdsa_pw"), "pw")
+    c.close()
+    stranger: conn = connect(address(), "any")
+    assert code_of(fn() {
+        stranger.login_key(user(), key("stranger"))
+    }) == LOGIN
+    stranger.close()
+}
+
+fn test_commands() {
+    c: conn = connect(address(), "any")
+    assert code_of(fn() {
+        r: result = c.run("true")
+    }) == FAILED                                 // not logged in
+    c.login_key(user(), key("client_ed25519"))
+    r: result = c.run("echo out; echo err >&2; exit 7")
+    assert r.output == "out\n" && r.errors == "err\n" && r.code == 7
+    big: result = c.run("head -c 3000000 /dev/zero | tr '\\0' 'x'")
+    assert len(big.output) == 3000000 && big.code == 0
+    up: result = c.run("tr a-z A-Z", "tere, õun\n")
+    assert up.output == "TERE, õUN\n"
+    killed: result = c.run("kill -9 $$")
+    assert killed.signal == "KILL" && killed.code == -1
+    c.close()
+    assert code_of(fn() {
+        r2: result = c.run("true")
+    }) == FAILED                                 // closed
+}
+
+fn test_started_commands() {
+    c: conn = connect(address(), "any")
+    c.login_key(user(), key("client_ed25519"))
+    // what a command writes comes as it comes, before it ends
+    ch: int = c.start("echo one; sleep 0.5; echo two >&2; exit 3")
+    first: str = c.more(ch)
+    assert first == "one\n"
+    rest: str = ""
+    piece: str = c.more(ch)
+    while piece != "" {
+        rest = "${rest}${piece}"
+        piece = c.more(ch)
+    }
+    assert rest == "two\n"
+    assert c.wait_end(ch) == 3
+    // input, and eof: cat ends when no more comes
+    cat: int = c.start("cat")
+    c.write(cat, buffer("tere\n"))
+    assert c.more(cat) == "tere\n"
+    c.eof(cat)
+    assert c.more(cat) == ""
+    assert c.wait_end(cat) == 0
+    // the connection goes on with run
+    r: result = c.run("echo after")
+    assert r.output == "after\n"
+    c.close()
+}
+
+fn test_wire() {
+    b: buffer = buffer()
+    b.big()
+    put(b, "abc")
+    b.reset()
+    assert take(b) == "abc"
+    assert mpint("") == ""
+    assert mpint(raw([0, 0, 5])) == raw([5])
+    assert mpint(raw([0, 0x80, 1])) == raw([0, 0x80, 1])
+    assert mpint(raw([0x90, 1])) == raw([0, 0x90, 1])
+    assert mpint(raw([0, 0])) == ""
+    assert host_name("example.com", 22) == "example.com"
+    assert host_name("example.com", 2222) == "[example.com]:2222"
+    assert fits("example.com,*.example.org", "a.example.org")
+    assert !fits("*.example.org,!bad.example.org", "bad.example.org")
+    assert listed("a,b,c", "b") && !listed("a,b,c", "d")
+}
+
+fn raw(v: [int]): str {
+    b: buffer = buffer()
+    v.walk(x) {
+        b.write(x, 1)
+    }
+    return convert_str(b)
+}
+
+fn home_known(): str {
+    return known_hosts()
+}
+
+// An echo server for the tunnels: what comes, goes back.
+fn echo(peer: tcp) {
+    err: error = nil
+    try err {
+        piece: str = peer.some(65536)
+        while piece != "" {
+            peer.write(piece)
+            piece = peer.some(65536)
+        }
+    }
+    peer.close()
+}
+
+obj tally {
+    ok: int = 0
+    done: int = 0
+}
+
+// through sends data through a tunnel at port and gives what came back
+fn through(port: int, data: str): str {
+    s: tcp = tcp.connect("127.0.0.1", port)
+    spawn(fn() {
+        s.write(data)
+    })
+    back: str = s.read(len(buffer(data)))
+    s.close()
+    return back
+}
+
+fn test_tunnels() {
+    l: tcp.listener = tcp.listen("127.0.0.1", 0)
+    spawn(fn() {
+        tcp.serve(l, echo, 5) // the five connections below
+    })
+    c: conn = connect(address(), "any")
+    c.login_key(user(), key("client_ed25519"))
+    port: int = c.forward("127.0.0.1", l.port())
+    assert port > 0 && port != l.port()
+    // a line, there and back
+    s: tcp = tcp.connect("127.0.0.1", port)
+    s.write("tere\n")
+    assert s.line() == "tere"
+    s.close()
+    // 3 MB: the server makes new keys after each MB (RekeyLimit), as the bytes go
+    big: [str] = []
+    (1..50000).walk(i) {
+        big[] = "line ${i} of the big one, with some more text to make it long\n"
+    }
+    data: str = big.join("")
+    assert len(buffer(data)) > 3000000
+    assert through(port, data) == data
+    // three at once, and a command beside them
+    t: tally = tally {}
+    (1..3).walk(k) {
+        spawn(fn() {
+            one: str = "${k}".rpad(200000, "${k}")
+            if through(port, one) == one {
+                t.ok = t.ok + 1
+            }
+            t.done = t.done + 1
+        })
+    }
+    r: result = c.run("echo beside")
+    while t.done < 3 { // not wait(): it would wait for the tunnel too, which goes on until close
+        wait(0.01)
+    }
+    assert t.ok == 3 && r.output == "beside\n"
+    assert c.exchanges > 0
+    // close ends the tunnel
+    c.close()
+    err: error = nil
+    try err {
+        gone: tcp = tcp.connect("127.0.0.1", port, 1)
+    }
+    assert err != nil
+    l.close()
+}
+
+fn test_tunnel_to_nothing() {
+    c: conn = connect(address(), "any")
+    c.login_key(user(), key("client_ed25519"))
+    nothing: tcp.listener = tcp.listen("127.0.0.1", 0)
+    closed: int = nothing.port()
+    nothing.close()
+    port: int = c.forward("127.0.0.1", closed)
+    s: tcp = tcp.connect("127.0.0.1", port)
+    end: str = s.some(10)                                     // the server can't connect: the tunnel closes it
+    assert end == ""
+    assert c.run("echo still").output == "still\n"
+    c.close()
+}

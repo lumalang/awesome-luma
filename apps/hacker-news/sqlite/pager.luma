@@ -432,6 +432,14 @@ pub obj pager {
     fn fresh() {
         self.count = 1
         self.started = 0
+        self.cache[1] = self.empty_first()
+        self.dirty[1] = true
+    }
+
+    // empty_first is the first page of an empty database: the header (written at
+    // commit) and an empty schema table. Read from a database without
+    // pages, it is what SQLite reads: no tables.
+    fn empty_first(): str {
         b: buffer = buffer()
         b.big()
         b.write(self.pad(100)) // the header: written at commit
@@ -442,8 +450,7 @@ pub obj pager {
         b.write(0)
         b.write(self.pad(self.size - 108))
         s: str = convert(b)
-        self.cache[1] = s
-        self.dirty[1] = true
+        return s
     }
 
     // alloc gives a page for new content: from the free list, or a new
@@ -856,6 +863,9 @@ pub obj pager {
         self.shared()
         if has(self.cache, n) {
             return self.cache[n]
+        }
+        if n == 1 && self.count == 0 { // an empty database: nothing written yet
+            return self.empty_first()
         }
         if n < 1 || n > self.count {
             db.fail("sqlite: ${self.path} is broken: page ${n} is beyond its ${self.count} pages")

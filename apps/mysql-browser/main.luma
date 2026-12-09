@@ -1,0 +1,1840 @@
+// Luma MySQL: a browser for MySQL and MariaDB servers, in the terminal.
+// The databases and their tables on the left; on the right a table's
+// rows (a page at a time, sorted and searched), its structure, or the
+// result of any SQL typed in.
+//
+//   luma run main.luma
+//   luma run main.luma --connect root@127.0.0.1:3306
+//
+// The servers used are kept in ~/.config/luma-mysql/servers, without
+// their passwords: those are asked each time.
+import "tui"
+import "mysql"
+import "data"
+import "saved"
+import "form"
+import "dump"
+import "admin"
+
+lock PAGE: int = 100
+
+obj browser: tui.app {
+    conn: ?db = nil
+    srv: saved.server = saved.server {}
+    config: str = ""                 // the file of saved servers ("": none)
+    message: str = ""
+    failed: bool = false
+    pending: str = ""                // "connect": done at the next tick, the screen saying so first
+
+    // the connect screen
+    connecting: bool = true
+    servers: [saved.server] = []
+    chooser: tui.list = tui.list {}
+    details: bool = false            // a server's details are typed
+    fields: [tui.input] = []         // name, host, port, user
+    field: int = 0                   // the one typed in; 4 is TLS
+    tls: str = "on"
+    was: str = ""                    // the name of the server being changed ("": a new one)
+    asking: bool = false             // the password is asked
+    pw: tui.ask = tui.ask {}
+    forgetting: bool = false
+    sure: tui.confirm = tui.confirm { yes: false }
+
+    // the browser
+    bases: [data.base] = []
+    base: str = ""                   // the database open; "": the list of databases
+    items: [data.item] = []
+    pick: tui.list = tui.list {}
+    tabs: tui.tabs = tui.tabs {}
+    paging: bool = false             // the keys go to the page on the right
+    shown: str = ""                  // the table the pages are of
+    cols: [str] = []
+    pg: data.page = data.page { size: 100 }
+    total: int = 0
+    rows: data.result = data.result {}
+    grid: tui.table = tui.table {}
+    colat: int = 0                   // the column chosen on the Rows page
+    first: int = 0                   // the first column in sight
+    searching: bool = false
+    search: tui.input = tui.input {}
+    reading: bool = false            // one row is shown in full
+    one: [[str]] = []
+    rv: tui.view = tui.view {}
+    structure: data.result = data.result {}
+    keys: data.result = data.result {}
+    sql: str = ""
+    reader: tui.view = tui.view { wrap: true }
+    line: tui.input = tui.input {}
+    answer: data.result = data.result {}
+    results: tui.table = tui.table {}
+    history: [str] = []
+    back: int = 0
+
+    // changing rows
+    described: [data.column] = []    // the chosen table's columns
+    marks: {str: json} = {}          // rows marked with space, by their key
+    changing: bool = false           // the row form is open
+    rf: form.form = form.form {}
+    review: bool = false             // the SQL of a change is shown, to run or not
+    change: data.change = data.change {}
+    doing: str = ""                  // what the change does: update, insert or delete
+    rvw: tui.view = tui.view { wrap: true }
+
+    // the server's pages, when no database is open
+    facts: [admin.fact] = []
+    sessions: [admin.session] = []
+    all_sessions: bool = false       // sleeping connections too
+    sgrid: tui.table = tui.table {}
+    accts: [admin.account] = []
+    agrid: tui.table = tui.table {}
+    rights: [str] = []               // the grants of the chosen account
+    read_for: str = ""               // the page last read: read again on a change of page
+
+    // questions: a line to type, or a list to choose from; then is what
+    // the answer is for
+    prompting: bool = false
+    prompt: tui.ask = tui.ask {}
+    prompt_title: str = ""
+    choosing: bool = false
+    options: [str] = []
+    opt: tui.list = tui.list {}
+    choose_title: str = ""
+    then: str = ""
+    answers: {str: str} = {}
+
+    // an export or import under way
+    job: str = ""                    // "export", "import" or ""
+    exp: dump.exporter = dump.exporter {}
+    imp: dump.importer = dump.importer {}
+
+    fn tick_seconds(): float {
+        if self.pending != "" || self.job != "" {
+            return 0.01
+        }
+        if !self.connecting && (self.page() == "Status" || self.page() == "Processes") {
+            return 2.0 // they change by themselves
+        }
+        return 0.0
+    }
+
+    fn tick(): bool {
+        if self.pending == "connect" {
+            self.pending = ""
+            self.connect(self.pw.line.value)
+        } else if self.job != "" {
+            self.work()
+        } else if !self.connecting && !self.review && !self.prompting && !self.choosing {
+            self.read_server(true)
+        }
+        return true
+    }
+
+    fn say(text: str, bad: bool) {
+        self.message = text
+        self.failed = bad
+    }
+
+    fn on(): db {
+        c: ?db = self.conn
+        if c == nil {
+            throw error(100, "not connected")
+        }
+        return c
+    }
+
+    // connecting ------------------------------------------------------------
+
+    fn start(config: str) {
+        self.config = config
+        if config != "" {
+            self.servers = saved.read(config)
+        }
+        self.connecting = true
+    }
+
+    // ask_password asks for the password of srv, to connect with
+    fn ask_password() {
+        self.pw = tui.ask {}
+        self.pw.line.secret = true
+        self.asking = true
+    }
+
+    // connect connects to srv with the password; it is kept in the saved
+    // servers then
+    fn connect(password: str) {
+        err: error = nil
+        try err {
+            c: db = db.open(mysql.connect(self.srv.address(password)))
+            self.conn = c
+            self.bases = data.databases(c)
+        }
+        if err != nil {
+            self.say(plain(err.message, self.srv), true)
+            self.conn = nil
+            return
+        }
+        if self.config != "" {
+            saved.keep(self.config, self.srv)
+            self.servers = saved.read(self.config)
+        }
+        self.connecting = false
+        self.base = ""
+        self.items = []
+        self.pick = tui.list {}
+        self.paging = false
+        self.shown = ""
+        self.say("Connected to ${self.srv.where()}.", false)
+    }
+
+    fn open_form(s: saved.server, was: str) {
+        self.fields = [tui.input {}, tui.input {}, tui.input {}, tui.input {}]
+        self.fields[0].set(s.name)
+        self.fields[1].set(s.host)
+        self.fields[2].set("${s.port}")
+        self.fields[3].set(s.user)
+        self.tls = s.tls
+        self.field = 0
+        if was == "" {
+            self.field = 1
+        }
+        self.was = was
+        self.details = true
+    }
+
+    // form_done makes the server of the form: false, and a message, if
+    // something is missing
+    fn form_done(): bool {
+        port: int = 0
+        err: error = nil
+        try err {
+            port = convert(self.fields[2].value.trim())
+        }
+        if err != nil || port <= 0 {
+            self.say("The port is a number: 3306 for most servers.", true)
+            return false
+        }
+        s: saved.server = saved.server { name: self.fields[0].value.trim(), host: self.fields[1].value.trim(), port: port, user: self.fields[3].value.trim(), tls: self.tls }
+        if s.host == "" || s.user == "" {
+            self.say("A server needs a host and a user.", true)
+            return false
+        }
+        if s.name == "" {
+            s.name = s.where()
+        }
+        if self.was != "" && self.was != s.name && self.config != "" {
+            saved.drop(self.config, self.was)
+        }
+        self.srv = s
+        return true
+    }
+
+    fn key_connect(k: str): bool {
+        if self.asking {
+            a: str = self.pw.key(k)
+            if a == "enter" {
+                self.asking = false
+                self.pending = "connect"
+                self.say("Connecting to ${self.srv.where()}…", false)
+            } else if a == "escape" {
+                self.asking = false
+            }
+            return true
+        }
+        if self.forgetting {
+            a: str = self.sure.key(k)
+            if a == "yes" && self.config != "" {
+                saved.drop(self.config, self.servers[self.chooser.at].name)
+                self.servers = saved.read(self.config)
+                self.chooser.fit(len(self.servers) + 1)
+            }
+            if a != "" {
+                self.forgetting = false
+            }
+            return true
+        }
+        if self.details {
+            return self.key_form(k)
+        }
+        if k == "q" || k == "escape" {
+            return false
+        }
+        if self.chooser.key(k, len(self.servers) + 1) {
+            return true
+        }
+        on_new: bool = self.chooser.at >= len(self.servers)
+        if k == "n" || k == "enter" && on_new {
+            self.open_form(saved.server {}, "")
+        } else if k == "enter" {
+            self.srv = self.servers[self.chooser.at]
+            self.ask_password()
+        } else if k == "e" && !on_new {
+            s: saved.server = self.servers[self.chooser.at]
+            self.open_form(s, s.name)
+        } else if (k == "d" || k == "delete") && !on_new {
+            self.sure = tui.confirm { yes: false }
+            self.forgetting = true
+        }
+        return true
+    }
+
+    fn key_form(k: str): bool {
+        if k == "escape" {
+            self.details = false
+            self.say("", false)
+            return true
+        }
+        if k == "tab" || k == "down" {
+            self.field = (self.field + 1) % 5
+            return true
+        }
+        if k == "shift+tab" || k == "up" {
+            self.field = (self.field + 4) % 5
+            return true
+        }
+        if self.field == 4 {
+            if k == "left" || k == "right" || k == " " {
+                ways: [str] = ["on", "insecure", "off"]
+                at: int = 0
+                ways.walk(i, w) {
+                    if w == self.tls {
+                        at = i
+                    }
+                }
+                if k == "left" {
+                    at = (at + 2) % 3
+                } else {
+                    at = (at + 1) % 3
+                }
+                self.tls = ways[at]
+            } else if k == "enter" && self.form_done() {
+                self.details = false
+                self.ask_password()
+            }
+            return true
+        }
+        if self.fields[self.field].key(k) == "enter" {
+            self.field = self.field + 1
+        }
+        return true
+    }
+
+    fn view_connect(s: tui.screen) {
+        parts: [tui.rect] = s.area().rows([1, 0, 1, 1])
+        s.text(parts[0], " Luma MySQL: connect to a server", s.theme.title)
+        inside: tui.rect = s.box(parts[1], "Servers", s.theme.accent)
+        names: [str] = self.servers.map(fn(x) => "${x.name.rpad(28)} ${x.where().rpad(36)} TLS ${x.tls}")
+        names[] = "+ a new server…"
+        self.chooser.draw(s, inside, names)
+        self.view_message(s, parts[2])
+        help: str = " ↑↓ choose  enter connect  n new  e change  d forget  q quit"
+        if self.details {
+            help = " tab or ↑↓ the next field  ←→ TLS  enter on TLS: connect  esc cancel"
+        } else if self.asking {
+            help = " enter connect  esc cancel"
+        }
+        s.text(parts[3], help, s.theme.dim)
+        if self.details {
+            self.view_form(s)
+        } else if self.asking {
+            self.pw.draw(s, "The password of ${self.srv.where()}:")
+        } else if self.forgetting {
+            self.sure.draw(s, "Forget ${self.servers[self.chooser.at].name}?")
+        }
+    }
+
+    fn view_form(s: tui.screen) {
+        r: tui.rect = s.area().center(larger(smaller(s.w - 4, 80), 20), 9)
+        title: str = "A new server"
+        if self.was != "" {
+            title = self.was
+        }
+        s.fill(r, " ")
+        inside: tui.rect = s.box(r, title, s.theme.accent)
+        labels: [str] = ["Name ", "Host ", "Port ", "User ", "TLS  "]
+        rows: [tui.rect] = inside.rows([1, 1, 1, 1, 1, 0, 1])
+        (0..3).walk(i) {
+            label: str = " ${labels[i]}"
+            if i == self.field {
+                self.fields[i].draw(s, rows[i], label)
+            } else {
+                s.text(rows[i], "${label}${self.fields[i].value}")
+            }
+        }
+        ways: [str] = ["on", "insecure", "off"]
+        x: int = rows[4].x + 6
+        s.at(rows[4].x, rows[4].y, " ${labels[4]}")
+        ways.walk(w) {
+            st: tui.style = s.theme.dim
+            if w == self.tls {
+                st = s.theme.normal
+                if self.field == 4 {
+                    st = s.theme.selected
+                }
+            }
+            s.at(x, rows[4].y, " ${w} ", st)
+            x = x + w.width() + 3
+        }
+        note: str = "Encrypted; the certificate is checked (self-signed is fine on private addresses)."
+        if self.tls == "insecure" {
+            note = "Encrypted; any certificate is taken."
+        } else if self.tls == "off" {
+            note = "Not encrypted: for a server on this computer, or an old one without TLS."
+        }
+        s.text(rows[6], " ${note}", s.theme.dim)
+    }
+
+    // the databases and tables ------------------------------------------------
+
+    // open_base opens a database: its tables on the left
+    fn open_base(name: str) {
+        err: error = nil
+        try err {
+            self.items = data.tables(self.on(), name)
+            self.on().exec("USE ${data.quote(name)}")
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        sql: bool = self.page() == "SQL"
+        self.base = name
+        self.tabs.at = 0
+        if sql {
+            self.tabs.at = 2
+        }
+        self.pick = tui.list { at: 1 }
+        if len(self.items) == 0 {
+            self.pick.at = 0
+        }
+        self.shown = ""
+        self.paging = false
+    }
+
+    fn close_base() {
+        was: str = self.base
+        sql: bool = self.page() == "SQL"
+        self.base = ""
+        self.tabs.at = 0
+        if sql {
+            self.tabs.at = 3
+        }
+        self.read_for = ""
+        self.items = []
+        self.shown = ""
+        self.paging = false
+        self.pick = tui.list {}
+        self.bases.walk(k, b) {
+            if b.name == was {
+                self.pick.at = k
+            }
+        }
+    }
+
+    // reload reads the databases, and the tables of the one open, again
+    fn reload() {
+        err: error = nil
+        try err {
+            self.bases = data.databases(self.on())
+            if self.base != "" {
+                self.items = data.tables(self.on(), self.base)
+            }
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+        self.shown = ""
+    }
+
+    // chosen gives the table chosen on the left
+    fn chosen(): ?data.item {
+        if self.base != "" && self.pick.at >= 1 && self.pick.at <= len(self.items) {
+            return self.items[self.pick.at - 1]
+        }
+        return nil
+    }
+
+    // look reads the pages of the chosen table, once for each table
+    fn look() {
+        it: ?data.item = self.chosen()
+        if it == nil || it.name == self.shown {
+            return
+        }
+        self.shown = it.name
+        self.pg = data.page { size: PAGE }
+        self.colat = 0
+        self.first = 0
+        self.search.clear()
+        self.marks = {}
+        err: error = nil
+        try err {
+            self.cols = data.names(self.on(), self.base, it.name)
+            self.described = data.fields(self.on(), self.base, it.name)
+            self.structure = data.columns(self.on(), self.base, it.name)
+            self.keys = data.indexes(self.on(), self.base, it.name)
+            self.sql = data.ddl(self.on(), self.base, it)
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+        self.read_page()
+        self.reader.top = 0
+    }
+
+    // read_page reads the page of rows pg says
+    fn read_page() {
+        it: ?data.item = self.chosen()
+        if it == nil {
+            return
+        }
+        err: error = nil
+        try err {
+            self.rows, self.total = data.fetch(self.on(), self.base, it.name, self.cols, self.pg)
+        }
+        if err != nil {
+            self.say(err.message, true)
+            self.rows = data.result { header: self.cols }
+            self.total = 0
+        }
+        self.grid = tui.table {}
+    }
+
+    fn next_page(forward: bool) {
+        if forward && self.pg.offset + self.pg.size < self.total {
+            self.pg.offset = self.pg.offset + self.pg.size
+            self.read_page()
+        } else if !forward && self.pg.offset > 0 {
+            self.pg.offset = larger(self.pg.offset - self.pg.size, 0)
+            self.read_page()
+            self.grid.at = len(self.rows.rows) - 1
+        }
+    }
+
+    // sort_by sorts by the chosen column: up, down, then not
+    fn sort_by() {
+        if self.colat >= len(self.cols) {
+            return
+        }
+        c: str = self.cols[self.colat]
+        if self.pg.sort != c {
+            self.pg.sort = c
+            self.pg.down = false
+        } else if !self.pg.down {
+            self.pg.down = true
+        } else {
+            self.pg.sort = ""
+        }
+        self.pg.offset = 0
+        self.read_page()
+    }
+
+    fn open_row() {
+        it: ?data.item = self.chosen()
+        if it == nil || self.grid.at >= len(self.rows.rows) {
+            return
+        }
+        err: error = nil
+        try err {
+            self.one = data.record(self.rows.found[self.grid.at])
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        self.rv = tui.view {}
+        self.reading = true
+    }
+
+    fn view(s: tui.screen) {
+        if self.connecting {
+            self.view_connect(s)
+            return
+        }
+        self.look()
+        self.read_server(false)
+        parts: [tui.rect] = s.area().rows([1, 0, 1, 1])
+        where: str = " Luma MySQL · ${self.srv.where()}"
+        if self.base != "" {
+            where = "${where} · ${self.base}"
+        }
+        s.text(parts[0], where, s.theme.title)
+        sides: [tui.rect] = parts[1].cols([34, 0])
+
+        // the databases, or a database's tables
+        left: tui.style = s.theme.accent
+        if self.paging {
+            left = s.theme.border
+        }
+        names: [str] = []
+        title: str = ""
+        if self.base == "" {
+            self.bases.walk(b) {
+                mark: str = " "
+                if b.system {
+                    mark = "·"
+                }
+                names[] = "${"${mark} ${b.name}".rpad(20)} ${data.size_text(b.bytes).lpad(9)}"
+            }
+            title = "Databases (${len(self.bases)})"
+        } else {
+            names[] = "← databases"
+            self.items.walk(it) {
+                mark: str = " "
+                if it.kind == "view" {
+                    mark = "◇"
+                }
+                count: str = data.about(it.rows)
+                if it.kind == "view" {
+                    count = "" // MySQL doesn't count a view's rows
+                }
+                names[] = "${"${mark} ${it.name}".rpad(22)} ${count.lpad(7)}"
+            }
+            title = "${self.base} (${len(self.items)})"
+        }
+        inside: tui.rect = s.box(sides[0], title, left)
+        self.pick.draw(s, inside, names)
+
+        // the pages: rows, structure, SQL
+        top: [tui.rect] = sides[1].rows([1, 0])
+        self.tabs.draw(s, top[0], self.pages())
+        frame: tui.style = s.theme.border
+        if self.paging {
+            frame = s.theme.accent
+        }
+        it: ?data.item = self.chosen()
+        name: str = ""
+        if it != nil && self.page() != "SQL" {
+            name = it.name
+        } else if self.base == "" && self.page() != "SQL" {
+            name = self.srv.where()
+        }
+        page: tui.rect = s.box(top[1], name, frame)
+        pg: str = self.page()
+        if pg == "Rows" && it != nil {
+            self.view_rows(s, page)
+        } else if pg == "Status" {
+            self.view_status_page(s, page)
+        } else if pg == "Processes" {
+            self.view_sessions(s, page)
+        } else if pg == "Users" {
+            self.view_users(s, page)
+        } else if pg == "Structure" && it != nil {
+            h: int = smaller(len(self.structure.rows) + 1, larger(page.h / 2, 3))
+            k: int = smaller(len(self.keys.rows) + 1, 5)
+            thirds: [tui.rect] = page.rows([h, 1, k, 1, 0])
+            tui.table { choose: false }.draw(s, thirds[0], self.structure.header, self.structure.rows)
+            tui.table { choose: false }.draw(s, thirds[2], self.keys.header, self.keys.rows)
+            self.reader.draw(s, thirds[4].cols([1, 0])[1], self.sql, s.theme.dim)
+        } else if pg == "SQL" {
+            lines: [tui.rect] = page.rows([1, 1, 0])
+            self.line.draw(s, lines[0], "SQL> ")
+            if len(self.answer.header) > 0 {
+                self.results.draw(s, lines[2], self.answer.header, self.answer.rows)
+            }
+        }
+        self.view_status(s, parts[2], it)
+        s.text(parts[3], self.help(), s.theme.dim)
+        if self.reading {
+            self.view_row(s)
+        }
+        if self.changing {
+            self.rf.draw(s, parts[1])
+        }
+        if self.review {
+            self.view_review(s)
+        }
+        if self.prompting {
+            self.prompt.draw(s, self.prompt_title)
+        }
+        if self.choosing {
+            self.view_choosing(s)
+        }
+        if self.job != "" {
+            self.view_job(s)
+        }
+    }
+
+    // view_rows draws a page of rows, from the first column in sight; the
+    // chosen column is marked ▸, the sorted one ▲ or ▼
+    fn view_rows(s: tui.screen, r: tui.rect) {
+        if self.colat < self.first {
+            self.first = self.colat
+        }
+        while self.colat > self.first && !self.fits(r.w) {
+            self.first = self.first + 1
+        }
+        header: [str] = []
+        self.cols.walk(k, c) {
+            if k >= self.first {
+                h: str = c
+                if k == self.colat && self.paging {
+                    h = "▸${h}"
+                }
+                if c == self.pg.sort {
+                    if self.pg.down {
+                        h = "${h} ▼"
+                    } else {
+                        h = "${h} ▲"
+                    }
+                }
+                header[] = h
+            }
+        }
+        cells: [[str]] = self.rows.rows.map(fn(row) => row.part(smaller(self.first, len(row)), len(row)))
+        if len(self.marks) > 0 && len(header) > 0 { // marked rows: ● before the first column
+            header[0] = "  ${header[0]}"
+            with: [[str]] = []
+            cells.walk(k, row) {
+                mark: str = "  "
+                if self.marked(k) {
+                    mark = "● "
+                }
+                out: [str] = []
+                row.walk(i, c) {
+                    if i == 0 {
+                        out[] = "${mark}${c}"
+                    } else {
+                        out[] = c
+                    }
+                }
+                with[] = out
+            }
+            cells = with
+        }
+        self.grid.choose = self.paging
+        if len(cells) == 0 {
+            parts: [tui.rect] = r.rows([1, 0])
+            tui.table { choose: false }.draw(s, parts[0], header, [])
+            empty: str = "No rows."
+            if self.pg.search != "" {
+                empty = "No rows have \"${self.pg.search}\"."
+            }
+            s.text(parts[1], " ${empty}", s.theme.dim)
+            return
+        }
+        self.grid.draw(s, r, header, cells)
+    }
+
+    // fits: whether the chosen column is in sight, from the first one, in w
+    fn fits(w: int): bool {
+        x: int = 1
+        k: int = self.first
+        while k <= self.colat && k < len(self.cols) {
+            width: int = self.cols[k].width() + 3
+            self.rows.rows.walk(row) {
+                if k < len(row) {
+                    width = larger(width, row[k].width())
+                }
+            }
+            x = x + width + 2
+            k = k + 1
+        }
+        return x <= w
+    }
+
+    fn view_status(s: tui.screen, r: tui.rect, it: ?data.item) {
+        if self.message != "" {
+            self.view_message(s, r)
+            return
+        }
+        if it != nil && self.page() == "Rows" {
+            shown: int = len(self.rows.rows)
+            text: str = "no rows"
+            if shown > 0 {
+                text = "rows ${self.pg.offset + 1}–${self.pg.offset + shown} of ${self.total}"
+            }
+            if self.pg.search != "" {
+                text = "${text} with \"${self.pg.search}\""
+            }
+            if self.searching {
+                self.search.draw(s, r, " Search: ")
+                return
+            }
+            s.text(r, " ${text}", s.theme.dim)
+        }
+    }
+
+    fn view_message(s: tui.screen, r: tui.rect) {
+        if self.message == "" {
+            return
+        }
+        st: tui.style = s.theme.dim
+        if self.failed {
+            st = s.theme.alert
+        }
+        s.text(r, " ${self.message.split("\n")[0]}", st)
+    }
+
+    fn help(): str {
+        if self.review {
+            return " enter: run it  esc: don't"
+        }
+        if self.changing {
+            return " Nothing changes before the SQL is shown, and you say so."
+        }
+        if self.reading {
+            return " ↑↓ scroll  e edit  esc back"
+        }
+        if self.job != "" {
+            return " esc stops it"
+        }
+        if self.prompting || self.choosing {
+            return " enter: that  esc: never mind"
+        }
+        if self.paging && self.page() == "SQL" {
+            return " enter run  ↑↓ the results  ctrl+p/ctrl+n earlier SQL  esc back"
+        }
+        if self.paging && self.page() == "Processes" {
+            return " ↑↓ choose  k stop its query  x end the connection  a sleeping too  esc back"
+        }
+        if self.paging && self.page() == "Users" {
+            return " ↑↓ choose  n new user  p password  g give rights  r take rights  d delete  esc back"
+        }
+        if self.paging && self.page() == "Status" {
+            return " read again every 2 seconds  tab: next page  esc back"
+        }
+        if self.paging && self.page() == "Rows" {
+            return " ↑↓←→  s sort  / search  [ ] pages  enter row  e edit  a add  space mark  d delete  esc back"
+        }
+        if self.paging {
+            return " ↑↓ scroll  tab: next page  esc: the tables"
+        }
+        if self.base == "" {
+            return " enter open  n new  d drop  x export  i import  → pages  c connect  q quit"
+        }
+        return " enter: the page  tab: next page  x export  i import  esc databases  q quit"
+    }
+
+    fn view_row(s: tui.screen) {
+        it: ?data.item = self.chosen()
+        r: tui.rect = s.area().inset(2)
+        s.fill(r, " ")
+        name: str = ""
+        if it != nil {
+            name = it.name
+        }
+        inside: tui.rect = s.box(r, "${name}, row ${self.pg.offset + self.grid.at + 1}", s.theme.accent)
+        wide: int = 0
+        self.one.walk(pair) {
+            wide = larger(wide, pair[0].width())
+        }
+        lines: [str] = []
+        self.one.walk(pair) {
+            value: str = pair[1].replace("\n", "\n${"".rpad(wide + 3)}")
+            lines[] = "${pair[0].rpad(wide)}   ${value}"
+        }
+        self.rv.draw(s, inside, lines.join("\n"))
+    }
+
+    fn key(k: str): bool {
+        if self.connecting {
+            if !self.asking && !self.details {
+                self.message = ""
+            }
+            return self.key_connect(k)
+        }
+        self.message = ""
+        if self.review {
+            self.key_review(k)
+            return true
+        }
+        if self.job != "" {
+            if k == "escape" {
+                self.stop_job()
+            }
+            return true
+        }
+        if self.prompting {
+            self.key_prompt(k)
+            return true
+        }
+        if self.choosing {
+            self.key_choosing(k)
+            return true
+        }
+        if self.changing {
+            done: str = self.rf.key(k)
+            if done == "leave" {
+                self.changing = false
+            } else if done == "save" {
+                self.prepare()
+            }
+            return true
+        }
+        if self.reading {
+            if k == "escape" || k == "enter" || k == "q" {
+                self.reading = false
+            } else if k == "e" {
+                self.reading = false
+                self.edit()
+            } else {
+                self.rv.key(k)
+            }
+            return true
+        }
+        if self.searching {
+            done: str = self.search.key(k)
+            if done != "" {
+                self.searching = false
+                if done == "escape" {
+                    self.search.set(self.pg.search)
+                } else {
+                    self.pg.search = self.search.value.trim()
+                    self.pg.offset = 0
+                    self.read_page()
+                }
+            }
+            return true
+        }
+        if k == "tab" || k == "shift+tab" {
+            self.tabs.key(k, len(self.pages()))
+            return true
+        }
+        if self.paging && self.page() == "SQL" { // SQL: the line gets the keys
+            if k == "escape" {
+                self.paging = false
+            } else if k == "ctrl+p" || k == "ctrl+n" {
+                self.recall(k == "ctrl+p")
+            } else if !self.results.key(k, len(self.answer.rows)) && self.line.key(k) == "enter" {
+                self.run(self.line.value.trim())
+            }
+            return true
+        }
+        if k == "q" {
+            return false
+        }
+        if k == "f5" || k == "ctrl+r" {
+            self.reload()
+            self.say("Read again.", false)
+            return true
+        }
+        if k == "c" && !self.paging {
+            c: ?db = self.conn
+            if c != nil {
+                c.close()
+            }
+            self.conn = nil
+            self.connecting = true
+            return true
+        }
+        n_pages: int = len(self.pages())
+        if (k == "1" || k == "2" || k == "3" || k == "4") && convert(k) <= n_pages && (self.chosen() != nil || self.base == "" || convert(k) == n_pages) {
+            self.tabs.at = convert(k) - 1
+            self.paging = true
+            return true
+        }
+        if self.paging {
+            if k == "escape" {
+                self.paging = false
+            } else if self.page() == "Processes" {
+                self.key_sessions(k)
+            } else if self.page() == "Users" {
+                self.key_users(k)
+            } else if self.page() == "Rows" {
+                self.key_rows(k)
+            } else {
+                self.reader.key(k)
+            }
+            return true
+        }
+        if k == "escape" || k == "backspace" || k == "left" {
+            if self.base != "" {
+                self.close_base()
+            }
+            return true
+        }
+        if k == "x" {
+            self.ask_export()
+            return true
+        }
+        if k == "i" {
+            self.ask_import()
+            return true
+        }
+        if self.base == "" && k == "n" {
+            self.ask("A new database: its name", "", "new_db")
+            return true
+        }
+        if self.base == "" && (k == "d" || k == "delete") && self.pick.at < len(self.bases) {
+            b: data.base = self.bases[self.pick.at]
+            self.answers["db"] = b.name
+            self.ask("Dropping ${b.name} deletes its ${b.tables} tables and all their rows, for good. Type its name to go on:", "", "drop_db")
+            return true
+        }
+        if k == "right" && self.base == "" {
+            self.paging = true
+            return true
+        }
+        if k == "enter" || k == "right" {
+            if self.base == "" {
+                if self.pick.at < len(self.bases) {
+                    self.open_base(self.bases[self.pick.at].name)
+                }
+            } else if self.pick.at == 0 {
+                self.close_base()
+            } else {
+                self.paging = true
+            }
+            return true
+        }
+        n: int = len(self.bases)
+        if self.base != "" {
+            n = len(self.items) + 1
+        }
+        self.pick.key(k, n)
+        return true
+    }
+
+    fn key_rows(k: str) {
+        n: int = len(self.rows.rows)
+        if k == "left" {
+            self.colat = larger(self.colat - 1, 0)
+        } else if k == "right" {
+            self.colat = smaller(self.colat + 1, len(self.cols) - 1)
+        } else if k == "home" && self.colat > 0 {
+            self.colat = 0
+        } else if k == "s" {
+            self.sort_by()
+        } else if k == "/" {
+            self.search.set(self.pg.search)
+            self.searching = true
+        } else if k == "]" {
+            self.next_page(true)
+        } else if k == "[" {
+            self.next_page(false)
+        } else if k == "enter" {
+            self.open_row()
+        } else if k == "e" {
+            self.edit()
+        } else if k == "a" || k == "insert" {
+            self.add()
+        } else if k == " " {
+            self.mark()
+        } else if k == "d" || k == "delete" {
+            self.delete_rows()
+        } else if k == "down" && self.grid.at == n - 1 && self.pg.offset + n < self.total {
+            self.next_page(true)
+        } else if k == "up" && self.grid.at == 0 && self.pg.offset > 0 {
+            self.next_page(false)
+        } else {
+            self.grid.key(k, n)
+        }
+    }
+
+    // changing rows -----------------------------------------------------------
+
+    // changeable gives the chosen table, if its rows can be changed: a
+    // table (not a view), with a primary key when keyed
+    fn changeable(keyed: bool): ?data.item {
+        it: ?data.item = self.chosen()
+        if it == nil {
+            return nil
+        }
+        if it.kind == "view" {
+            self.say("${it.name} is a view: its rows are changed in the tables it shows.", true)
+            return nil
+        }
+        if keyed && len(data.primary(self.described)) == 0 {
+            self.say("${it.name} has no primary key, so one row can't be told from another: change it on the SQL page.", true)
+            return nil
+        }
+        return it
+    }
+
+    // edit opens the form on the chosen row
+    fn edit() {
+        it: ?data.item = self.changeable(true)
+        if it == nil || self.grid.at >= len(self.rows.found) {
+            return
+        }
+        self.rf = form.of_row("${it.name}, row ${self.pg.offset + self.grid.at + 1}", self.described, self.rows.found[self.grid.at])
+        self.changing = true
+    }
+
+    // add opens the form on a new row
+    fn add() {
+        it: ?data.item = self.changeable(false)
+        if it == nil {
+            return
+        }
+        self.rf = form.new_row("${it.name}: a new row", self.described)
+        self.changing = true
+    }
+
+    // key_of gives a row's key as text, to know it again
+    fn key_of(row: json): str {
+        return data.primary(self.described).map(fn(k) => data.full(row[k])).join("\t")
+    }
+
+    fn marked(at: int): bool {
+        return at < len(self.rows.found) && has(self.marks, self.key_of(self.rows.found[at]))
+    }
+
+    // mark marks the chosen row, or unmarks it, and goes to the next
+    fn mark() {
+        if self.changeable(true) == nil || self.grid.at >= len(self.rows.found) {
+            return
+        }
+        row: json = self.rows.found[self.grid.at]
+        key: str = self.key_of(row)
+        if has(self.marks, key) {
+            remove(self.marks, key)
+        } else {
+            self.marks[key] = row
+        }
+        self.grid.key("down", len(self.rows.rows))
+        self.say("${len(self.marks)} rows marked: d deletes them", false)
+        if len(self.marks) == 0 {
+            self.say("", false)
+        }
+    }
+
+    // delete_rows shows the DELETE of the marked rows, or of the chosen one
+    fn delete_rows() {
+        it: ?data.item = self.changeable(true)
+        if it == nil || len(self.rows.found) == 0 {
+            return
+        }
+        gone: [json] = []
+        if len(self.marks) > 0 {
+            self.marks.walk(k, row) {
+                gone[] = row
+            }
+        } else {
+            gone[] = self.rows.found[self.grid.at]
+        }
+        self.change = data.delete(self.base, it.name, data.primary(self.described), gone)
+        self.doing = "delete"
+        self.rvw = tui.view { wrap: true }
+        self.review = true
+    }
+
+    // prepare makes the change of the form, and shows its SQL
+    fn prepare() {
+        it: ?data.item = self.chosen()
+        if it == nil {
+            return
+        }
+        named: [str] = []
+        values: [json] = []
+        named, values = self.rf.changes()
+        if self.rf.adding {
+            self.change = data.insert(self.base, it.name, named, values)
+            self.doing = "insert"
+        } else {
+            if len(named) == 0 {
+                self.changing = false
+                self.say("Nothing is changed.", false)
+                return
+            }
+            self.change = data.update(self.base, it.name, data.primary(self.described), self.rows.found[self.grid.at], named, values)
+            self.doing = "update"
+        }
+        self.rvw = tui.view { wrap: true }
+        self.review = true
+    }
+
+    fn key_review(k: str) {
+        if k == "enter" {
+            self.apply()
+        } else if k == "escape" || k == "n" {
+            self.review = false
+        } else {
+            self.rvw.key(k)
+        }
+    }
+
+    // apply runs the change shown; the page is read again
+    fn apply() {
+        self.review = false
+        n: int = 0
+        err: error = nil
+        try err {
+            n = data.apply(self.on(), self.change)
+        }
+        if err != nil {
+            why: str = changing_failed(err.message)
+            if self.changing {
+                self.rf.message = why
+            } else {
+                self.say(why, true)
+            }
+            return
+        }
+        self.history[] = self.change.shown.replace("\n", " ").replace("     ", " ")
+        self.back = 0
+        self.changing = false
+        if self.doing == "server" {
+            self.after_server_change()
+            return
+        }
+        if self.doing == "update" && n == 0 {
+            self.say("No row changed: it was already so, or someone deleted it.", false)
+        } else if self.doing == "update" {
+            self.say("Saved.", false)
+        } else if self.doing == "insert" {
+            id: int = self.on().inserted()
+            self.say("Added.", false)
+            if id > 0 {
+                self.say("Added, with id ${id}.", false)
+            }
+        } else {
+            self.say("Deleted ${n} rows.", false)
+            if n == 1 {
+                self.say("Deleted 1 row.", false)
+            }
+            self.marks = {}
+        }
+        at: int = self.grid.at
+        self.read_page()
+        if len(self.rows.rows) > 0 {
+            self.grid.at = smaller(at, len(self.rows.rows) - 1)
+        }
+    }
+
+    // the server's pages --------------------------------------------------------
+
+    // pages gives the pages on the right: the server's, or a database's
+    fn pages(): [str] {
+        if self.base == "" {
+            return ["Status", "Processes", "Users", "SQL"]
+        }
+        return ["Rows", "Structure", "SQL"]
+    }
+
+    fn page(): str {
+        all: [str] = self.pages()
+        if self.tabs.at < len(all) {
+            return all[self.tabs.at]
+        }
+        return all[len(all) - 1]
+    }
+
+    // read_server reads what the server's page shows: when it is new, or,
+    // for the status and the processes, again (timer)
+    fn read_server(timer: bool) {
+        pg: str = self.page()
+        if self.base != "" || self.conn == nil || pg == "SQL" {
+            return
+        }
+        if !timer && self.read_for == pg || timer && pg == "Users" {
+            return
+        }
+        self.read_for = pg
+        err: error = nil
+        try err {
+            if pg == "Status" {
+                self.facts = admin.status(self.on())
+            } else if pg == "Processes" {
+                self.sessions = admin.processes(self.on(), self.all_sessions)
+                self.sgrid.fit(len(self.sessions))
+            } else {
+                self.accts = admin.accounts(self.on())
+                self.agrid.fit(len(self.accts))
+                self.read_rights()
+            }
+        }
+        if err != nil {
+            self.say("${pg}: ${err.message}", true)
+        }
+    }
+
+    // read_rights reads what the chosen account may do
+    fn read_rights() {
+        self.rights = []
+        a: ?admin.account = self.account()
+        if a == nil {
+            return
+        }
+        err: error = nil
+        try err {
+            self.rights = admin.grants(self.on(), a)
+        }
+        if err != nil {
+            self.rights = [err.message]
+        }
+    }
+
+    fn account(): ?admin.account {
+        if self.agrid.at < len(self.accts) {
+            return self.accts[self.agrid.at]
+        }
+        return nil
+    }
+
+    fn view_status_page(s: tui.screen, r: tui.rect) {
+        y: int = r.y
+        self.facts.walk(f) {
+            if y >= r.y + r.h {
+                stop
+            }
+            line: tui.rect = tui.rect { x: r.x + 1, y: y, w: r.w - 1, h: 1 }
+            s.text(line, "${f.name.rpad(17)} ${f.value}", s.theme.normal)
+            y = y + 1
+            if f.note != "" && y < r.y + r.h {
+                st: tui.style = s.theme.dim
+                if f.bad {
+                    st = s.theme.alert
+                }
+                s.text(tui.rect { x: r.x + 19, y: y, w: r.w - 19, h: 1 }, f.note, st)
+                y = y + 1
+            }
+        }
+    }
+
+    fn view_sessions(s: tui.screen, r: tui.rect) {
+        rows: [[str]] = []
+        self.sessions.walk(p) {
+            what: str = p.command
+            if p.state != "" && p.command != "Sleep" {
+                what = "${what}: ${p.state}"
+            }
+            if p.mine {
+                what = "this app"
+            }
+            from: str = p.host
+            if from.contains(":") && !from.starts("[") && len(from.split(":")) == 2 {
+                from = from.split(":")[0]
+            }
+            rows[] = ["${p.id}", p.user, p.dbname, admin.span(p.time), data.cell(what, 24), data.cell(p.info.replace("\n", " "), 50), from]
+        }
+        self.sgrid.choose = self.paging
+        if len(rows) == 0 {
+            parts: [tui.rect] = r.rows([1, 0])
+            tui.table { choose: false }.draw(s, parts[0], ["Id", "User", "Database", "Time", "Doing", "Query", "From"], [])
+            s.text(parts[1], " Nothing runs now. a shows the sleeping connections too.", s.theme.dim)
+            return
+        }
+        self.sgrid.draw(s, r, ["Id", "User", "Database", "Time", "Doing", "Query", "From"], rows)
+    }
+
+    fn view_users(s: tui.screen, r: tui.rect) {
+        rows: [[str]] = []
+        self.accts.walk(a) {
+            mark: str = " "
+            if a.system {
+                mark = "·"
+            }
+            locked: str = ""
+            if a.locked {
+                locked = "locked"
+            }
+            rows[] = ["${mark} ${a.user}", a.host, a.plugin, locked]
+        }
+        h: int = smaller(len(rows) + 1, larger(r.h / 2, 3))
+        parts: [tui.rect] = r.rows([h, 1, 1, 0])
+        was: int = self.agrid.at
+        self.agrid.choose = self.paging
+        self.agrid.draw(s, parts[0], ["User", "From", "Login with", ""], rows)
+        if self.agrid.at != was {
+            self.read_rights()
+        }
+        a: ?admin.account = self.account()
+        if a != nil {
+            s.text(parts[2], " What ${a.user}@${a.host} may do:", s.theme.dim)
+            r3: tui.rect = parts[3].cols([1, 0])[1]
+            lines: [str] = []
+            self.rights.walk(g) {
+                tui.wrap(g, larger(r3.w - 1, 10)).walk(l) {
+                    lines[] = l
+                }
+            }
+            s.text(r3, lines.join("\n"), s.theme.normal)
+        }
+    }
+
+    fn key_sessions(k: str) {
+        if k == "a" {
+            self.all_sessions = !self.all_sessions
+            self.read_for = ""
+            self.read_server(false)
+            return
+        }
+        if self.sgrid.at >= len(self.sessions) || k != "k" && k != "x" {
+            self.sgrid.key(k, len(self.sessions))
+            return
+        }
+        p: admin.session = self.sessions[self.sgrid.at]
+        if p.mine {
+            self.say("That is this app's own connection.", true)
+        } else if k == "k" {
+            self.server_review(admin.stop_query(p.id))
+        } else {
+            self.server_review(admin.end_connection(p.id))
+        }
+    }
+
+    fn key_users(k: str) {
+        if k == "n" {
+            self.ask("A new user: the name it logs in with", "", "user_name")
+            return
+        }
+        a: ?admin.account = self.account()
+        if a == nil || k != "p" && k != "g" && k != "r" && k != "d" && k != "delete" {
+            if self.agrid.key(k, len(self.accts)) {
+                self.read_rights()
+            }
+            return
+        }
+        name: str = "${a.user}@${a.host}"
+        if k == "p" {
+            self.ask_secret("A new password for ${name}:", "pw")
+        } else if k == "g" {
+            self.offer("Rights for ${name}, on which database?", self.base_names(), "grant_db")
+        } else if k == "r" {
+            self.offer("Take ${name}'s rights away, on which database?", self.base_names(), "revoke_db")
+        } else {
+            self.server_review(admin.drop_user(a))
+        }
+    }
+
+    // base_names gives the databases to give rights on: all of them first
+    fn base_names(): [str] {
+        out: [str] = ["all databases (*.*)"]
+        self.bases.walk(b) {
+            if !b.system {
+                out[] = b.name
+            }
+        }
+        return out
+    }
+
+    // questions ------------------------------------------------------------------
+
+    fn ask(title: str, value: str, then: str) {
+        self.prompt = tui.ask {}
+        self.prompt.line.set(value)
+        self.prompt_title = title
+        self.then = then
+        self.prompting = true
+    }
+
+    fn ask_secret(title: str, then: str) {
+        self.ask(title, "", then)
+        self.prompt.line.secret = true
+    }
+
+    fn offer(title: str, options: [str], then: str) {
+        self.options = options
+        self.opt = tui.list {}
+        self.choose_title = title
+        self.then = then
+        self.choosing = true
+    }
+
+    fn key_prompt(k: str) {
+        a: str = self.prompt.key(k)
+        if a == "enter" {
+            self.prompting = false
+            self.answered(self.then, self.prompt.line.value)
+        } else if a == "escape" {
+            self.prompting = false
+            self.answers = {}
+        }
+    }
+
+    fn key_choosing(k: str) {
+        if k == "escape" {
+            self.choosing = false
+            self.answers = {}
+        } else if k == "enter" && self.opt.at < len(self.options) {
+            self.choosing = false
+            self.answered(self.then, self.options[self.opt.at])
+        } else {
+            self.opt.key(k, len(self.options))
+        }
+    }
+
+    fn view_choosing(s: tui.screen) {
+        wide: int = smaller(larger(self.choose_title.width(), 30), s.w - 8)
+        self.options.walk(o) {
+            wide = smaller(larger(wide, o.width() + 2), s.w - 8)
+        }
+        title: [str] = tui.wrap(self.choose_title, wide)
+        h: int = smaller(len(self.options) + len(title) + 3, s.h - 2)
+        r: tui.rect = s.area().center(wide + 4, h)
+        s.fill(r, " ")
+        inside: tui.rect = s.box(r, "", s.theme.accent)
+        parts: [tui.rect] = inside.rows([len(title), 1, 0])
+        s.text(parts[0].cols([1, 0])[1], title.join("\n"), s.theme.normal)
+        self.opt.draw(s, parts[2], self.options)
+    }
+
+    // answered goes on with an answer: then says to what question
+    fn answered(then: str, v: str) {
+        a: ?admin.account = self.account()
+        if then == "new_db" && v.trim() != "" {
+            self.server_review(admin.create_database(v.trim()))
+        } else if then == "drop_db" {
+            if v.trim() == self.answers["db"] {
+                self.server_review(admin.drop_database(self.answers["db"]))
+            } else {
+                self.say("The name wasn't typed as it is: nothing is dropped.", true)
+            }
+        } else if then == "export" && v.trim() != "" {
+            self.start_export(v.trim())
+        } else if then == "import_file" {
+            if v == "another file…" {
+                self.ask("The file to import into ${self.answers["db"]}:", "", "import")
+            } else {
+                self.answered("import", v)
+            }
+        } else if then == "import" && v.trim() != "" {
+            self.answers["file"] = v.trim()
+            self.offer("Import ${v.trim()} into ${self.answers["db"]}? Tables of the same name are replaced by the file's.", ["Import", "Cancel"], "import_go")
+        } else if then == "import_go" && v == "Import" {
+            self.start_import(self.answers["file"])
+        } else if then == "user_name" && v.trim() != "" {
+            self.answers["user"] = v.trim()
+            self.ask("From where may ${v.trim()} log in? localhost: only this computer; %: from anywhere; or an address like 10.0.0.%", "localhost", "user_host")
+        } else if then == "user_host" && v.trim() != "" {
+            self.answers["host"] = v.trim()
+            self.ask_secret("The password of ${self.answers["user"]}:", "user_pw")
+        } else if then == "user_pw" || then == "pw" {
+            if v == "" {
+                self.say("A password can't be empty: nothing is changed.", true)
+                return
+            }
+            self.answers["pw"] = v
+            self.ask_secret("The password again, to be sure:", "${then}2")
+        } else if then == "user_pw2" || then == "pw2" {
+            if v != self.answers["pw"] {
+                self.say("The two passwords weren't the same: nothing is changed.", true)
+            } else if then == "user_pw2" {
+                self.server_review(admin.create_user(self.answers["user"], self.answers["host"], v))
+            } else if a != nil {
+                self.server_review(admin.set_password(a, v))
+            }
+            self.answers = {}
+        } else if then == "grant_db" {
+            self.answers["db"] = v
+            if v.starts("all databases") {
+                self.answers["db"] = "*"
+            }
+            self.offer("What may it do there?", ["read: see the rows (SELECT)", "change: see and change rows (SELECT, INSERT, UPDATE, DELETE)", "all: everything, tables and rights too (ALL PRIVILEGES)"], "grant_level")
+        } else if then == "grant_level" && a != nil {
+            self.server_review(admin.grant(a, v.split(":")[0], self.answers["db"]))
+        } else if then == "revoke_db" && a != nil {
+            where: str = v
+            if v.starts("all databases") {
+                where = "*"
+            }
+            self.server_review(admin.revoke(a, where))
+        }
+    }
+
+    fn server_review(c: data.change) {
+        self.change = c
+        self.doing = "server"
+        self.rvw = tui.view { wrap: true }
+        self.review = true
+    }
+
+    // after_server_change reads again what a change of the server changed
+    fn after_server_change() {
+        self.say("Done.", false)
+        self.answers = {}
+        err: error = nil
+        try err {
+            self.bases = data.databases(self.on())
+        }
+        n: int = len(self.bases)
+        if self.base != "" {
+            n = len(self.items) + 1
+        }
+        self.pick.fit(n)
+        self.read_for = ""
+        self.read_server(false)
+    }
+
+    // export and import -------------------------------------------------------------
+
+    // ask_export asks where to export the chosen database, or table
+    fn ask_export() {
+        dbname: str = self.base
+        only: str = ""
+        if dbname == "" {
+            if self.pick.at >= len(self.bases) {
+                return
+            }
+            dbname = self.bases[self.pick.at].name
+        } else {
+            it: ?data.item = self.chosen()
+            if it != nil && it.kind == "table" {
+                only = it.name
+            }
+        }
+        self.answers["db"] = dbname
+        self.answers["only"] = only
+        name: str = dbname
+        what: str = "the database ${dbname}"
+        if only != "" {
+            name = "${dbname}-${only}"
+            what = "the table ${only}"
+        }
+        now: datetime = datetime.now()
+        here: str = convert(folder.current())
+        self.ask("Export ${what} into the file (in ${here}):", "${name}-${now.format("YYYY-MM-DD-hhmm")}.sql", "export")
+    }
+
+    fn start_export(path: str) {
+        err: error = nil
+        try err {
+            self.exp = dump.export(self.on(), self.answers["db"], self.answers["only"], path, self.srv.where())
+            self.job = "export"
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+    }
+
+    // ask_import asks which .sql file to import into the chosen database
+    fn ask_import() {
+        dbname: str = self.base
+        if dbname == "" {
+            if self.pick.at >= len(self.bases) {
+                return
+            }
+            dbname = self.bases[self.pick.at].name
+        }
+        self.answers["db"] = dbname
+        found: [str] = []
+        folder(".").files().walk(f) {
+            if f.name().lower().ends(".sql") {
+                found[] = f.name()
+            }
+        }
+        if len(found) == 0 {
+            self.ask("Import a file into ${dbname}: its path (there are no .sql files here)", "", "import")
+            return
+        }
+        found[] = "another file…"
+        self.offer("Import which file into ${dbname}?", found, "import_file")
+    }
+
+    fn start_import(path: str) {
+        err: error = nil
+        try err {
+            self.imp = dump.read_in(self.on(), self.answers["db"], path)
+            self.job = "import"
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+    }
+
+    // work does a piece of the export or import under way
+    fn work() {
+        done: bool = false
+        err: error = nil
+        try err {
+            if self.job == "export" {
+                done = self.exp.step(self.on())
+            } else {
+                done = self.imp.step(self.on())
+            }
+        }
+        if err != nil {
+            self.job = ""
+            self.say(err.message, true)
+            self.after_import()
+            return
+        }
+        if !done {
+            return
+        }
+        if self.job == "export" {
+            self.say("Exported: ${self.exp.rows} rows, into ${self.exp.path} (${data.size_text(file(self.exp.path).size())}).", false)
+            self.job = ""
+        } else {
+            self.job = ""
+            self.after_import()
+            self.say("Imported: ${self.imp.statements} statements from ${self.imp.path}.", false)
+        }
+    }
+
+    // after_import reads the databases and tables again
+    fn after_import() {
+        err: error = nil
+        try err {
+            self.bases = data.databases(self.on())
+            if self.base != "" {
+                self.items = data.tables(self.on(), self.base)
+                self.on().exec("USE ${data.quote(self.base)}")
+            }
+        }
+        self.shown = ""
+    }
+
+    fn stop_job() {
+        err: error = nil
+        if self.job == "export" {
+            try err {
+                self.on().exec("SET time_zone = @luma_tz")
+            }
+            self.say("Stopped: ${self.exp.path} has only what was written so far.", true)
+        } else {
+            try err {
+                self.on().exec("SET time_zone = @luma_tz, FOREIGN_KEY_CHECKS = 1")
+            }
+            self.say("Stopped at line ${self.imp.at}: the statements before it have run.", true)
+            self.after_import()
+        }
+        self.job = ""
+    }
+
+    fn view_job(s: tui.screen) {
+        title: str = "Exporting ${self.answers["db"]} into ${self.exp.path}"
+        doing: str = self.exp.doing()
+        if self.job == "import" {
+            title = "Importing ${self.imp.path} into ${self.answers["db"]}"
+            doing = self.imp.doing()
+        }
+        w: int = smaller(larger(title.width(), 40) + 6, s.w - 4)
+        r: tui.rect = s.area().center(w, 6)
+        s.fill(r, " ")
+        inside: tui.rect = s.box(r, "", s.theme.accent)
+        parts: [tui.rect] = inside.rows([1, 1, 1, 1])
+        s.text(parts[0].cols([1, 0])[1], title, s.theme.normal)
+        s.text(parts[1].cols([1, 0])[1], doing, s.theme.dim)
+        s.text(parts[3].cols([1, 0])[1], "esc stops it", s.theme.dim)
+    }
+
+    // view_review shows the SQL of a change, to run it or not
+    fn view_review(s: tui.screen) {
+        lines: [str] = self.change.shown.split("\n")
+        wide: int = 30
+        lines.walk(l) {
+            wide = larger(wide, l.width())
+        }
+        w: int = smaller(wide + 6, s.w - 4)
+        h: int = smaller(len(lines) + 6, s.h - 2)
+        r: tui.rect = s.area().center(w, h)
+        s.fill(r, " ")
+        title: str = "This SQL will run"
+        if self.doing == "delete" {
+            title = "Delete ${self.change.rows} rows? This SQL will run"
+            if self.change.rows == 1 {
+                title = "Delete this row? This SQL will run"
+            }
+        }
+        inside: tui.rect = s.box(r, title, s.theme.accent)
+        parts: [tui.rect] = inside.rows([1, 0, 1, 1])
+        self.rvw.draw(s, parts[1].cols([2, 0])[1], self.change.shown)
+        s.text(parts[3], "  enter: run it   esc: don't", s.theme.dim)
+    }
+
+    fn keeps_ctrl_c(): bool {
+        return self.changing && self.rf.lines // the editor copies with it
+    }
+
+    // run runs the SQL typed, and keeps it in the history
+    fn run(sql: str) {
+        if sql == "" {
+            return
+        }
+        self.history[] = sql
+        self.back = 0
+        err: error = nil
+        try err {
+            r: data.result = data.run(self.on(), sql)
+            if r.changed >= 0 {
+                self.answer = data.result {}
+                self.say("${r.changed} rows changed", false)
+                self.reload()
+            } else {
+                self.answer = r
+                self.results = tui.table {}
+                self.say("${len(r.rows)} rows", false)
+            }
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+    }
+
+    // recall puts earlier SQL on the line (ctrl+p), or later (ctrl+n)
+    fn recall(earlier: bool) {
+        if earlier && self.back < len(self.history) {
+            self.back = self.back + 1
+        } else if !earlier && self.back > 0 {
+            self.back = self.back - 1
+        }
+        if self.back == 0 {
+            self.line.clear()
+        } else {
+            self.line.set(self.history[len(self.history) - self.back])
+        }
+    }
+}
+
+// changing_failed says why a change didn't happen, in plain words where
+// MySQL's are hard
+fn changing_failed(msg: str): str {
+    if msg.contains("1451") {
+        return "Other rows point to this one (a foreign key), so it stays: change or delete those first. (${msg})"
+    }
+    if msg.contains("1452") {
+        return "That value points to a row that isn't there (a foreign key). (${msg})"
+    }
+    if msg.contains("1062") {
+        return "Another row has that value already, and the column takes each value once. (${msg})"
+    }
+    if msg.contains("1364") || msg.contains("1048") {
+        return "A column needs a value. (${msg})"
+    }
+    if msg.contains("1142") {
+        return "This user may not change this table. (${msg})"
+    }
+    return msg
+}
+
+// plain says what a failed connection means, and what to do
+fn plain(msg: str, s: saved.server): str {
+    if msg.contains("1045") {
+        return "${s.user} can't log in with that password (or not from this computer): ${msg}"
+    }
+    if msg.contains("refused") {
+        return "Nothing answers on ${s.host}:${s.port}: is the server running, on that port? (${msg})"
+    }
+    if msg.contains("doesn't offer TLS") {
+        return "This server has no TLS: set TLS to off (only on this computer or a network you trust). (${msg})"
+    }
+    if msg.contains("needs TLS") {
+        return "This server sends the password only encrypted: set TLS to on or insecure. (${msg})"
+    }
+    if msg.contains("certificate") {
+        return "The server's certificate isn't trusted here: TLS insecure takes it (still encrypted). (${msg})"
+    }
+    return msg
+}
+
+fn larger(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn smaller(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+home: str = env.get("HOME")
+if home == "" {
+    home = env.get("USERPROFILE").replace("\\", "/")
+}
+b: browser = browser {}
+b.start("${home}/.config/luma-mysql/servers")
+given: str = flag("connect", "")
+if given != "" {
+    b.srv = saved.parse(given)
+    b.ask_password()
+}
+tui.run(b)
+c: ?db = b.conn
+if c != nil {
+    c.close()
+}

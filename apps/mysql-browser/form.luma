@@ -1,0 +1,365 @@
+// form: a row of a table to change or add, a column a line. It knows no
+// database: it starts from the columns (and the row), and gives back the
+// columns that changed and their values.
+//
+//   ↑ ↓, tab      the column           typing        its value
+//   ctrl+n        NULL (and back)      ctrl+d        its default (adding)
+//   ctrl+e        a text in lines      ctrl+s        save
+//   escape        leave (twice when something changed)
+import "tui"
+import "data"
+
+// A column of the form, with its value.
+pub obj field {
+    col: data.column = data.column {}
+    line: tui.input = tui.input {}
+    null: bool = false
+    dflt: bool = false     // adding: left out, so the column's default
+    many: bool = false     // the text has line breaks: changed with ctrl+e
+    text: str = ""         // the value, when many
+    size: int = 0          // bytes: how many (they aren't changed here)
+    was: str = ""          // the value before, when changing a row
+    was_null: bool = false
+
+    fn value(): str {
+        if self.many {
+            return self.text
+        }
+        return self.line.value
+    }
+
+    // fixed: whether the form can't change it (bytes, or made from other columns)
+    fn fixed(): bool {
+        return self.col.bytes || self.col.made
+    }
+
+    // changed: whether it is to be written
+    fn changed(adding: bool): bool {
+        if self.fixed() {
+            return false
+        }
+        if adding {
+            return !self.dflt
+        }
+        if self.null || self.was_null {
+            return self.null != self.was_null
+        }
+        return self.value() != self.was
+    }
+
+    // sent gives the value as it goes to the server
+    fn sent(): json {
+        if self.null {
+            nothing: json = convert("null")
+            return nothing
+        }
+        v: str = self.value()
+        if self.col.kind.lower().starts("bit") { // a number, not the letters of one
+            n: int = 0
+            err: error = nil
+            try err {
+                n = convert(v.trim())
+            }
+            if err == nil {
+                j: json = n
+                return j
+            }
+        }
+        j: json = v
+        return j
+    }
+
+    // shown gives the value for a line of the form
+    fn shown(): str {
+        if self.col.made {
+            return "(made from other columns)"
+        }
+        if self.dflt {
+            return "(default: ${self.col.describe()})"
+        }
+        if self.col.bytes {
+            return "(${self.size} bytes: not changed here)"
+        }
+        if self.null {
+            return "NULL"
+        }
+        return self.value().replace("\r\n", "↵").replace("\n", "↵")
+    }
+}
+
+pub obj form {
+    title: str = ""
+    adding: bool = false
+    fields: [field] = []
+    at: int = 0
+    top: int = 0
+    lines: bool = false       // the editor is open, on fields[at]
+    ed: tui.editor = tui.editor {}
+    leaving: bool = false     // escape once with changes: again leaves
+    message: str = ""
+
+    // changes gives the columns to write, and their values
+    fn changes(): ([str], [json]) {
+        names: [str] = []
+        values: [json] = []
+        self.fields.walk(f) {
+            if f.changed(self.adding) {
+                names[] = f.col.name
+                values[] = f.sent()
+            }
+        }
+        return names, values
+    }
+
+    fn any(): bool {
+        found: bool = false
+        self.fields.walk(f) {
+            if f.changed(self.adding) {
+                found = true
+            }
+        }
+        return found
+    }
+
+    // key: "save", "leave", or "" for keys the form keeps
+    fn key(k: str): str {
+        self.message = ""
+        if self.lines {
+            if k == "escape" || k == "ctrl+s" {
+                f: field = self.fields[self.at]
+                f.text = self.ed.text()
+                f.many = true
+                f.null = false
+                f.dflt = false
+                self.lines = false
+            } else {
+                self.ed.key(k)
+            }
+            return ""
+        }
+        if k == "escape" {
+            if self.any() && !self.leaving {
+                self.leaving = true
+                self.message = "Something is changed: escape again leaves without saving, ctrl+s saves."
+                return ""
+            }
+            return "leave"
+        }
+        self.leaving = false
+        if k == "ctrl+s" {
+            return "save"
+        }
+        n: int = len(self.fields)
+        if k == "down" || k == "tab" {
+            self.at = (self.at + 1) % n
+            return ""
+        }
+        if k == "up" || k == "shift+tab" {
+            self.at = (self.at + n - 1) % n
+            return ""
+        }
+        f: field = self.fields[self.at]
+        if f.fixed() {
+            if k.width() == 1 || k == "backspace" || k == "ctrl+n" || k == "ctrl+e" {
+                self.message = "${f.col.name} isn't changed here."
+            }
+            return ""
+        }
+        if k == "ctrl+n" {
+            if !f.col.nulls {
+                self.message = "${f.col.name} can't be NULL."
+            } else {
+                f.null = !f.null
+                f.dflt = false
+            }
+            return ""
+        }
+        if k == "ctrl+d" {
+            if !self.adding {
+                self.message = "ctrl+d is for a new row: its default."
+            } else if !f.col.has_default {
+                self.message = "${f.col.name} has no default: it needs a value."
+            } else {
+                f.dflt = true
+                f.null = false
+            }
+            return ""
+        }
+        if k == "ctrl+e" {
+            self.ed = tui.editor {}
+            self.ed.set(f.value())
+            self.lines = true
+            return ""
+        }
+        if f.many {
+            if k.width() == 1 || k == "backspace" {
+                self.message = "This text has lines: ctrl+e changes it."
+            }
+            return ""
+        }
+        before: str = f.line.value
+        if f.line.key(k) == "enter" {
+            self.at = (self.at + 1) % n
+            return ""
+        }
+        if f.line.value != before || (f.null || f.dflt) && k.width() == 1 {
+            f.null = false
+            f.dflt = false
+        }
+        return ""
+    }
+
+    fn help(): str {
+        if self.lines {
+            return " esc or ctrl+s: back to the form"
+        }
+        keys: str = " ↑↓ column  ctrl+s save  ctrl+n NULL  ctrl+e text in lines  esc leave"
+        if self.adding {
+            keys = " ↑↓ column  ctrl+s add it  ctrl+n NULL  ctrl+d default  ctrl+e lines  esc leave"
+        }
+        return keys
+    }
+
+    // draw draws the form over r
+    fn draw(s: tui.screen, r: tui.rect) {
+        s.fill(r, " ")
+        inside: tui.rect = s.box(r, self.title, s.theme.accent)
+        if self.lines {
+            parts: [tui.rect] = inside.rows([1, 0, 1])
+            f: field = self.fields[self.at]
+            s.text(parts[0], " ${f.col.name}  ${f.col.kind}", s.theme.dim)
+            self.ed.draw(s, parts[1])
+            s.text(parts[2], self.help(), s.theme.dim)
+            return
+        }
+        parts: [tui.rect] = inside.rows([0, 1, 1])
+        rows: int = parts[0].h
+        if self.at < self.top {
+            self.top = self.at
+        }
+        if self.at >= self.top + rows {
+            self.top = self.at - rows + 1
+        }
+        wide: int = 4
+        kinds: int = 4
+        self.fields.walk(f) {
+            wide = larger(wide, f.col.name.width())
+            kinds = larger(kinds, f.col.kind.width())
+        }
+        kinds = smaller(kinds, 16)
+        self.fields.walk(k, f) {
+            if k < self.top || k >= self.top + rows {
+                skip
+            }
+            y: int = parts[0].y + k - self.top
+            mark: str = " "
+            if f.changed(self.adding) {
+                mark = "•"
+            }
+            label: str = "${mark}${f.col.name.rpad(wide)}  ${cut(f.col.kind, kinds).rpad(kinds)}  "
+            line: tui.rect = tui.rect { x: parts[0].x, y: y, w: parts[0].w, h: 1 }
+            plain: bool = f.null || f.dflt || f.many || f.fixed()
+            if k == self.at && !plain {
+                f.line.draw(s, line, label)
+            } else {
+                s.text(line, label, s.theme.normal)
+                st: tui.style = s.theme.normal
+                if plain {
+                    st = s.theme.dim
+                }
+                if k == self.at {
+                    st = s.theme.selected
+                }
+                v: tui.rect = tui.rect { x: line.x + label.width(), y: y, w: larger(line.w - label.width(), 0), h: 1 }
+                s.text(v, cut(f.shown(), v.w), st)
+            }
+        }
+        if self.message != "" {
+            s.text(parts[1], " ${self.message}", s.theme.alert)
+        }
+        s.text(parts[2], self.help(), s.theme.dim)
+    }
+}
+
+// of_row gives the form for a row of a table: its values to change
+pub fn of_row(title: str, cols: [data.column], row: json): form {
+    f: form = form { title: title }
+    cols.walk(c) {
+        fl: field = field { col: c }
+        v: json = row[c.name]
+        if v.kind() == "null" {
+            fl.null = true
+            fl.was_null = true
+        } else if c.bytes {
+            t: str = convert(v)
+            b: [byte] = convert(t)
+            fl.size = len(b)
+        } else {
+            fl.was = data.full(v)
+            if fl.was.contains("\n") {
+                fl.many = true
+                fl.text = fl.was
+            } else {
+                fl.line.set(fl.was)
+            }
+        }
+        f.fields[] = fl
+    }
+    f.at = first_free(f)
+    return f
+}
+
+// new_row gives the form for a new row: each column its default, or empty
+pub fn new_row(title: str, cols: [data.column]): form {
+    f: form = form { title: title, adding: true }
+    cols.walk(c) {
+        f.fields[] = field { col: c, dflt: c.has_default }
+    }
+    f.at = first_free(f)
+    return f
+}
+
+// first_free: the first field to type in: one that needs a value, else
+// one that can change
+fn first_free(f: form): int {
+    at: int = -1
+    f.fields.walk(k, fl) {
+        if at < 0 && !fl.fixed() && !fl.dflt && !fl.col.auto {
+            at = k
+        }
+    }
+    if at < 0 {
+        at = 0
+    }
+    return at
+}
+
+fn cut(s: str, w: int): str {
+    if s.width() <= w {
+        return s
+    }
+    out: [str] = []
+    used: int = 0
+    s.chars().walk(ch) {
+        if used + ch.width() > w - 1 {
+            stop
+        }
+        out[] = ch
+        used = used + ch.width()
+    }
+    return "${out.join("")}…"
+}
+
+fn larger(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn smaller(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}

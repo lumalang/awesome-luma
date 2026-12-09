@@ -48,6 +48,91 @@ with SQLite and HTML templates.
 </tr>
 </table>
 
+### Terminal
+
+<table>
+<tr>
+<td width="300"><a href="apps/containers/"><img src="apps/containers/screenshot.svg" alt="Luma Containers"></a></td>
+<td>
+
+**[Luma Containers](apps/containers/)**: Docker in the terminal, on the
+server or from your computer over SSH. Containers grouped by Compose
+project, start, stop and restart, logs that follow as lines come, a
+container built again from its Compose files, and the images no container
+needs. About 1,700 lines with the tui and ssh mods.
+
+**Shows:** terminal apps · running commands · SSH · tests
+
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="300"><a href="apps/mysql-browser/"><img src="apps/mysql-browser/screenshot.svg" alt="Luma MySQL"></a></td>
+<td>
+
+**[Luma MySQL](apps/mysql-browser/)**: MySQL and MariaDB in the terminal,
+in place of phpMyAdmin. Databases, tables, rows (sorted, searched, changed
+in a form that shows its SQL before it runs), any SQL typed in, export and
+import of `.sql` files, and the server's status, processes and users.
+Run it on the server over SSH: no web page, no open port. About 3,500
+lines with the tui and mysql mods: no MySQL library.
+
+**Shows:** terminal apps · MySQL · transactions · tests
+
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="300"><a href="apps/files/"><img src="apps/files/screenshot.svg" alt="Luma Files"></a></td>
+<td>
+
+**[Luma Files](apps/files/)**: a file manager for the terminal, with two
+panels. Mark, sort, copy and move with progress, view (bytes as hex),
+edit in its own editor or yours, run commands in a panel's folder, and
+open a server's files in a panel over SFTP or FTP. About 2,900 lines with
+the tui, sftp and ftp mods.
+
+**Shows:** terminal apps · files and folders · running programs · SFTP and FTP · tests
+
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="300"><a href="apps/sqlite-browser/"><img src="apps/sqlite-browser/screenshot.svg" alt="Luma SQLite"></a></td>
+<td>
+
+**[Luma SQLite](apps/sqlite-browser/)**: a database browser for the
+terminal. Tables and views, their rows and schema, and any SQL typed
+in; a picker for the databases on the disk, and new ones made; in about
+820 lines with the tui and sqlite mods: no SQLite library.
+
+**Shows:** terminal apps · SQLite · tests
+
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="300"><a href="apps/chat/"><img src="apps/chat/screenshot.svg" alt="Luma Chat"></a></td>
+<td>
+
+**[Luma Chat](apps/chat/)**: a chat in the terminal, over TCP. The first
+one to start opens the room, the others come in; messages arrive while
+you type. Server and client in one program of about 520 lines.
+
+**Shows:** terminal apps · TCP servers · background work · tests
+
+</td>
+</tr>
+</table>
+
 ### From the community
 
 *None yet. Yours could be the first: see [Add yours](#add-yours).*
@@ -127,6 +212,20 @@ models with [`gguf`](mods/gguf.luma). `luma get` fetches these for you.
 |---|---|---|
 | [**table**](mods/table.luma) | Tables of data, like pandas. Read CSV, sort, group, join and sum. | [Docs](https://luma-lang.com/docs/data/table/) |
 | [**zip**](mods/zip.luma) | Reading and writing `.zip` archives. | [Docs](https://luma-lang.com/docs/data/zip/) |
+
+#### Network
+
+| Mod | What it does | Docs |
+|---|---|---|
+| [**ssh**](mods/ssh.luma) | An SSH client: checks the server against known_hosts, logs in with a password or a key, runs commands. | [Docs](https://luma-lang.com/docs/web-and-network/ssh/) |
+| [**sftp**](mods/sftp.luma) | Files on a server over SSH: list, read, write, download and upload, as fast as OpenSSH's sftp. | [Docs](https://luma-lang.com/docs/web-and-network/sftp/) |
+| [**ftp**](mods/ftp.luma) | FTP servers, encrypted (FTPS) by default, with the sftp mod's methods; plain FTP for old devices. | [Docs](https://luma-lang.com/docs/web-and-network/ftp/) |
+
+#### Terminal
+
+| Mod | What it does | Docs |
+|---|---|---|
+| [**tui**](mods/tui.luma) | Full-screen terminal apps: boxes, colors, lists, inputs, tables, tabs and dialogs, in any language. | [Docs](https://luma-lang.com/docs/programs/tui/) |
 
 ### From the community
 

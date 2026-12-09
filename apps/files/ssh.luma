@@ -1,0 +1,1555 @@
+// ssh: an SSH client. It connects, checks that the server is the one it
+// was before (~/.ssh/known_hosts, as ssh does), logs in with a password
+// or a key, and runs commands. mods/sftp.luma moves files over it.
+//
+//   import "ssh"
+//   conn: ssh.conn = ssh.connect("example.com")         // or "example.com:2222"
+//   conn.login("mari", "secret")                        // or conn.login_key("mari", key)
+//   r: ssh.result = conn.run("uptime")
+//   print(r.output)
+//   conn.close()
+//
+// The server's key: connect(address) goes on only if it is in
+// ~/.ssh/known_hosts (error UNKNOWN if the server isn't there, CHANGED if
+// its key is another one: someone may be in between). connect(address,
+// "SHA256:...") trusts the key with that fingerprint (ssh shows it, and
+// ssh-keygen -lf on the server); connect(address, "any") trusts any key,
+// and conn.known says "known", "new" or "changed", so a program can ask
+// its user, and conn.remember() adds it to known_hosts.
+//
+// Tunnels, as ssh -L makes them: conn.forward("localhost", 3306) gives a
+// port on 127.0.0.1 of this computer; what connects there reaches port
+// 3306 of the server. They go in coroutines beside the program, until
+// conn.close().
+//
+// Speaks: curve25519-sha256; host keys ssh-ed25519, ecdsa-sha2-nistp256/
+// 384, rsa-sha2-512/256 and ssh-rsa; aes128-gcm and aes256-gcm
+// (@openssh.com). Servers from OpenSSH 6.5 (2014) on have these. Not yet:
+// chacha20-poly1305 alone, aes-ctr with hmac, compression, remote
+// forwarding (ssh -R).
+
+pub lock UNKNOWN: int = 100 // the server's key isn't in known_hosts
+pub lock CHANGED: int = 101 // the server's key isn't the one known (or given)
+pub lock LOGIN: int = 102   // the server refused the login
+pub lock FAILED: int = 103  // the connection failed, or the server said no
+
+lock VERSION: str = "SSH-2.0-Luma_ssh_1.0"
+lock WINDOW: int = 2097152  // what a channel may send us before we ask for more
+lock MAX_PACKET: int = 32768
+
+// messages (RFC 4250)
+lock DISCONNECT: int = 1
+lock IGNORE: int = 2
+lock UNIMPLEMENTED: int = 3
+lock DEBUG: int = 4
+lock SERVICE_REQUEST: int = 5
+lock SERVICE_ACCEPT: int = 6
+lock EXT_INFO: int = 7
+lock KEXINIT: int = 20
+lock NEWKEYS: int = 21
+lock ECDH_INIT: int = 30
+lock ECDH_REPLY: int = 31
+lock AUTH_REQUEST: int = 50
+lock AUTH_FAILURE: int = 51
+lock AUTH_SUCCESS: int = 52
+lock AUTH_BANNER: int = 53
+lock AUTH_INFO: int = 60      // keyboard-interactive's questions (and PK_OK)
+lock AUTH_ANSWERS: int = 61
+lock GLOBAL_REQUEST: int = 80
+lock REQUEST_FAILURE: int = 82
+lock OPEN: int = 90
+lock OPEN_OK: int = 91
+lock OPEN_FAILURE: int = 92
+lock WINDOW_ADJUST: int = 93
+lock DATA: int = 94
+lock EXTENDED_DATA: int = 95
+lock EOF: int = 96
+lock CLOSE: int = 97
+lock REQUEST: int = 98
+lock SUCCESS: int = 99
+lock FAILURE: int = 100
+
+lock KEX_ALGS: str = "curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c"
+lock HOST_ALGS: str = "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256,ssh-rsa"
+lock CIPHERS: str = "aes128-gcm@openssh.com,aes256-gcm@openssh.com"
+lock MACS: str = "hmac-sha2-256,hmac-sha2-512,hmac-sha1" // not used with GCM, but named
+
+// What a command gave.
+pub obj result {
+    output: str = ""   // what it wrote to its standard output
+    errors: str = ""   // ... and to its standard error
+    code: int = -1     // its exit code (-1: it was ended by a signal)
+    signal: str = ""   // the signal that ended it ("TERM", "KILL" ...)
+}
+
+// One direction's AES-GCM key: the nonce is 4 fixed bytes and an 8-byte
+// counter, one more for each packet.
+obj seal {
+    on: bool = false
+    key: str = ""
+    fixed: str = ""
+    hi: int = 0
+    lo: int = 0
+}
+
+// A channel: a command, or a subsystem such as sftp.
+obj chan {
+    ours: int = 0
+    theirs: int = 0
+    window: int = 0      // what we may still send
+    max: int = 0         // the most they take in one packet
+    local: int = 0       // what they may still send us
+    pending: ?buffer = nil
+    errors: ?buffer = nil
+    answer: int = -1     // to our request: 1 yes, 0 no, -1 not yet
+    open: int = -1       // 1 when confirmed, 0 if refused
+    why: str = ""
+    eof: bool = false
+    closed: bool = false
+    sent_close: bool = false
+    code: int = -1
+    signal: str = ""
+}
+
+pub obj conn {
+    host: str = ""
+    port: int = 22
+    server: str = ""        // the server's version: SSH-2.0-OpenSSH_9.6 ...
+    server_key: str = ""    // its key, as known_hosts writes it: ssh-ed25519 AAAA...
+    fingerprint: str = ""   // SHA256:... as ssh shows it
+    known: str = ""         // "known", "new" or "changed" (see connect)
+    banner: str = ""        // what the server said before the login, if anything
+    user: str = ""
+    sock: ?tcp = nil
+    id: str = ""            // the session id: the first exchange hash
+    mine: str = ""          // our version line
+    sig_algs: str = ""      // the signatures the server takes for logins
+    out: seal = seal {}
+    in: seal = seal {}
+    chans: [chan] = []
+    next_chan: int = 0
+    serviced: bool = false
+    done: bool = false
+    exchanging: bool = false // in kex: its messages are for it
+    exchanges: int = 0       // key exchanges so far (the server asks for more on long connections)
+    reading: bool = false    // a coroutine reads a message: the others wait for it
+    sending: bool = false    // a coroutine sends one: the others wait their turn
+    listeners: [tcp.listener] = [] // of the tunnels (forward): closed by close
+
+    // login logs in with a password: the method "password", or the
+    // server's questions (keyboard-interactive) answered with it.
+    fn login(user: str, password: str) {
+        self.service()
+        self.user = user
+        m: buffer = msg(AUTH_REQUEST)
+        put(m, user)
+        put(m, "ssh-connection")
+        put(m, "password")
+        m.write(0, 1)
+        put(m, password)
+        self.send(m)
+        methods: str = self.auth_answer()
+        if methods == "" {
+            return
+        }
+        if listed(methods, "keyboard-interactive") {
+            m = msg(AUTH_REQUEST)
+            put(m, user)
+            put(m, "ssh-connection")
+            put(m, "keyboard-interactive")
+            put(m, "")
+            put(m, "")
+            self.send(m)
+            while true {
+                a: buffer = self.next()
+                t: int = a.read(1)
+                if t == AUTH_SUCCESS {
+                    return
+                } else if t == AUTH_FAILURE {
+                    stop
+                } else if t == AUTH_INFO {
+                    name: str = take(a)
+                    text: str = take(a)
+                    lang: str = take(a)
+                    n: int = a.read(4)
+                    r: buffer = msg(AUTH_ANSWERS)
+                    r.write(n, 4)
+                    k: int = 0
+                    while k < n {
+                        question: str = take(a)
+                        echo: int = a.read(1)
+                        put(r, password)
+                        k = k + 1
+                    }
+                    self.send(r)
+                } else {
+                    self.fail(FAILED, "an unexpected answer to the login (message ${t})")
+                }
+            }
+        }
+        self.fail(LOGIN, "${self.where()} refused the password for ${user} (it takes: ${methods})")
+    }
+
+    // login_key logs in with a private key: OpenSSH's (~/.ssh/id_ed25519)
+    // or PEM, with its password if it has one.
+    fn login_key(user: str, key: str, password: str = "") {
+        self.service()
+        self.user = user
+        k: str = key
+        if password != "" || key.contains("OPENSSH PRIVATE KEY") {
+            k = crypto.unlock(key, password)
+        }
+        line: [str] = crypto.public(k, "openssh").split(" ")
+        kind: str = line[0]
+        blob: buffer = line[1].unbase64()
+        alg: str = kind
+        how: str = ""
+        if kind == "ssh-rsa" {
+            alg = "rsa-sha2-256"
+            how = "sha256"
+            if listed(self.sig_algs, "rsa-sha2-512") {
+                alg = "rsa-sha2-512"
+                how = "sha512"
+            } else if self.sig_algs != "" && !listed(self.sig_algs, "rsa-sha2-256") {
+                alg = "ssh-rsa"
+                how = "sha1"
+            }
+        } else if kind == "ecdsa-sha2-nistp384" {
+            how = "sha384"
+        } else if kind == "ecdsa-sha2-nistp256" {
+            how = "sha256"
+        }
+        body: buffer = buffer()
+        body.big()
+        put(body, user)
+        put(body, "ssh-connection")
+        put(body, "publickey")
+        body.write(1, 1)
+        put(body, alg)
+        put_bytes(body, blob)
+        signed: buffer = buffer()
+        signed.big()
+        put(signed, self.id)
+        signed.write(AUTH_REQUEST, 1)
+        signed.write(body)
+        sig: buffer = crypto.sign(signed, k, how)
+        if kind.starts("ecdsa") {
+            sig = ecdsa_blob(sig)
+        }
+        sb: buffer = buffer()
+        sb.big()
+        put(sb, alg)
+        put_bytes(sb, sig)
+        m: buffer = msg(AUTH_REQUEST)
+        m.write(body)
+        put_bytes(m, sb)
+        self.send(m)
+        methods: str = self.auth_answer()
+        if methods != "" {
+            self.fail(LOGIN, "${self.where()} refused the key for ${user} (${kind}; it takes: ${methods})")
+        }
+    }
+
+    // run runs a command, with input as its standard input, and waits
+    // until it ends.
+    fn run(command: str, input: str = ""): result {
+        c: chan = self.session()
+        r: buffer = self.request(c, "exec")
+        put(r, command)
+        self.send(r)
+        self.wait_answer(c, "the command")
+        if input != "" {
+            self.send_data(c, buffer(input))
+        }
+        e: buffer = msg(EOF)
+        e.write(c.theirs, 4)
+        self.send_on(c, e) // not if the command has ended already, and the channel closed
+        while !c.closed {
+            self.pump()
+        }
+        res: result = result { code: c.code, signal: c.signal }
+        p: ?buffer = c.pending
+        if p != nil {
+            o: str = p.read()
+            res.output = o
+        }
+        q: ?buffer = c.errors
+        if q != nil {
+            o: str = q.read()
+            res.errors = o
+        }
+        self.forget(c)
+        return res
+    }
+
+    // subsystem starts a subsystem ("sftp") on a channel of its own: its
+    // number, for write, read and finish.
+    fn subsystem(name: str): int {
+        c: chan = self.session()
+        r: buffer = self.request(c, "subsystem")
+        put(r, name)
+        self.send(r)
+        self.wait_answer(c, "the subsystem ${name}")
+        return c.ours
+    }
+
+    // start starts a command on a channel of its own, without waiting for
+    // it to end, and gives the channel's number: what the command writes
+    // comes with more, input goes to it with write, eof says no more
+    // input comes, and wait_end gives its exit code.
+    fn start(command: str): int {
+        c: chan = self.session()
+        r: buffer = self.request(c, "exec")
+        put(r, command)
+        self.send(r)
+        self.wait_answer(c, "the command")
+        return c.ours
+    }
+
+    // more waits until the command on a channel writes something, and
+    // gives what it wrote, its output and then its errors; "" when it has
+    // ended and everything was given.
+    fn more(ch: int): str {
+        c: chan = self.chan_of(ch)
+        while held(c) == 0 && held_errors(c) == 0 && !c.eof && !c.closed && !self.done {
+            self.pump()
+        }
+        out: str = ""
+        p: ?buffer = c.pending
+        if p != nil {
+            o: str = p.read()
+            out = o
+            c.pending = nil
+        }
+        q: ?buffer = c.errors
+        if q != nil {
+            e: str = q.read()
+            out = "${out}${e}"
+            c.errors = nil
+        }
+        return out
+    }
+
+    // eof tells the command on a channel that no more input comes.
+    fn eof(ch: int) {
+        c: chan = self.chan_of(ch)
+        if c.sent_close || c.closed {
+            return // closing already: nothing may follow a CLOSE
+        }
+        e: buffer = msg(EOF)
+        e.write(c.theirs, 4)
+        self.send_on(c, e)
+    }
+
+    // wait_end waits until the command on a channel has ended, and gives
+    // its exit code (-1 if a signal ended it); the channel is gone then.
+    fn wait_end(ch: int): int {
+        c: chan = self.chan_of(ch)
+        while !c.closed && !self.done {
+            self.pump()
+        }
+        self.forget(c)
+        return c.code
+    }
+
+    // write sends data on a channel.
+    fn write(ch: int, data: buffer) {
+        self.send_data(self.chan_of(ch), data)
+    }
+
+    // read gives the next n bytes from a channel; it waits for them.
+    fn read(ch: int, n: int): buffer {
+        c: chan = self.chan_of(ch)
+        while held(c) < n {
+            if c.closed || c.eof {
+                self.fail(FAILED, "${self.where()} closed the channel")
+            }
+            self.pump()
+        }
+        p: ?buffer = c.pending
+        out: buffer = buffer()
+        if p != nil {
+            piece_raw: str = p.read(n)
+            piece: buffer = buffer(piece_raw)
+            out = piece
+            if p.remaining() == 0 {
+                c.pending = nil // all read: its memory goes
+            }
+        }
+        return out
+    }
+
+    // finish closes a channel.
+    fn finish(ch: int) {
+        c: chan = self.chan_of(ch)
+        if !c.sent_close && !self.done {
+            c.sent_close = true // before sending, which may let another coroutine read their CLOSE
+            m: buffer = msg(CLOSE)
+            m.write(c.theirs, 4)
+            self.send(m)
+        }
+        while !c.closed && !self.done {
+            self.pump()
+        }
+        self.forget(c)
+    }
+
+    // remember adds the server's key to ~/.ssh/known_hosts.
+    fn remember() {
+        path: str = known_hosts()
+        dir: str = path.part(0, len(path) - len("known_hosts") - 1)
+        if !folder(dir).exists() {
+            folder(dir).make()
+        }
+        file(path).add("${host_name(self.host, self.port)} ${self.server_key}")
+        self.known = "known"
+    }
+
+    // close says goodbye and closes the connection.
+    fn close() {
+        if self.done {
+            return
+        }
+        err: error = nil
+        try err {
+            m: buffer = msg(DISCONNECT)
+            m.write(11, 4)
+            put(m, "bye")
+            put(m, "")
+            self.send(m)
+        }
+        self.done = true
+        self.listeners.walk(l) {
+            e: error = nil
+            try e {
+                l.close()
+            }
+        }
+        self.listeners = []
+        s: ?tcp = self.sock
+        if s != nil {
+            s.close()
+        }
+    }
+
+    // forward makes a tunnel, as ssh -L does: a program on this computer
+    // that connects to 127.0.0.1 at the port it gives (local, or a free
+    // one when 0) reaches host:port as the server sees it ("localhost" is
+    // the server itself). Each connection gets a channel of its own; they
+    // go in coroutines beside the program, until close.
+    fn forward(host: str, port: int, local: int = 0): int {
+        if !self.serviced {
+            throw error(FAILED, "ssh: log in first: conn.login or conn.login_key")
+        }
+        l: tcp.listener = tcp.listen("127.0.0.1", local)
+        self.listeners[] = l
+        spawn(forwarding, self, l, host, port)
+        return l.port()
+    }
+
+    // ---- inside ----
+
+    fn where(): str {
+        if self.port == 22 {
+            return self.host
+        }
+        return "${self.host}:${self.port}"
+    }
+
+    fn fail(code: int, why: str) {
+        if code == FAILED || code == CHANGED || code == UNKNOWN {
+            self.done = true
+            s: ?tcp = self.sock
+            if s != nil {
+                err: error = nil
+                try err {
+                    s.close()
+                }
+            }
+        }
+        throw error(code, "ssh: ${why}")
+    }
+
+    fn tcp_of(): tcp {
+        s: ?tcp = self.sock
+        if s == nil || self.done {
+            throw error(FAILED, "ssh: the connection to ${self.where()} is closed")
+        }
+        return s
+    }
+
+    // send sends a message (a packet: its length, padding, and once the
+    // keys are made, sealed with AES-GCM).
+    fn send(payload: buffer) {
+        self.turn(payload)
+        self.send_turn(payload)
+    }
+
+    // send_on sends a message of a channel, unless the channel closed
+    // while it waited its turn (nothing may follow a CLOSE: the server
+    // would end the connection); false then.
+    fn send_on(c: chan, payload: buffer): bool {
+        self.turn(payload)
+        if c.sent_close || c.closed {
+            return false
+        }
+        self.send_turn(payload)
+        return true
+    }
+
+    // turn waits until a message may go: whole messages, one at a time;
+    // during a key exchange only its own
+    fn turn(payload: buffer) {
+        payload.reset()
+        kind: int = payload.read(1)
+        payload.reset()
+        while self.sending || self.exchanging && kind >= AUTH_REQUEST {
+            wait(0.001)
+        }
+    }
+
+    // send_turn sends, once it is its turn (no waiting in between)
+    fn send_turn(payload: buffer) {
+        self.sending = true
+        err: error = nil
+        try err {
+            self.send_now(payload)
+        }
+        self.sending = false
+        if err != nil {
+            throw err
+        }
+    }
+
+    fn send_now(payload: buffer) {
+        s: tcp = self.tcp_of()
+        n: int = len(payload)
+        block: int = 8
+        head: int = 5
+        if self.out.on {
+            block = 16
+            head = 1
+        }
+        pad: int = block - ((head + n) % block)
+        if pad < 4 {
+            pad = pad + block
+        }
+        body: buffer = buffer()
+        body.big()
+        body.write(pad, 1)
+        body.write(payload)
+        padding: buffer = crypto.random(pad)
+        body.write(padding)
+        size: buffer = buffer()
+        size.big()
+        size.write(1 + n + pad, 4)
+        if !self.out.on {
+            size.write(body)
+            s.write(size)
+            return
+        }
+        sealed: buffer = crypto.encrypt(body, self.out.key, nonce(self.out), size)
+        s.write(size)
+        s.write(sealed)
+    }
+
+    // packet reads the next message, as it came.
+    fn packet(): buffer {
+        s: tcp = self.tcp_of()
+        size: buffer = s.read(4)
+        size.big()
+        n: int = size.read(4)
+        if n < 5 || n > 262144 {
+            self.fail(FAILED, "a packet from ${self.where()} of ${n} bytes: not SSH, or broken")
+        }
+        body: buffer = buffer()
+        if self.in.on {
+            sealed: buffer = s.read(n + 16)
+            err: error = nil
+            try err {
+                plain: buffer = crypto.decrypt(sealed, self.in.key, nonce(self.in), size)
+                body = plain
+            }
+            if err != nil {
+                self.fail(FAILED, "a packet from ${self.where()} didn't decrypt: it was changed on the way")
+            }
+        } else {
+            plain: buffer = s.read(n)
+            body = plain
+        }
+        body.big()
+        pad: int = body.read(1)
+        payload_raw: str = body.read(n - 1 - pad)
+        payload: buffer = buffer(payload_raw)
+        payload.big()
+        return payload
+    }
+
+    // next gives the next message that isn't the transport's own: it
+    // answers those, and makes new keys when the server asks.
+    fn next(): buffer {
+        while true {
+            m: buffer = self.packet()
+            t: int = m.read(1)
+            if t == IGNORE || t == DEBUG || t == UNIMPLEMENTED {
+                skip
+            }
+            if t == DISCONNECT {
+                code: int = m.read(4)
+                why: str = take(m)
+                self.fail(FAILED, "${self.where()} closed the connection: ${why} (${code})")
+            }
+            if t == EXT_INFO {
+                n: int = m.read(4)
+                k: int = 0
+                while k < n {
+                    name: str = take(m)
+                    value: str = take(m)
+                    if name == "server-sig-algs" {
+                        self.sig_algs = value
+                    }
+                    k = k + 1
+                }
+                skip
+            }
+            if t == KEXINIT && !self.exchanging {
+                m.reset()
+                self.kex(m)
+                skip
+            }
+            if t == AUTH_BANNER {
+                b: str = take(m)
+                self.banner = "${self.banner}${b}"
+                skip
+            }
+            if t == GLOBAL_REQUEST {
+                name: str = take(m)
+                want: int = m.read(1)
+                if want == 1 {
+                    self.send(msg(REQUEST_FAILURE))
+                }
+                skip
+            }
+            m.reset()
+            return m
+        }
+        return buffer()
+    }
+
+    // expect gives the next message, which must be of type t.
+    fn expect(t: int, what: str): buffer {
+        m: buffer = self.next()
+        got: int = m.read(1)
+        if got != t {
+            self.fail(FAILED, "${self.where()} sent message ${got} where ${what} (${t}) should be")
+        }
+        return m
+    }
+
+    // kex makes new keys: theirs is the server's KEXINIT if it came first.
+    fn kex(theirs: buffer) {
+        self.exchanging = true
+        known_algs: str = host_algs_for(self.host, self.port)
+        mine: buffer = msg(KEXINIT)
+        cookie: buffer = crypto.random(16)
+        mine.write(cookie)
+        put(mine, KEX_ALGS)
+        put(mine, known_algs)
+        put(mine, CIPHERS)
+        put(mine, CIPHERS)
+        put(mine, MACS)
+        put(mine, MACS)
+        put(mine, "none")
+        put(mine, "none")
+        put(mine, "")
+        put(mine, "")
+        mine.write(0, 1)
+        mine.write(0, 4)
+        self.send(mine)
+        their: buffer = theirs
+        if len(their) == 0 {
+            their = self.expect(KEXINIT, "its KEXINIT")
+        }
+        their.reset()
+        their.skip(17) // the type and the cookie
+        kex_alg: str = self.choose(KEX_ALGS, take(their), "key exchange")
+        host_alg: str = self.choose(known_algs, take(their), "host key")
+        c_out: str = self.choose(CIPHERS, take(their), "cipher")
+        c_in: str = self.choose(CIPHERS, take(their), "cipher")
+        their.reset()
+        i_s: str = their.read()
+        mine.reset()
+        i_c: str = mine.read()
+
+        secret: buffer = crypto.random(32)
+        q_c: buffer = crypto.x25519(secret)
+        e: buffer = msg(ECDH_INIT)
+        put_bytes(e, q_c)
+        self.send(e)
+        r: buffer = self.expect(ECDH_REPLY, "the key exchange's reply")
+        k_s: str = take(r)
+        q_s: str = take(r)
+        sig_blob: str = take(r)
+        shared: buffer = buffer()
+        err: error = nil
+        try err {
+            sh: buffer = crypto.x25519(secret, q_s)
+            shared = sh
+        }
+        if err != nil {
+            self.fail(FAILED, "${self.where()} sent a key that can't be used")
+        }
+        k: str = mpint(convert_str(shared))
+        h: buffer = buffer()
+        h.big()
+        put(h, self.mine)
+        put(h, self.server)
+        put(h, i_c)
+        put(h, i_s)
+        put(h, k_s)
+        put_bytes(h, q_c)
+        put(h, q_s)
+        put(h, k)
+        hash: buffer = crypto.sha256(h)
+        hh: str = convert_str(hash)
+        self.check_host(k_s, host_alg, sig_blob, hh)
+        if self.id == "" {
+            self.id = hh
+        }
+        self.send(msg(NEWKEYS))
+        self.out = make_seal(k, hh, self.id, "A", "C", c_out)
+        self.expect(NEWKEYS, "NEWKEYS")
+        self.in = make_seal(k, hh, self.id, "B", "D", c_in)
+        self.exchanging = false
+        self.exchanges = self.exchanges + 1
+    }
+
+    // choose gives the first of ours the server has too.
+    fn choose(ours: str, theirs: str, what: str): str {
+        t: [str] = theirs.split(",")
+        found: str = ""
+        ours.split(",").walk(o) {
+            if found == "" && listed(theirs, o) {
+                found = o
+            }
+        }
+        if found == "" {
+            self.fail(FAILED, "${self.where()} and Luma have no ${what} in common (it has ${theirs}; Luma has ${ours})")
+        }
+        return found
+    }
+
+    // check_host checks the server's signature of the exchange, and on
+    // the first exchange notes its key and whether it is known.
+    fn check_host(k_s: str, alg: str, sig_blob: str, h: str) {
+        kb: buffer = buffer(k_s)
+        kb.big()
+        kind: str = take(kb)
+        line: str = "${kind} ${k_s.base64()}"
+        sb: buffer = buffer(sig_blob)
+        sb.big()
+        sig_alg: str = take(sb)
+        sig: str = take(sb)
+        if sig_alg != alg {
+            self.fail(FAILED, "${self.where()} signed with ${sig_alg}, not ${alg}")
+        }
+        how: str = ""
+        data: buffer = buffer(sig)
+        if alg == "rsa-sha2-256" || alg == "ecdsa-sha2-nistp256" {
+            how = "sha256"
+        } else if alg == "rsa-sha2-512" {
+            how = "sha512"
+        } else if alg == "ssh-rsa" {
+            how = "sha1"
+        } else if alg == "ecdsa-sha2-nistp384" {
+            how = "sha384"
+        }
+        if alg.starts("ecdsa") {
+            size: int = 32
+            if alg == "ecdsa-sha2-nistp384" {
+                size = 48
+            }
+            data = ecdsa_raw(sig, size)
+        }
+        if !crypto.signed(buffer(h), data, line, how) {
+            self.fail(FAILED, "${self.where()}'s signature of the key exchange is wrong: someone may be in between")
+        }
+        if self.server_key != "" {
+            if self.server_key != line {
+                self.fail(CHANGED, "${self.where()} changed its key during the connection")
+            }
+            return
+        }
+        self.server_key = line
+        fp: buffer = crypto.sha256(k_s)
+        self.fingerprint = "SHA256:${fp.base64().replace("=", "")}"
+    }
+
+    fn service() {
+        if self.serviced {
+            return
+        }
+        m: buffer = msg(SERVICE_REQUEST)
+        put(m, "ssh-userauth")
+        self.send(m)
+        self.expect(SERVICE_ACCEPT, "the login's acceptance")
+        self.serviced = true
+    }
+
+    // auth_answer waits for the answer to a login: "" if it worked, or
+    // the methods the server takes.
+    fn auth_answer(): str {
+        while true {
+            m: buffer = self.next()
+            t: int = m.read(1)
+            if t == AUTH_SUCCESS {
+                return ""
+            }
+            if t == AUTH_FAILURE {
+                return take(m)
+            }
+            if t == AUTH_INFO { // the password must be changed
+                self.fail(LOGIN, "${self.where()} wants a new password for ${self.user}: log in with ssh once to change it")
+            }
+            self.fail(FAILED, "an unexpected answer to the login (message ${t})")
+        }
+        return ""
+    }
+
+    // session opens a channel for a command or a subsystem.
+    fn session(): chan {
+        return self.open_channel("session", buffer())
+    }
+
+    // open_channel opens a channel of a kind: session, direct-tcpip (then
+    // extra says where to)
+    fn open_channel(kind: str, extra: buffer): chan {
+        if !self.serviced {
+            throw error(FAILED, "ssh: log in first: conn.login or conn.login_key")
+        }
+        c: chan = chan { ours: self.next_chan, local: WINDOW }
+        self.next_chan = self.next_chan + 1
+        self.chans[] = c
+        m: buffer = msg(OPEN)
+        put(m, kind)
+        m.write(c.ours, 4)
+        m.write(WINDOW, 4)
+        m.write(MAX_PACKET, 4)
+        m.write(extra)
+        self.send(m)
+        while c.open < 0 {
+            self.pump()
+        }
+        if c.open == 0 {
+            self.forget(c)
+            throw error(FAILED, "ssh: ${self.where()} didn't open a channel: ${c.why}")
+        }
+        return c
+    }
+
+    fn request(c: chan, kind: str): buffer {
+        m: buffer = msg(REQUEST)
+        m.write(c.theirs, 4)
+        put(m, kind)
+        m.write(1, 1)
+        c.answer = -1
+        return m
+    }
+
+    fn wait_answer(c: chan, what: str) {
+        while c.answer < 0 && !c.closed {
+            self.pump()
+        }
+        if c.answer != 1 {
+            self.forget(c)
+            throw error(FAILED, "ssh: ${self.where()} refused ${what}")
+        }
+    }
+
+    fn send_data(c: chan, data: buffer) {
+        data.reset()
+        while data.remaining() > 0 {
+            while c.window <= 0 && !c.closed {
+                self.pump()
+            }
+            if c.closed || c.sent_close {
+                self.fail(FAILED, "${self.where()} closed the channel")
+            }
+            n: int = data.remaining()
+            if n > c.window {
+                n = c.window
+            }
+            if n > c.max {
+                n = c.max
+            }
+            piece_raw: str = data.read(n)
+            piece: buffer = buffer(piece_raw)
+            m: buffer = msg(DATA)
+            m.write(c.theirs, 4)
+            put_bytes(m, piece)
+            if !self.send_on(c, m) {
+                self.fail(FAILED, "${self.where()} closed the channel")
+            }
+            c.window = c.window - n
+        }
+    }
+
+    fn chan_of(ch: int): chan {
+        found: ?chan = nil
+        self.chans.walk(c) {
+            if c.ours == ch {
+                found = c
+            }
+        }
+        if found == nil {
+            throw error(FAILED, "ssh: no channel ${ch}")
+        }
+        return found
+    }
+
+    fn forget(c: chan) {
+        keep: [chan] = []
+        self.chans.walk(x) {
+            if x.ours != c.ours {
+                keep[] = x
+            }
+        }
+        self.chans = keep
+    }
+
+    // pump reads one message for the channels; if another coroutine is
+    // reading one, it waits a moment instead (the caller looks again).
+    fn pump() {
+        if self.reading {
+            wait(0.001)
+            return
+        }
+        self.reading = true
+        m: buffer = buffer()
+        err: error = nil
+        try err {
+            m = self.next()
+        }
+        self.reading = false
+        if err != nil {
+            throw err
+        }
+        self.take_message(m)
+    }
+
+    fn take_message(m: buffer) {
+        t: int = m.read(1)
+        if t == OPEN {
+            kind: str = take(m)
+            sender: int = m.read(4)
+            f: buffer = msg(OPEN_FAILURE)
+            f.write(sender, 4)
+            f.write(1, 4)
+            put(f, "not taken")
+            put(f, "")
+            self.send(f)
+            return
+        }
+        if t < OPEN_OK || t > FAILURE {
+            self.fail(FAILED, "${self.where()} sent message ${t} where a channel's should be")
+        }
+        id: int = m.read(4)
+        found: ?chan = nil
+        self.chans.walk(x) {
+            if x.ours == id {
+                found = x
+            }
+        }
+        if found == nil {
+            return // a channel already forgotten: what still came for it goes
+        }
+        c: chan = found
+        if t == OPEN_OK {
+            c.theirs = m.read(4)
+            c.window = m.read(4)
+            c.max = m.read(4)
+            c.open = 1
+        } else if t == OPEN_FAILURE {
+            code: int = m.read(4)
+            c.why = take(m)
+            c.open = 0
+        } else if t == WINDOW_ADJUST {
+            more: int = m.read(4)
+            c.window = c.window + more
+        } else if t == DATA || t == EXTENDED_DATA {
+            if t == EXTENDED_DATA {
+                kind: int = m.read(4)
+            }
+            d: buffer = take_bytes(m)
+            if t == DATA {
+                c.pending = joined(c.pending, d)
+            } else {
+                c.errors = joined(c.errors, d)
+            }
+            c.local = c.local - len(d) // kept here, so the server may send more
+            if c.local < WINDOW / 2 {
+                a: buffer = msg(WINDOW_ADJUST)
+                a.write(c.theirs, 4)
+                a.write(WINDOW - c.local, 4)
+                c.local = WINDOW
+                self.send_on(c, a)
+            }
+        } else if t == EOF {
+            c.eof = true
+        } else if t == CLOSE {
+            c.closed = true
+            if !c.sent_close {
+                c.sent_close = true
+                r: buffer = msg(CLOSE)
+                r.write(c.theirs, 4)
+                self.send(r)
+            }
+        } else if t == REQUEST {
+            kind: str = take(m)
+            want: int = m.read(1)
+            if kind == "exit-status" {
+                c.code = m.read(4)
+            } else if kind == "exit-signal" {
+                c.signal = take(m)
+                c.code = -1
+            }
+            if want == 1 {
+                f: buffer = msg(FAILURE)
+                f.write(c.theirs, 4)
+                self.send(f)
+            }
+        } else if t == SUCCESS {
+            c.answer = 1
+        } else if t == FAILURE {
+            c.answer = 0
+        }
+    }
+}
+
+// forwarding takes the connections of a tunnel, until the listener is
+// closed (conn.close)
+fn forwarding(c: conn, l: tcp.listener, host: str, port: int) {
+    while !c.done {
+        client: ?tcp = accepted(l)
+        if client == nil {
+            return // closed
+        }
+        spawn(tunnel, c, client, host, port)
+    }
+}
+
+// accepted gives the next connection to a listener; nil once it is closed
+fn accepted(l: tcp.listener): ?tcp {
+    got: ?tcp = nil
+    err: error = nil
+    try err {
+        got = l.accept()
+    }
+    return got
+}
+
+// tunnel carries one connection: its bytes go to host:port through a
+// direct-tcpip channel, and the answers come back
+fn tunnel(c: conn, client: tcp, host: str, port: int) {
+    where: buffer = buffer()
+    where.big()
+    put(where, host)
+    where.write(port, 4)
+    from: str = client.peer()
+    from_port: int = 0
+    e: error = nil
+    try e {
+        from_port = convert(from.part(from.index(":") + 1, len(from)))
+    }
+    put(where, "127.0.0.1")
+    where.write(from_port, 4)
+    ch: chan = chan {}
+    err: error = nil
+    try err {
+        ch = c.open_channel("direct-tcpip", where)
+    }
+    if err != nil {
+        client.close()
+        return
+    }
+    spawn(tunnel_up, c, client, ch.ours)
+    try err {
+        while true { // their answers, to the client
+            while held(ch) == 0 && !ch.eof && !ch.closed && !c.done {
+                c.pump()
+            }
+            p: ?buffer = ch.pending
+            if p == nil || held(ch) == 0 {
+                stop
+            }
+            ch.pending = nil // taken before writing, which may let others pump
+            data: str = p.read()
+            client.write(data)
+        }
+    }
+    try e {
+        client.close()
+    }
+    try e {
+        c.finish(ch.ours)
+    }
+}
+
+// tunnel_up sends what the client writes on the channel; when the client
+// is done, the channel gets EOF
+fn tunnel_up(c: conn, client: tcp, ch: int) {
+    err: error = nil
+    try err {
+        while true {
+            data: str = client.some(MAX_PACKET)
+            if data == "" {
+                c.eof(ch)
+                stop
+            }
+            c.write(ch, buffer(data))
+        }
+    }
+}
+
+// connect connects to an SSH server: "host" (port 22) or "host:port".
+// trust: "" checks the server's key in ~/.ssh/known_hosts; "SHA256:..."
+// (or its key line) trusts that key; "any" trusts any, and conn.known
+// tells what known_hosts says. seconds: how long to wait for the server.
+pub fn connect(address: str, trust: str = "", seconds: int = 15): conn {
+    host: str = address
+    port: int = 22
+    colon: int = address.index(":")
+    if colon >= 0 && address.index("]") < 0 {
+        host = address.part(0, colon)
+        port = convert(address.part(colon + 1, len(address)))
+    } else if address.starts("[") && address.index("]:") > 0 {
+        close: int = address.index("]:")
+        host = address.part(1, close)
+        port = convert(address.part(close + 2, len(address)))
+    }
+    c: conn = conn { host: host, port: port, mine: VERSION }
+    sock: tcp = tcp.connect(host, port, seconds)
+    c.sock = sock
+    sock.timeout(seconds)
+    sock.write("${VERSION}\r\n")
+    lines: int = 0
+    while true {
+        l: str = sock.line()
+        if l.starts("SSH-") {
+            c.server = l
+            stop
+        }
+        lines = lines + 1
+        if lines > 50 {
+            c.fail(FAILED, "${c.where()} doesn't speak SSH")
+        }
+    }
+    if !c.server.starts("SSH-2.0-") && !c.server.starts("SSH-1.99-") {
+        c.fail(FAILED, "${c.where()} speaks ${c.server}, not SSH 2")
+    }
+    c.kex(buffer())
+    sock.timeout(0)
+    if revoked(host, port, c.server_key) {
+        c.fail(CHANGED, "${c.where()}'s key ${c.fingerprint} is marked @revoked in ${known_hosts()}")
+    }
+    c.known = known_state(host, port, c.server_key)
+    t: str = trust.trim()
+    if t == "any" {
+        return c
+    }
+    if t != "" {
+        if t != c.fingerprint && t != c.server_key && t != c.fingerprint.replace("SHA256:", "") {
+            c.fail(CHANGED, "${c.where()}'s key is ${c.fingerprint}, not the one given (${t})")
+        }
+        return c
+    }
+    if c.known == "changed" {
+        c.fail(CHANGED, "${c.where()}'s key isn't the one in ${known_hosts()}: someone may be in between, or the server was set up again. Its key now: ${c.fingerprint}")
+    }
+    if c.known == "new" {
+        c.fail(UNKNOWN, "${c.where()} isn't in ${known_hosts()}. Its key is ${c.fingerprint}: if that is the server's (ask its admin, or run ssh-keygen -lf on it), connect with it as trust, or log in once with ssh")
+    }
+    return c
+}
+
+// ---- known_hosts ----
+
+fn known_hosts(): str {
+    home: str = env.get("HOME")
+    if home == "" {
+        home = env.get("USERPROFILE").replace("\\", "/") // Windows: C:\Users\Ann
+    }
+    return "${home}/.ssh/known_hosts"
+}
+
+// host_name is how known_hosts names a host: [host]:port, if not port 22.
+fn host_name(host: str, port: int): str {
+    if port == 22 {
+        return host
+    }
+    return "[${host}]:${port}"
+}
+
+// host_lines gives known_hosts' keys for the host: "kind base64" each.
+fn host_lines(host: str, port: int): [str] {
+    out: [str] = []
+    path: str = known_hosts()
+    if !file(path).exists() {
+        return out
+    }
+    name: str = host_name(host, port)
+    text: str = file(path).read()
+    text.split("\n").walk(raw) {
+        l: str = raw.trim()
+        if l == "" || l.starts("#") || l.starts("@") {
+            skip
+        }
+        f: [str] = l.replace("\t", " ").split(" ")
+        parts: [str] = []
+        f.walk(x) {
+            if x != "" {
+                parts[] = x
+            }
+        }
+        if len(parts) < 3 {
+            skip
+        }
+        if fits(parts[0], name) {
+            out[] = "${parts[1]} ${parts[2]}"
+        }
+    }
+    return out
+}
+
+// revoked: whether known_hosts has the key on an @revoked line for the
+// host (whatever trust says, as ssh does).
+fn revoked(host: str, port: int, key: str): bool {
+    path: str = known_hosts()
+    if !file(path).exists() {
+        return false
+    }
+    name: str = host_name(host, port)
+    found: bool = false
+    text: str = file(path).read()
+    text.split("\n").walk(raw) {
+        l: str = raw.trim()
+        if !l.starts("@revoked") {
+            skip
+        }
+        parts: [str] = []
+        l.replace("\t", " ").split(" ").walk(x) {
+            if x != "" {
+                parts[] = x
+            }
+        }
+        if len(parts) >= 4 && fits(parts[1], name) && "${parts[2]} ${parts[3]}" == key {
+            found = true
+        }
+    }
+    return found
+}
+
+// fits: whether a known_hosts host field names the host (names and
+// patterns with commas, !negations, or |1|salt|hash).
+fn fits(field: str, name: str): bool {
+    if field.starts("|1|") {
+        p: [str] = field.split("|")
+        if len(p) < 4 {
+            return false
+        }
+        salt: buffer = p[2].unbase64()
+        h: buffer = crypto.sha1(name, salt)
+        return h.base64() == p[3]
+    }
+    yes: bool = false
+    no: bool = false
+    field.split(",").walk(pat) {
+        if pat.starts("!") {
+            if name.matches(pat.part(1, len(pat))) {
+                no = true
+            }
+        } else if name == pat || name.matches(pat) {
+            yes = true
+        }
+    }
+    return yes && !no
+}
+
+// known_state: "known" if the key is there for the host, "changed" if
+// another key of its kind is, "new" if none.
+fn known_state(host: str, port: int, key: str): str {
+    kind: str = key.split(" ")[0]
+    state: str = "new"
+    host_lines(host, port).walk(l) {
+        if l == key {
+            state = "known"
+        } else if state == "new" && l.split(" ")[0] == kind {
+            state = "changed"
+        }
+    }
+    return state
+}
+
+// host_algs_for puts the host key kinds known_hosts has for the host
+// first, so the server shows the key that is known.
+fn host_algs_for(host: str, port: int): str {
+    kinds: [str] = []
+    host_lines(host, port).walk(l) {
+        kinds[] = l.split(" ")[0]
+    }
+    first: [str] = []
+    rest: [str] = []
+    HOST_ALGS.split(",").walk(a) {
+        kind: str = a
+        if a.starts("rsa-sha2") {
+            kind = "ssh-rsa"
+        }
+        found: bool = false
+        kinds.walk(k) {
+            if k == kind {
+                found = true
+            }
+        }
+        if found {
+            first[] = a
+        } else {
+            rest[] = a
+        }
+    }
+    first.walk(a) {
+        rest[] = a
+    }
+    all: [str] = []
+    first.walk(a) {
+        all[] = a
+    }
+    HOST_ALGS.split(",").walk(a) {
+        dup: bool = false
+        first.walk(f) {
+            if f == a {
+                dup = true
+            }
+        }
+        if !dup {
+            all[] = a
+        }
+    }
+    return all.join(",")
+}
+
+// ---- the wire ----
+
+fn msg(t: int): buffer {
+    b: buffer = buffer()
+    b.big()
+    b.write(t, 1)
+    return b
+}
+
+// put writes a string: its length (4 bytes), then its bytes.
+fn put(b: buffer, s: str) {
+    bb: buffer = buffer(s)
+    b.write(len(bb), 4)
+    b.write(bb)
+}
+
+fn put_bytes(b: buffer, data: buffer) {
+    b.write(len(data), 4)
+    b.write(data)
+}
+
+// take reads a string.
+fn take(b: buffer): str {
+    n: int = b.read(4)
+    if n < 0 || n > b.remaining() {
+        throw error(FAILED, "ssh: a message from the server is broken")
+    }
+    s: str = b.read(n)
+    return s
+}
+
+fn take_bytes(b: buffer): buffer {
+    n: int = b.read(4)
+    if n < 0 || n > b.remaining() {
+        throw error(FAILED, "ssh: a message from the server is broken")
+    }
+    d_raw: str = b.read(n)
+    d: buffer = buffer(d_raw)
+    return d
+}
+
+fn convert_str(b: buffer): str {
+    b.reset()
+    s: str = b.read()
+    return s
+}
+
+// listed: whether a name-list (a,b,c) has the name.
+fn listed(list: str, name: str): bool {
+    found: bool = false
+    list.split(",").walk(x) {
+        if x == name {
+            found = true
+        }
+    }
+    return found
+}
+
+// mpint writes a number's bytes (big-endian) as SSH's mpint: no leading
+// zeros, but a 0 first if the top bit is set.
+fn mpint(raw: str): str {
+    b: buffer = buffer(raw)
+    n: int = len(b)
+    k: int = 0
+    while k < n {
+        v: int = b.read(1)
+        if v != 0 {
+            stop
+        }
+        k = k + 1
+    }
+    out: buffer = buffer()
+    if k == n {
+        return ""
+    }
+    b.reset()
+    b.skip(k)
+    first: int = b.read(1)
+    if first >= 0x80 {
+        out.write(0, 1)
+    }
+    out.write(first, 1)
+    rest_raw: str = b.read(b.remaining())
+    rest: buffer = buffer(rest_raw)
+    out.write(rest)
+    return convert_str(out)
+}
+
+// ecdsa_raw turns SSH's ECDSA signature (mpint r, mpint s) into r and s
+// side by side, size bytes each.
+fn ecdsa_raw(sig: str, size: int): buffer {
+    b: buffer = buffer(sig)
+    b.big()
+    out: buffer = buffer()
+    k: int = 0
+    while k < 2 {
+        v: buffer = take_bytes(b)
+        n: int = len(v)
+        while n > size {
+            v.skip(1)
+            n = n - 1
+        }
+        z: int = size - n
+        while z > 0 {
+            out.write(0, 1)
+            z = z - 1
+        }
+        rest_raw: str = v.read(n)
+        rest: buffer = buffer(rest_raw)
+        out.write(rest)
+        k = k + 1
+    }
+    return out
+}
+
+// ecdsa_blob turns a DER ECDSA signature (crypto.sign's) into SSH's: mpint
+// r, mpint s (DER's integers are already written that way).
+fn ecdsa_blob(der: buffer): buffer {
+    der.reset()
+    der.big()
+    out: buffer = buffer()
+    out.big()
+    der.skip(2) // SEQUENCE and its length (under 128 for P-256 and P-384)
+    k: int = 0
+    while k < 2 {
+        der.skip(1) // INTEGER
+        n: int = der.read(1)
+        v_raw: str = der.read(n)
+        v: buffer = buffer(v_raw)
+        put_bytes(out, v)
+        k = k + 1
+    }
+    return out
+}
+
+// make_seal makes one direction's key and nonce (RFC 4253, 7.2).
+fn make_seal(k: str, h: str, id: str, iv_letter: str, key_letter: str, cipher: str): seal {
+    size: int = 16
+    if cipher == "aes256-gcm@openssh.com" {
+        size = 32
+    }
+    iv: buffer = buffer(derive(k, h, id, iv_letter, 12))
+    iv.big()
+    fixed: str = iv.read(4)
+    hi: int = iv.read(4)
+    lo: int = iv.read(4)
+    return seal { on: true, key: derive(k, h, id, key_letter, size), fixed: fixed, hi: hi, lo: lo }
+}
+
+fn derive(k: str, h: str, id: str, letter: str, n: int): str {
+    b: buffer = buffer()
+    b.big()
+    put(b, k)
+    b.write(h)
+    b.write(letter)
+    b.write(id)
+    out: buffer = crypto.sha256(b)
+    while len(out) < n {
+        more: buffer = buffer()
+        more.big()
+        put(more, k)
+        more.write(h)
+        more.write(out)
+        next: buffer = crypto.sha256(more)
+        all: buffer = buffer()
+        all.write(out)
+        all.write(next)
+        out = all
+    }
+    out.reset()
+    s: str = out.read(n)
+    return s
+}
+
+// nonce gives the next nonce of a direction, and counts it.
+fn nonce(s: seal): buffer {
+    b: buffer = buffer()
+    b.big()
+    b.write(s.fixed)
+    b.write(s.hi, 4)
+    b.write(s.lo, 4)
+    s.lo = (s.lo + 1) & 0xFFFFFFFF
+    if s.lo == 0 {
+        s.hi = (s.hi + 1) & 0xFFFFFFFF
+    }
+    return b
+}
+
+// held: how many bytes a channel has that weren't read yet.
+fn held_errors(c: chan): int {
+    q: ?buffer = c.errors
+    if q == nil {
+        return 0
+    }
+    return q.remaining()
+}
+
+fn held(c: chan): int {
+    p: ?buffer = c.pending
+    if p == nil {
+        return 0
+    }
+    return p.remaining()
+}
+
+// joined adds b at the end of a (a new buffer if there is none); what
+// was read of a stays read.
+fn joined(a: ?buffer, b: buffer): buffer {
+    if a == nil {
+        out: buffer = buffer()
+        out.write(b)
+        return out
+    }
+    a.write(b)
+    return a
+}

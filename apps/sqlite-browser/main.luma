@@ -1,0 +1,462 @@
+// Luma SQLite: a browser for SQLite databases, in the terminal. The
+// tables and views on the left; on the right a table's rows, its schema,
+// or the result of any SQL typed in.
+//
+//   luma run main.luma [--db=FILE]
+//
+// Without --db, it starts with a picker of the databases in the folder it
+// runs in, and offers to make shop.db, a small shop to look around in.
+import "tui"
+import "sqlite"
+import "data"
+import "seed"
+import "pick"
+
+obj browser: tui.app {
+    conn: db
+    file: str = ""
+    items: [data.item] = []
+    pick: tui.list = tui.list {}
+    tabs: tui.tabs = tui.tabs {}
+    paging: bool = false          // the keys go to the page on the right
+    shown: str = ""               // the table the pages are of
+    rows: data.result = data.result {}
+    grid: tui.table = tui.table {}
+    cols: data.result = data.result {}
+    sql: str = ""
+    reader: tui.view = tui.view { wrap: true }
+    line: tui.input = tui.input {}
+    answer: data.result = data.result {}
+    results: tui.table = tui.table {}
+    history: [str] = []
+    back: int = 0                 // how far back in the history ctrl+p went
+    message: str = ""
+    failed: bool = false
+    picking: bool = false         // the picker is shown: a database to open
+    place: str = ""               // the folder the picker shows
+    spots: [pick.spot] = []
+    chooser: tui.table = tui.table {}
+    naming: bool = false          // n: a name for a new database
+    namer: tui.ask = tui.ask {}
+
+    fn init(conn: db, path: str) {
+        self.conn = conn
+        self.file = path
+        self.reload()
+    }
+
+    // reload reads the tables again (after SQL that may have changed them)
+    fn reload() {
+        self.items = data.tables(self.conn)
+        self.shown = ""
+        self.pick.fit(len(self.items))
+    }
+
+    // chosen gives the table or view chosen on the left
+    fn chosen(): ?data.item {
+        if self.pick.at < len(self.items) {
+            return self.items[self.pick.at]
+        }
+        return nil
+    }
+
+    // look reads the pages of the chosen table, once for each table
+    fn look() {
+        it: ?data.item = self.chosen()
+        if it == nil || it.name == self.shown {
+            return
+        }
+        self.shown = it.name
+        err: error = nil
+        try err {
+            self.rows = data.browse(self.conn, it.name, 1000)
+            self.cols = data.columns(self.conn, it.name)
+            self.sql = data.ddl(self.conn, it)
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+        self.grid = tui.table {}
+        self.reader.top = 0
+    }
+
+    fn say(text: str, failed: bool) {
+        self.message = text
+        self.failed = failed
+    }
+
+    // choose shows the picker at the folder path, the spot named chosen
+    // chosen
+    fn choose(path: str, chosen: str) {
+        found: [pick.spot] = []
+        err: error = nil
+        try err {
+            found = pick.spots(path)
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        if !file(pick.into(path, "shop.db")).exists() {
+            all: [pick.spot] = [pick.spot { name: "shop.db", kind: "demo", path: pick.into(path, "shop.db") }]
+            found.walk(sp) {
+                all[] = sp
+            }
+            found = all
+        }
+        self.picking = true
+        self.place = path
+        self.spots = found
+        self.chooser = tui.table {}
+        self.spots.walk(k, sp) {
+            if sp.name == chosen {
+                self.chooser.at = k
+            }
+        }
+    }
+
+    // open opens the database at path in place of the one open; a demo
+    // gets the shop's tables
+    fn open(path: str, demo: bool) {
+        err: error = nil
+        try err {
+            conn: db = db.open(sqlite.connect(path))
+            if demo {
+                seed.seed(conn)
+            }
+            data.tables(conn) // one that can't be read stays closed
+            self.conn.close()
+            self.conn = conn
+        }
+        if err != nil {
+            self.say("${pick.last(path)}: ${err.message}", true)
+            return
+        }
+        self.file = path
+        self.picking = false
+        self.paging = false
+        self.tabs.at = 0
+        self.pick = tui.list {}
+        self.answer = data.result {}
+        self.history = []
+        self.reload()
+    }
+
+    // view_picker draws the picker: the folders and databases in place
+    fn view_picker(s: tui.screen) {
+        parts: [tui.rect] = s.area().rows([1, 0, 1, 1])
+        s.text(parts[0], " Luma SQLite: open a database", s.theme.title)
+        inside: tui.rect = s.box(parts[1], self.place, s.theme.accent)
+        rows: [[str]] = []
+        self.spots.walk(sp) {
+            if sp.kind == "folder" {
+                rows[] = ["${sp.name}/", ""]
+            } else if sp.kind == "demo" {
+                rows[] = ["+ shop.db", "a shop to look around in, made here"]
+            } else {
+                rows[] = [sp.name, pick.size_text(sp.size)]
+            }
+        }
+        self.chooser.draw(s, inside, ["Name", "Size"], rows)
+        if len(rows) == 0 {
+            s.text(inside.inset(1), "(no folders or databases here)", s.theme.dim)
+        }
+        if self.message != "" {
+            s.text(parts[2], " ${self.message}", s.theme.alert)
+        }
+        help: str = " ↑↓ choose  enter open  n new database  ← the folder above  q quit"
+        if self.file != "" {
+            help = " ↑↓ choose  enter open  n new database  ← the folder above  esc back to ${pick.last(self.file)}"
+        }
+        if self.naming {
+            help = " enter make it  esc cancel  (.db is added to a name without an ending)"
+        }
+        s.text(parts[3], help, s.theme.dim)
+        if self.naming {
+            self.namer.draw(s, "A new database in ${self.place}:")
+        }
+    }
+
+    fn start_naming() {
+        self.namer = tui.ask {}
+        self.namer.line.set("new.db")
+        self.naming = true
+    }
+
+    // create makes a new, empty database of that name in the picker's
+    // folder, and opens it on the SQL page, a CREATE TABLE to change there
+    fn create(typed: str) {
+        name: str = ""
+        why: str = ""
+        name, why = pick.db_name(typed)
+        path: str = pick.into(self.place, name)
+        if why == "" && (file(path).exists() || folder(path).exists()) {
+            why = "${name} is there already: enter opens it"
+        }
+        if why == "" {
+            err: error = nil
+            try err {
+                made(path)
+            }
+            if err != nil {
+                why = err.message
+            }
+        }
+        if why != "" {
+            self.say(why, true)
+            return
+        }
+        self.open(path, false)
+        if self.file != path {
+            return // open said what went wrong
+        }
+        self.tabs.at = 2
+        self.paging = true
+        self.line.set("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER DEFAULT 0)")
+        self.say("${name} is made, with no tables yet: change the CREATE TABLE above as you like, and enter makes it", false)
+    }
+
+    // key_picker: the keys while the picker is shown
+    fn key_picker(k: str): bool {
+        if self.naming {
+            done: str = self.namer.key(k)
+            if done == "enter" {
+                self.naming = false
+                self.create(self.namer.line.value)
+            } else if done == "escape" {
+                self.naming = false
+            }
+            return true
+        }
+        if k == "n" {
+            self.start_naming()
+            return true
+        }
+        if k == "q" {
+            return false
+        }
+        if k == "escape" && self.file != "" {
+            self.picking = false
+        } else if k == "left" || k == "backspace" {
+            if !pick.root(self.place) {
+                self.choose(pick.up(self.place), pick.last(self.place))
+            }
+        } else if (k == "enter" || k == "right") && self.chooser.at < len(self.spots) {
+            sp: pick.spot = self.spots[self.chooser.at]
+            if sp.kind == "folder" {
+                self.choose(sp.path, "")
+            } else if k == "enter" {
+                self.open(sp.path, sp.kind == "demo")
+            }
+        } else {
+            self.chooser.key(k, len(self.spots))
+        }
+        return true
+    }
+
+    fn view(s: tui.screen) {
+        if self.picking {
+            self.view_picker(s)
+            return
+        }
+        self.look()
+        parts: [tui.rect] = s.area().rows([1, 0, 1, 1])
+        s.text(parts[0], " Luma SQLite  ${self.file}", s.theme.title)
+        sides: [tui.rect] = parts[1].cols([30, 0])
+
+        // the tables and views
+        left: tui.style = s.theme.accent
+        if self.paging {
+            left = s.theme.border
+        }
+        names: [str] = []
+        self.items.walk(it) {
+            mark: str = " "
+            if it.kind == "view" {
+                mark = "◇"
+            }
+            names[] = "${"${mark} ${it.name}".rpad(18)} ${"${it.rows}".lpad(7)}"
+        }
+        inside: tui.rect = s.box(sides[0], "Tables (${len(self.items)})", left)
+        self.pick.draw(s, inside, names)
+
+        // the pages: rows, schema, SQL
+        right: tui.rect = sides[1]
+        top: [tui.rect] = right.rows([1, 0])
+        self.tabs.draw(s, top[0], ["Rows", "Schema", "SQL"])
+        frame: tui.style = s.theme.border
+        if self.paging {
+            frame = s.theme.accent
+        }
+        title: str = ""
+        it: ?data.item = self.chosen()
+        if it != nil && self.tabs.at < 2 {
+            title = it.name
+        }
+        page: tui.rect = s.box(top[1], title, frame)
+        if self.tabs.at == 0 {
+            self.grid.draw(s, page, self.rows.header, self.rows.rows)
+        } else if self.tabs.at == 1 {
+            halves: [tui.rect] = page.rows([len(self.cols.rows) + 2, 0])
+            colgrid: tui.table = tui.table { choose: false }
+            colgrid.draw(s, halves[0], self.cols.header, self.cols.rows)
+            self.reader.draw(s, halves[1], self.sql, s.theme.dim)
+        } else {
+            lines: [tui.rect] = page.rows([1, 1, 0])
+            self.line.draw(s, lines[0], "SQL> ")
+            if len(self.answer.header) > 0 {
+                self.results.draw(s, lines[2], self.answer.header, self.answer.rows)
+            }
+        }
+
+        // a line about what happened, and the keys
+        if self.message != "" {
+            st: tui.style = s.theme.dim
+            if self.failed {
+                st = s.theme.alert
+            }
+            s.text(parts[2], " ${self.message}", st)
+        } else if it != nil && self.tabs.at == 0 {
+            shown: int = len(self.rows.rows)
+            if shown < it.rows {
+                s.text(parts[2], " the first ${shown} of ${it.rows} rows; the SQL tab shows any part", s.theme.dim)
+            } else {
+                s.text(parts[2], " ${it.rows} rows", s.theme.dim)
+            }
+        }
+        help: str = " ↑↓ choose  → or enter: the page  tab: next page  o open  n new  q quit"
+        if self.paging && self.tabs.at == 2 {
+            help = " enter run  ↑↓ the results  ctrl+p/ctrl+n earlier SQL  esc back"
+        } else if self.paging {
+            help = " ↑↓ scroll  tab: next page  ← or esc: the tables  q quit"
+        }
+        s.text(parts[3], help, s.theme.dim)
+    }
+
+    fn key(k: str): bool {
+        self.message = ""
+        if self.picking {
+            return self.key_picker(k)
+        }
+        if k == "tab" || k == "shift+tab" {
+            self.tabs.key(k, 3)
+            return true
+        }
+        if self.paging && self.tabs.at == 2 { // SQL: the line gets the keys
+            if k == "escape" {
+                self.paging = false
+            } else if k == "ctrl+p" || k == "ctrl+n" {
+                self.recall(k == "ctrl+p")
+            } else if !self.results.key(k, len(self.answer.rows)) && self.line.key(k) == "enter" {
+                self.run(self.line.value.trim())
+            }
+            return true
+        }
+        if k == "q" {
+            return false
+        }
+        if k == "o" {
+            self.choose(pick.up(self.file), pick.last(self.file))
+            return true
+        }
+        if k == "n" { // a new database, in the folder of this one
+            self.choose(pick.up(self.file), pick.last(self.file))
+            self.start_naming()
+            return true
+        }
+        if k == "1" || k == "2" || k == "3" {
+            self.tabs.at = convert(k) - 1
+            self.paging = true
+            return true
+        }
+        if self.paging {
+            if k == "left" || k == "escape" {
+                self.paging = false
+            } else if self.tabs.at == 0 {
+                self.grid.key(k, len(self.rows.rows))
+            } else {
+                self.reader.key(k)
+            }
+            return true
+        }
+        if k == "right" || k == "enter" {
+            self.paging = true
+        } else {
+            self.pick.key(k, len(self.items))
+        }
+        return true
+    }
+
+    // run runs the SQL typed, and keeps it in the history
+    fn run(sql: str) {
+        if sql == "" {
+            return
+        }
+        self.history[] = sql
+        self.back = 0
+        err: error = nil
+        try err {
+            r: data.result = data.run(self.conn, sql)
+            if r.changed >= 0 {
+                self.answer = data.result {}
+                self.say("${r.changed} rows changed", false)
+                self.reload()
+            } else {
+                self.answer = r
+                self.results = tui.table {}
+                self.say("${len(r.rows)} rows", false)
+                if len(r.header) == 0 {
+                    self.say("no rows", false)
+                }
+            }
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+    }
+
+    // recall puts earlier SQL on the line (ctrl+p), or later (ctrl+n)
+    fn recall(earlier: bool) {
+        if earlier && self.back < len(self.history) {
+            self.back = self.back + 1
+        } else if !earlier && self.back > 0 {
+            self.back = self.back - 1
+        }
+        if self.back == 0 {
+            self.line.clear()
+        } else {
+            self.line.set(self.history[len(self.history) - self.back])
+        }
+    }
+}
+
+// the database to open: --db, or one chosen in the picker
+here: str = convert(folder.current())
+path: str = flag("db", "")
+b: browser = browser(db.open(sqlite.connect(":memory:")), "")
+if path == "" {
+    b.choose(here, "")
+} else {
+    path = pick.whole(here, path)
+    if file(path).exists() {
+        b.open(path, false)
+    } else if pick.last(path) == "shop.db" {
+        b.open(path, true)
+    } else {
+        b.say("no database ${path}", true)
+    }
+}
+if b.message != "" && !b.picking {
+    print(b.message)
+} else {
+    tui.run(b)
+    b.conn.close()
+}
+
+// made makes an empty SQLite database at path: a file of one page, with the
+// header and no tables, as sqlite3 makes it at its first change
+fn made(path: str) {
+    conn: db = db.open(sqlite.connect(path))
+    conn.exec("PRAGMA user_version = 0") // a change: the header is written
+    conn.close()
+}

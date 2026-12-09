@@ -1,0 +1,642 @@
+// Tests of tui.luma: drawing in memory (lines), the codes that show it,
+// styles.
+
+fn test_box_and_text() {
+    s: screen = screen(16, 4)
+    inside: rect = s.box(s.area(), "Hi")
+    s.text(inside, "Tere, 世界!\nõun 😀")
+    l: [str] = s.lines()
+    assert l[0] == "┌ Hi ──────────┐"
+    assert l[1] == "│Tere, 世界!   │"
+    assert l[2] == "│õun 😀        │"
+    assert l[3] == "└──────────────┘"
+    assert inside.x == 1 && inside.y == 1 && inside.w == 14 && inside.h == 2
+}
+
+fn test_cut_at_the_edge() {
+    s: screen = screen(6, 3)
+    s.text(rect { x: 0, y: 0, w: 3, h: 1 }, "a中文")
+    s.text(rect { x: 0, y: 1, w: 2, h: 1 }, "a中")
+    s.text(rect { x: -1, y: 2, w: 9, h: 9 }, "abc\nnot shown")
+    assert same(s.lines(), ["a中", "a", "bc"])
+}
+
+fn test_wide_cut_in_two() {
+    s: screen = screen(4, 3)
+    s.at(0, 0, "中")
+    s.at(1, 0, "x")
+    s.at(0, 1, "中")
+    s.at(0, 1, "y")
+    s.at(0, 2, "ab")
+    s.at(1, 2, "文")
+    assert same(s.lines(), [" x", "y", "a文"])
+    assert same(s.chars.part(8, 12), ["a", "文", "", " "])
+}
+
+fn test_marks_tabs_controls() {
+    s: screen = screen(8, 1)
+    s.at(0, 0, "é\tx\e[1my")
+    assert same(s.lines(), ["é x[1my"])
+    assert s.chars[0] == "é"
+    s.at(0, 0, "́z") // a mark with nothing before it goes
+    assert s.chars[0] == "z"
+}
+
+fn test_fill() {
+    s: screen = screen(5, 3)
+    s.fill(rect { x: 1, y: 1, w: 3, h: 2 }, "#")
+    s.fill(rect { x: 0, y: 0, w: 5, h: 1 }, "中")
+    assert same(s.lines(), ["中中", " ###", " ###"])
+}
+
+fn test_small_and_empty() {
+    s: screen = screen(0, 0)
+    assert len(s.lines()) == 0
+    assert s.codes(nil) == "\e[0m\e[H\e[2J"
+    t: screen = screen(3, 3)
+    r: rect = t.box(rect { x: 0, y: 0, w: 1, h: 3 }, "x")
+    assert r.w == 0 && r.h == 0
+    assert t.box(t.area(), "long title").w == 1
+    assert same(t.lines(), ["┌─┐", "│ │", "└─┘"])
+}
+
+fn test_rects() {
+    r: rect = rect { x: 2, y: 3, w: 10, h: 4 }
+    m: rect = r.meet(rect { x: 8, y: 0, w: 10, h: 5 })
+    assert m.x == 8 && m.y == 3 && m.w == 4 && m.h == 2
+    n: rect = r.meet(rect { x: 50, y: 0, w: 1, h: 1 })
+    assert n.w == 0 && n.h == 0
+    i: rect = r.inset(3)
+    assert i.w == 4 && i.h == 0
+}
+
+fn test_styles() {
+    assert style {}.code() == ""
+    assert style { fg: "red", bold: true }.code() == "1;31"
+    assert style { fg: "bright blue", bg: "gray", underline: true }.code() == "4;94;100"
+    assert style { fg: "208", bg: "black" }.code() == "38;5;208;40"
+    assert style { fg: "#ff8800" }.code() == "38;2;255;136;0"
+    assert style { fg: "#ff8800" }.code(256) == "38;5;208"
+    assert style { bg: "#808080" }.code(256) == "48;5;244"
+    assert style { bg: "#000000" }.code(256) == "48;5;16"
+    assert style { fg: "red", reverse: true, dim: true, italic: true }.code(0) == "2;3;7"
+    bad: [str] = ["pink", "#12345", "#gg0000", "256", "-1", "bright pink", ""]
+    bad.walk(name) {
+        if name == "" {
+            skip
+        }
+        err: error = nil
+        try err {
+            c: str = style { fg: name }.code()
+        }
+        assert err != nil && err.code == COLOR
+    }
+}
+
+fn test_codes_all() {
+    s: screen = screen(6, 2)
+    s.at(1, 0, "ab", style { fg: "red" })
+    s.at(0, 1, "中 x")
+    assert s.codes(nil) == "\e[0m\e[H\e[2J\e[1;2H\e[0;31mab\e[2;1H\e[0m中\e[2;4Hx"
+}
+
+fn test_codes_changes_only() {
+    a: screen = screen(6, 2)
+    a.at(0, 0, "hello")
+    b: screen = screen(6, 2)
+    b.at(0, 0, "help")
+    b.at(4, 1, "!!", style { bold: true })
+    assert b.codes(a) == "\e[1;4Hp \e[2;5H\e[0;1m!!\e[0m"
+    assert b.codes(b) == ""
+    c: screen = screen(7, 2) // another size: all of it
+    assert c.codes(a) == "\e[0m\e[H\e[2J"
+}
+
+fn test_codes_wide_changes() {
+    a: screen = screen(4, 1)
+    a.at(0, 0, "中x")
+    b: screen = screen(4, 1)
+    b.at(0, 0, "ab")
+    b.at(2, 0, "x")
+    assert b.codes(a) == "\e[1;1Hab"
+    assert a.codes(b) == "\e[1;1H中"
+}
+
+fn test_colors_of_the_screen() {
+    s: screen = screen(2, 1)
+    s.colors = 0
+    s.at(0, 0, "x", style { fg: "red", bold: true })
+    assert s.styles[0] == "1"
+    s.colors = 256
+    s.at(0, 0, "x", style { fg: "#ff0000" })
+    assert s.styles[0] == "38;5;196"
+}
+
+// same: whether two lists of strs are the same (lists have no ==)
+fn same(a: [str], b: [str]): bool {
+    if len(a) != len(b) {
+        print("got ${a}, want ${b}")
+        return false
+    }
+    ok: bool = true
+    a.walk(k, x) {
+        if x != b[k] {
+            ok = false
+        }
+    }
+    if !ok {
+        print("got ${a}, want ${b}")
+    }
+    return ok
+}
+
+// An app for the tests: counts up, ticks three times.
+obj counter: app {
+    n: int = 0
+    ticks: int = 0
+    log: [str] = []
+    keep: bool = false
+
+    fn view(s: screen) {
+        s.at(0, 0, "n=${self.n} ticks=${self.ticks}")
+        s.at(0, 1, "${s.w}x${s.h}")
+    }
+
+    fn key(k: str): bool {
+        self.log[] = k
+        if k == "q" {
+            return false
+        }
+        if k == "up" {
+            self.n = self.n + 1
+        }
+        return true
+    }
+
+    fn tick(): bool {
+        self.ticks = self.ticks + 1
+        return self.ticks < 3
+    }
+
+    fn keeps_ctrl_c(): bool => self.keep
+}
+
+// An app with only what it must have.
+obj plain: app {
+    fn view(s: screen) {
+        s.box(s.area(), "plain")
+    }
+    fn key(k: str): bool => k != "escape"
+}
+
+fn test_play_keys() {
+    c: counter = counter {}
+    s: screen = play(c, ["up", "up", "x", "resize"], 20, 3)
+    assert same(s.lines(), ["n=2 ticks=0", "20x3", ""])
+    assert same(c.log, ["up", "up", "x"])
+}
+
+fn test_play_ends() {
+    c: counter = counter {}
+    s: screen = play(c, ["up", "q", "up"], 20, 2)
+    assert same(s.lines(), ["n=1 ticks=0", "20x2"])
+    assert same(c.log, ["up", "q"])
+}
+
+fn test_play_ctrl_c() {
+    c: counter = counter {}
+    play(c, ["up", "ctrl+c", "up"], 20, 2)
+    assert same(c.log, ["up"])
+    k: counter = counter { keep: true }
+    play(k, ["ctrl+c", "up"], 20, 2)
+    assert same(k.log, ["ctrl+c", "up"])
+}
+
+fn test_play_ticks() {
+    c: counter = counter {}
+    s: screen = play(c, ["", "", "", "up"], 20, 2)
+    assert c.ticks == 3 && c.n == 0
+    assert s.lines()[0] == "n=0 ticks=2"
+}
+
+fn test_play_defaults() {
+    p: plain = plain {}
+    assert p.tick_seconds() == 0.0 && p.tick() && !p.keeps_ctrl_c()
+    s: screen = play(p, ["", "a", "escape", "b"], 9, 3)
+    assert same(s.lines(), ["┌ plain ┐", "│       │", "└───────┘"])
+}
+
+fn sizes(parts: [rect], rows: bool): str {
+    out: [str] = []
+    parts.walk(p) {
+        if rows {
+            out[] = "${p.y}+${p.h}"
+        } else {
+            out[] = "${p.x}+${p.w}"
+        }
+    }
+    return out.join(" ")
+}
+
+fn test_rows_and_cols() {
+    r: rect = rect { x: 2, y: 1, w: 20, h: 10 }
+    assert sizes(r.rows([1, 0, 1]), true) == "1+1 2+8 10+1"
+    assert sizes(r.rows([0, 0, 0]), true) == "1+4 5+3 8+3"
+    assert sizes(r.rows([4, 4, 4]), true) == "1+4 5+4 9+2"
+    assert sizes(r.rows([20, 0]), true) == "1+10 11+0"
+    assert sizes(r.cols([5, 0, 5]), false) == "2+5 7+10 17+5"
+    assert sizes(rect {}.cols([0, 3]), false) == "0+0 0+0"
+    parts: [rect] = r.rows([1, 0])
+    assert parts[1].x == 2 && parts[1].w == 20
+    c: rect = r.center(6, 2)
+    assert c.x == 9 && c.y == 5 && c.w == 6 && c.h == 2
+    big: rect = r.center(99, 99)
+    assert big.x == 2 && big.w == 20 && big.h == 10
+}
+
+fn test_list() {
+    items: [str] = ["a", "b", "c", "d", "e", "f"]
+    s: screen = screen(5, 3)
+    l: list = list {}
+    l.draw(s, s.area(), items)
+    assert same(s.lines(), [" a", " b", " c"])
+    assert s.styles[0] == "7" && s.styles[4] == "7" && s.styles[5] == ""
+    assert l.key("down", 6) && l.key("down", 6) && l.key("down", 6)
+    assert !l.key("x", 6)
+    s = screen(5, 3)
+    l.draw(s, s.area(), items)
+    assert l.at == 3 && l.top == 1
+    assert same(s.lines(), [" b", " c", " d"])
+    l.key("end", 6)
+    assert l.at == 5 && l.top == 3
+    l.key("pageup", 6)
+    assert l.at == 2 && l.top == 2
+    l.key("home", 6)
+    l.key("up", 6)
+    assert l.at == 0 && l.top == 0
+    l.key("pagedown", 6)
+    assert l.at == 3
+    l.fit(2) // the items went down to two
+    assert l.at == 1 && l.top == 0
+    l.fit(0)
+    assert l.at == 0
+    e: screen = screen(5, 2)
+    l.draw(e, e.area(), [])
+    assert same(e.lines(), ["", ""])
+}
+
+fn typed(i: input, keys: [str]): str {
+    done: str = ""
+    keys.walk(k) {
+        done = i.key(k)
+    }
+    return done
+}
+
+fn test_input_editing() {
+    i: input = input {}
+    assert typed(i, ["H", "e", "l", "o", "left", "l", "end", "!", "enter"]) == "enter"
+    assert i.value == "Hello!" && i.cursor == 6
+    typed(i, ["home", "delete", "J", "right", "backspace", "a", "ctrl+e", "backspace"])
+    assert i.value == "Jallo" && i.cursor == 5
+    i.set("one two three")
+    typed(i, ["ctrl+w"])
+    assert i.value == "one two " && i.cursor == 8
+    typed(i, ["ctrl+w", "ctrl+w"])
+    assert i.value == "" && i.cursor == 0
+    i.set("abcdef")
+    typed(i, ["left", "left", "ctrl+k"])
+    assert i.value == "abcd"
+    typed(i, ["left", "ctrl+u"])
+    assert i.value == "d" && i.cursor == 0
+    assert typed(i, ["õ", "中", "😀", " ", "up", "f1", "escape"]) == "escape"
+    assert i.value == "õ中😀 d" && i.cursor == 4
+    i.clear()
+    assert i.value == "" && i.cursor == 0
+}
+
+fn test_input_draw() {
+    i: input = input {}
+    i.set("abc")
+    s: screen = screen(12, 1)
+    i.draw(s, s.area(), "Name: ")
+    assert same(s.lines(), ["Name: abc"])
+    assert s.styles[9] == "7" && s.styles[8] == "" && s.styles[0] == "1"
+    i.set("abcdefghij") // longer than the room: scrolled to the cursor
+    s = screen(12, 1)
+    i.draw(s, s.area(), "Name: ")
+    assert same(s.lines(), ["Name: fghij"])
+    typed(i, ["home"])
+    s = screen(12, 1)
+    i.draw(s, s.area(), "Name: ")
+    assert same(s.lines(), ["Name: abcdef"])
+    assert s.styles[6] == "7"
+    i.set("中文中文")
+    s = screen(10, 1)
+    i.draw(s, s.area(), "> ")
+    assert same(s.lines(), ["> 文中文"])
+}
+
+fn test_input_secret() {
+    p: input = input { secret: true }
+    typed(p, ["õ", "u", "n", "中"])
+    assert p.value == "õun中"                      // as typed
+    s: screen = screen(12, 1)
+    p.draw(s, s.area(), "Password: ")
+    assert same(s.lines(), ["Password: •"])        // the dots scroll, one column each; the cursor after them
+    typed(p, ["home"])
+    s = screen(12, 1)
+    p.draw(s, s.area(), "> ")
+    assert same(s.lines(), ["> ••••"])
+}
+
+obj dark: app {
+    fn view(s: screen) {
+        l: list = list {}
+        l.draw(s, s.area(), ["x", "y"])
+    }
+    fn key(k: str): bool => true
+    fn theme(): theme => theme { selected: style { fg: "black", bg: "green" } }
+}
+
+fn test_theme() {
+    s: screen = play(dark {}, [], 4, 2)
+    assert s.styles[0] == "30;42" && s.styles[4] == ""
+    assert theme {}.selected.reverse
+}
+
+fn test_wrap() {
+    assert same(wrap("the quick brown fox", 10), ["the quick", "brown fox"])
+    assert same(wrap("a\n\nb", 5), ["a", "", "b"])
+    assert same(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"])
+    assert same(wrap("hi abcdefgh", 4), ["hi", "abcd", "efgh"])
+    assert same(wrap("中文中文 ab", 5), ["中文", "中文", "ab"])
+    assert same(wrap("", 5), [""])
+    assert same(wrap("x", 0), ["x"])
+}
+
+fn test_view() {
+    text: str = "one two three four five six seven"
+    v: view = view {}
+    s: screen = screen(10, 2)
+    v.draw(s, s.area(), text)
+    assert same(s.lines(), ["one two  █", "three    │"])
+    assert v.lines == 4
+    assert v.key("down")
+    assert !v.key("x")
+    v.key("end")
+    s = screen(10, 2)
+    v.draw(s, s.area(), text)
+    assert v.top == 2
+    assert same(s.lines(), ["four five│", "six seven█"])
+    v.key("home")
+    assert v.top == 0
+    short: screen = screen(10, 2)
+    v.draw(short, short.area(), "fits")
+    assert same(short.lines(), ["fits", ""])
+    n: view = view { wrap: false }
+    s = screen(6, 1)
+    n.draw(s, s.area(), "long line here\nnext")
+    assert same(s.lines(), ["long █"])
+}
+
+fn test_table() {
+    rows: [[str]] = [["Ann", "30"], ["Bartholomew", "7"], ["中文", "100"]]
+    t: table = table {}
+    s: screen = screen(16, 3)
+    t.draw(s, s.area(), ["Name", "Age"], rows)
+    assert same(s.lines(), [" Name         Ag", " Ann          30", " Bartholomew  7"])
+    assert s.styles[1] == "1" && s.styles[16] == "7" && s.styles[32] == ""
+    t.key("end", 3)
+    s = screen(16, 3)
+    t.draw(s, s.area(), ["Name", "Age"], rows)
+    assert t.at == 2 && t.top == 1
+    assert same(s.lines(), [" Name         Ag", " Bartholomew  7", " 中文         10"])
+}
+
+fn test_bar() {
+    s: screen = screen(12, 2)
+    s.bar(rect { x: 0, y: 0, w: 12, h: 1 }, 0.5, "50%")
+    s.bar(rect { x: 0, y: 1, w: 8, h: 1 }, 0.3)
+    assert same(s.lines(), ["████░░░░ 50%", "██▍░░░░░"])
+    s.bar(rect { x: 0, y: 1, w: 8, h: 1 }, 7.0)
+    assert s.lines()[1] == "████████"
+    s.bar(rect { x: 0, y: 1, w: 8, h: 1 }, -1.0)
+    assert s.lines()[1] == "░░░░░░░░"
+}
+
+fn test_tabs() {
+    t: tabs = tabs {}
+    s: screen = screen(20, 1)
+    t.draw(s, s.area(), ["One", "Two", "中"])
+    assert s.lines()[0] == " One   Two   中"
+    assert s.styles[0] == "7" && s.styles[6] == "2"
+    assert t.key("left", 3) && t.at == 2
+    assert t.key("tab", 3) && t.at == 0
+    assert !t.key("up", 3) && !t.key("tab", 0)
+}
+
+fn test_confirm() {
+    c: confirm = confirm {}
+    s: screen = screen(20, 7)
+    c.draw(s, "Delete it?")
+    assert same(s.lines(), ["", "  ┌──────────────┐", "  │ Delete it?   │", "  │              │", "  │   Yes   No   │", "  └──────────────┘", ""])
+    assert c.key("right") == "" && !c.yes
+    assert c.key("enter") == "no"
+    assert c.key("tab") == "" && c.key("enter") == "yes"
+    assert c.key("y") == "yes" && c.key("escape") == "no" && c.key("x") == ""
+}
+
+fn test_table_without_choosing() {
+    t: table = table { choose: false }
+    s: screen = screen(10, 3)
+    t.draw(s, s.area(), ["A"], [["x"], ["y"]])
+    assert s.styles[11] == "" && s.lines()[1] == " x"
+}
+
+fn test_choice() {
+    c: choice = choice {}
+    buttons: [str] = ["Overwrite", "Skip", "Cancel"]
+    s: screen = screen(40, 7)
+    c.draw(s, "notes.txt is there already.", buttons)
+    assert s.lines()[4].contains(" Overwrite   Skip   Cancel ")
+    assert s.lines()[2].contains("notes.txt is there already.")
+    assert c.key("right", buttons) == "" && c.at == 1
+    assert c.key("left", buttons) == "" && c.key("left", buttons) == "" && c.at == 2
+    assert c.key("enter", buttons) == "Cancel"
+    assert c.key("s", buttons) == "Skip" && c.key("O", buttons) == "Overwrite"
+    assert c.key("x", buttons) == "" && c.key("escape", buttons) == "escape"
+    pin: str = "sha256//gLeJepgcci7mTNI1XQE/8+ZJECfyGZlR0TSairDo2qU="
+    s = screen(80, 8)
+    c.draw(s, "Its key:\n${pin}\nTrust it?", ["Trust", "Cancel"])
+    assert s.lines()[2].contains(pin)                      // a long word: the box is wide enough for it
+    s = screen(40, 9)
+    c.draw(s, "Its key:\n${pin}\nTrust it?", ["Trust", "Cancel"])
+    assert !s.lines().join("\n").contains(pin)            // no room: cut, as before
+}
+
+fn test_ask() {
+    a: ask = ask {}
+    a.line.set("old.txt")
+    s: screen = screen(50, 7)
+    a.draw(s, "Rename to:")
+    assert s.lines()[2].contains("Rename to:") && s.lines()[4].contains("old.txt")
+    assert a.key("backspace") == "" && a.key("x") == "" && a.key("enter") == "enter"
+    assert a.line.value == "old.txx"
+}
+
+fn test_editor_typing_and_lines() {
+    e: editor = editor {}
+    e.set("Tere\nõun 中\n")
+    assert len(e.lines) == 2 && e.ending && !e.crlf
+    "Hi ".chars().walk(ch) {
+        e.key(ch)
+    }
+    assert e.lines[0] == "Hi Tere" && e.changed
+    e.key("end")
+    e.key("enter")
+    e.key("x")
+    assert e.lines[1] == "x" && e.row == 1 && len(e.lines) == 3
+    e.key("backspace")
+    e.key("backspace")                        // joins the lines again
+    assert e.lines[0] == "Hi Tere" && len(e.lines) == 2 && e.col == 7
+    e.key("delete")                           // joins the next line
+    assert e.lines[0] == "Hi Tereõun 中"
+    assert e.text() == "Hi Tereõun 中\n"
+    e.key("ctrl+z")                           // the join
+    e.key("ctrl+z")                           // the backspaces, one at a time
+    e.key("ctrl+z")
+    e.key("ctrl+z")                           // the x
+    e.key("ctrl+z")                           // the enter
+    e.key("ctrl+z")                           // "Hi " was one change
+    assert e.text() == "Tere\nõun 中\n"
+}
+
+fn test_editor_endings_tabs_and_clip() {
+    e: editor = editor {}
+    e.set("a\r\n\tb\r\nc")
+    assert e.crlf && !e.ending && e.tab == "\t" && e.text() == "a\r\n\tb\r\nc"
+    e.key("ctrl+k")
+    e.key("ctrl+k")                           // a and b, in one clip
+    assert e.lines.join("|") == "c" && e.clip.join("|") == "a|\tb"
+    e.key("ctrl+end")
+    e.key("ctrl+u")
+    assert e.lines.join("|") == "a|\tb|c" && e.row == 2           // pasted above the cursor's line
+    f: editor = editor {}
+    f.set("")
+    assert len(f.lines) == 1 && f.lines[0] == "" && f.text() == "\n"
+}
+
+fn test_editor_up_down_and_find() {
+    e: editor = editor {}
+    e.set("one long line\nab\nanother long line\n")
+    e.key("end")                              // col 13
+    e.key("down")                             // ab: its end
+    assert e.row == 1 && e.col == 2
+    e.key("down")                             // back to column 13
+    assert e.row == 2 && e.col == 13
+    assert e.find("LONG") && e.row == 0 && e.mark_col == 4 && e.col == 8   // from the top again, selected
+    assert e.selected() == "long"
+    assert e.find("long") && e.row == 2 && e.mark_col == 8
+    assert !e.find("nowhere")
+}
+
+fn test_editor_draw() {
+    e: editor = editor { numbers: true }
+    e.set("x\ty\n中文 and more text than fits\n")
+    s: screen = screen(14, 3)
+    e.draw(s, s.area())
+    assert s.lines()[0] == "1 x   y" && s.lines()[1] == "2 中文 and mor"
+    e.key("down")
+    e.key("end")
+    e.draw(s, s.area())                        // scrolled right to the cursor
+    assert s.lines()[1].ends("fits") && e.left > 0
+}
+
+fn test_editor_selecting() {
+    e: editor = editor {}
+    e.set("one two\nthree\nfour\n")
+    e.key("ctrl+right")                       // after "one "
+    e.key("shift+right")
+    e.key("shift+right")
+    e.key("shift+right")
+    assert e.selected() == "two"
+    e.key("shift+down")                       // on to "three"'s end
+    assert e.selected() == "two\nthree"
+    e.key("ctrl+c")
+    e.key("ctrl+end")
+    e.key("enter")
+    e.key("ctrl+v")                           // pasted on the new line
+    assert e.text() == "one two\nthree\nfour\ntwo\nthree\n" && e.row == 4 && e.col == 5
+    e.key("ctrl+z")
+    e.key("ctrl+z")
+    e.key("ctrl+home")
+    e.key("shift+end")
+    e.key("x")                                // typing over what is selected
+    assert e.lines[0] == "x" && !e.selecting()
+    e.key("ctrl+z")
+    assert e.lines[0] == "one two"
+    e.key("ctrl+home")
+    e.key("shift+down")
+    e.key("ctrl+x")                           // cut: "one two\n"
+    assert e.text() == "three\nfour\n" && e.clip.join("|") == "one two|"
+    e.key("ctrl+a")
+    e.key("delete")
+    assert e.text() == "\n"
+}
+
+fn test_editor_copy_line_and_indent() {
+    e: editor = editor {}
+    e.set("a\nb\nc\n")
+    e.key("ctrl+c")                           // nothing selected: the whole line
+    e.key("down")
+    e.key("ctrl+v")                           // above b
+    assert e.text() == "a\na\nb\nc\n" && e.row == 2
+    e.key("shift+down")
+    e.key("shift+end")                        // b and c
+    e.key("tab")
+    assert e.text() == "a\na\n    b\n    c\n" && e.selecting()
+    e.key("shift+tab")
+    assert e.text() == "a\na\nb\nc\n"
+    e.key("escape")                           // not the editor's: the app's
+    assert e.selecting()
+    e.unselect()
+    assert !e.selecting()
+}
+
+fn test_editor_draws_the_selection() {
+    e: editor = editor {}
+    e.set("Tere, 中文!\nnext\n")
+    e.key("right")
+    e.key("shift+down")
+    s: screen = screen(12, 2)
+    s.theme = theme { selected: style { bg: "cyan" } }
+    e.draw(s, s.area())
+    c: str = s.codes(nil)
+    assert c.contains("ere, 中文! ")         // the line break too
+}
+
+fn test_svg() {
+    s: screen = screen(20, 4)
+    inside: rect = s.box(s.area(), "a <b> & c", s.theme.accent)
+    s.text(inside, "tere 米", s.theme.selected)
+    s.bar(rect { x: 1, y: 2, w: 18, h: 1 }, 0.5)
+    picture: str = s.svg("Window")
+    assert picture.starts("<svg ") && picture.ends("</svg>\n")
+    assert picture.contains(">Window</text>")                  // the window's title
+    assert picture.contains("a &lt;b&gt; &amp; c") == false     // a word at a time:
+    assert picture.contains(">&lt;b&gt;<") && picture.contains(">&amp;<")
+    assert picture.contains(">tere<") && picture.contains(">米<")
+    assert picture.contains("fill=\"#d7dae0\"")                // reversed: the text's color behind
+    assert picture.contains("<path d=\"M")                     // the box, drawn
+    assert !picture.contains(">─") && !picture.contains(">█")
+    bare: str = s.svg()
+    assert !bare.contains("<circle")                           // no window bar
+    // colors: a name, one of 256, any
+    c: screen = screen(3, 1)
+    c.at(0, 0, "a", style { fg: "red" })
+    c.at(1, 0, "b", style { fg: "208" })
+    c.at(2, 0, "c", style { fg: "#123456", bg: "blue" })
+    cp: str = c.svg()
+    assert cp.contains("fill=\"#e06c75\"") && cp.contains("fill=\"#ff8700\"") && cp.contains("fill=\"#123456\"") && cp.contains("fill=\"#61afef\"")
+}

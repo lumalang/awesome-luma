@@ -2799,13 +2799,16 @@ static bool ts_lex(TSLexer *lexer, TSStateId state) {
       if (('0' <= lookahead && lookahead <= '9')) ADVANCE(66);
       END_STATE();
     case 13:
-      if (lookahead == '"' ||
-          lookahead == '$' ||
-          lookahead == '0' ||
-          lookahead == '\\' ||
-          lookahead == 'n' ||
-          lookahead == 'r' ||
-          lookahead == 't') ADVANCE(73);
+      ADVANCE_MAP(
+        '"', 73,
+        '$', 73,
+        '0', 73,
+        '\\', 73,
+        'e', 73,
+        'n', 73,
+        'r', 73,
+        't', 73,
+      );
       END_STATE();
     case 14:
       if (('0' <= lookahead && lookahead <= '9')) ADVANCE(65);

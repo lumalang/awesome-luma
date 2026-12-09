@@ -1,0 +1,84 @@
+// Tests of site.luma that need no server: reading what is typed, and
+// what is the same place. (The servers themselves are tested in the
+// mods' own tests.)
+import "files"
+
+fn code_of(f: fn()): int {
+    err: error = nil
+    try err {
+        f()
+    }
+    if err == nil {
+        return 0
+    }
+    return err.code
+}
+
+fn test_parse() {
+    s: site = parse("mari@example.com", "ann")
+    assert s.kind == "sftp" && s.user == "mari" && s.host == "example.com" && s.port == 22
+    assert s.name == "mari@example.com" && s.address == "sftp://mari@example.com"
+    assert s.user_given
+    s = parse(" example.com ", "ann")                  // no user: a guess, the user's own name
+    assert s.user == "ann" && s.name == "ann@example.com" && !s.user_given
+    s.named("mari")                                    // as the app asks it
+    assert s.name == "mari@example.com" && s.address == "sftp://mari@example.com"
+    s = parse("sftp://mari@10.0.0.5:2222/some/folder", "ann")
+    assert s.port == 2222 && s.host == "10.0.0.5" && s.name == "mari@10.0.0.5:2222"
+    assert s.address == "sftp://mari@10.0.0.5:2222"
+    s = parse("ftp://robot.local", "ann")              // FTP: anonymous unless a user is given
+    assert s.kind == "ftp" && s.user == "anonymous" && s.port == 21 && !s.user_given
+    s = parse("ftps://h:2990", "")
+    s.named("mari")
+    assert s.address == "ftps://mari@h:2990"
+    s = parse("ftps://mari@files.example.com", "ann")
+    assert s.kind == "ftp" && s.scheme == "ftps" && s.port == 990 && s.address == "ftps://mari@files.example.com"
+    s = parse("ftp://mari@h:2121", "ann")
+    assert s.address == "ftp://mari@h:2121" && parse(s.address, "x").name == s.name
+    assert code_of(fn() {
+        x: site = parse("sftp://", "ann")
+    }) == 100
+    assert code_of(fn() {
+        x: site = parse("h:port", "ann")
+    }) == 100
+    assert code_of(fn() {
+        x: site = parse("@h", "ann")
+    }) == 100
+    assert parse("h", "").user == ""                   // no guess: the app asks
+}
+
+fn test_same_place() {
+    here: site = site {}
+    assert here.local() && same_place(here, site {})
+    a: site = parse("mari@h", "")
+    b: site = parse("sftp://mari@h", "")
+    assert same_place(a, b) && !same_place(a, here) && !same_place(a, parse("ann@h", ""))
+    assert !same_place(a, parse("ftp://mari@h", ""))
+}
+
+fn test_here() {
+    d: folder = folder("site-test-tmp")
+    d.make()
+    defer folder("site-test-tmp").delete()
+    defer folder("site-test-tmp").clear()
+    here: site = site {}
+    cwd: str = convert(folder.current())
+    p: str = "${cwd}/site-test-tmp"
+    here.write("${p}/a.txt", "tere")
+    here.make("${p}/sub/deeper")
+    assert here.read("${p}/a.txt") == "tere" && here.head("${p}/a.txt", 2) == "te"
+    assert here.exists("${p}/a.txt") && here.is_folder("${p}/sub") && !here.is_folder("${p}/a.txt")
+    l: [files.entry] = here.list(p, false)
+    assert len(l) == 2
+    assert here.info("${p}/a.txt").size == 4 && here.info("${p}/sub").folder
+    here.move("${p}/a.txt", "${p}/sub/b.txt", false)
+    c: copier = copying(here, "${p}/sub/b.txt", here, "${p}/c.txt")
+    while c.more(1) {
+    }
+    assert c.moved == 4 && here.read("${p}/c.txt") == "tere"
+    here.delete("${p}/c.txt")
+    assert !here.exists("${p}/c.txt")
+    assert code_of(fn() {
+        r: str = here.run(p, "ls")
+    }) == 100                                          // commands over SSH only
+}

@@ -1,0 +1,1012 @@
+// ftp: files on an FTP server, encrypted (FTPS) by default. The methods
+// are the sftp mod's, so a program can use either.
+//
+//   import "ftp"
+//   c: ftp.client = ftp.connect("ftp.example.com")      // FTPS: TLS, or an error
+//   c.login("mari", "secret")
+//   c.list("/pub").walk(e) {
+//       print("${e.name} ${e.size}")
+//   }
+//   c.download("/pub/data.csv", "data.csv")
+//   c.upload("report.pdf", "reports/report.pdf")
+//   c.close()
+//
+// ftp.connect asks the server for TLS (AUTH TLS) and checks its
+// certificate as tcp's secure does; port 990 is TLS from the start
+// (implicit FTPS). ftp.plain(address) is FTP without encryption, for old
+// servers and devices on a network of one's own: passwords and files go
+// as they are.
+//
+// Data connections are passive (EPSV, else PASV), to the server's own
+// address. Over TLS they resume the control connection's session, as
+// vsftpd, FileZilla Server and ProFTPD want.
+
+pub lock NOT_FOUND: int = 110 // no such file or folder
+pub lock DENIED: int = 111    // the server doesn't allow it
+pub lock FAILED: int = 112    // the server refused, or the connection failed
+pub lock LOGIN: int = 113     // the server refused the login
+pub lock UNSAFE: int = 114    // the server has no TLS: ftp.plain, if that is all right
+pub lock CERTIFICATE: int = 115 // connect: the certificate isn't trusted (its name, its authority, its dates); client.pin can be given as trust
+
+lock CHUNK: int = 65536
+
+// One file, folder or link.
+pub obj entry {
+    name: str = ""          // its last part: "data.csv"
+    path: str = ""          // as asked for, with the name: "/pub/data.csv"
+    kind: str = ""          // "file", "folder", "link" or "other"
+    size: int = 0           // in bytes
+    modified: datetime = datetime(1970, 1, 1, 0, 0) // when it last changed, on the local clock
+    mode: str = ""          // its permission bits, "644", where the server tells them
+}
+
+// A server's reply: its code and text (all lines of a long one).
+obj reply {
+    code: int = 0
+    text: str = ""
+    lines: [str] = []
+}
+
+pub obj client {
+    host: str = ""
+    port: int = 21
+    tls: bool = false        // the connection is encrypted
+    welcome: str = ""        // what the server said first: "220 (vsFTPd 3.0.5)"
+    pin: str = ""            // the key of the server's certificate: sha256//... (as trust takes it)
+    features: [str] = []     // its FEAT answer: "MLST type*;size*;modify*;", "EPSV", "SIZE", "UTF8" ...
+    user: str = ""
+    seconds: int = 15
+    control: ?tcp = nil
+    no_epsv: bool = false
+    done: bool = false
+
+    // login logs in; "anonymous" with an e-mail address as the password
+    // for public servers.
+    fn login(user: str, password: str) {
+        r: reply = self.ask("USER ${user}")
+        if r.code == 331 || r.code == 332 {
+            r = self.ask("PASS ${password}")
+        }
+        if r.code != 230 && r.code != 202 {
+            throw error(LOGIN, "ftp: ${self.where()} refused the login of ${user}: ${r.code} ${r.text}")
+        }
+        self.user = user
+        if self.tls {
+            self.must("PBSZ 0")
+            self.must("PROT P") // the data encrypted too
+        }
+        if self.has_feature("UTF8") {
+            u: reply = self.ask("OPTS UTF8 ON")
+        }
+        self.must("TYPE I") // bytes as they are
+    }
+
+    // home is the folder the server starts in.
+    fn home(): str {
+        r: reply = self.must("PWD")
+        return quoted(r.text)
+    }
+
+    // list gives what is in a folder, sorted by name, without . and ..
+    fn list(path: str): [entry] {
+        base: str = path
+        if !base.ends("/") {
+            base = "${base}/"
+        }
+        out: [entry] = []
+        if self.has_feature("MLST") {
+            text: str = self.fetch("MLSD ${path}", path)
+            text.split("\n").walk(raw) {
+                l: str = raw.trim()
+                if l == "" {
+                    skip
+                }
+                e: entry = from_facts(l)
+                if e.kind == "cdir" || e.kind == "pdir" || e.name == "." || e.name == ".." {
+                    skip
+                }
+                e.path = "${base}${e.name}"
+                out[] = e
+            }
+        } else {
+            text: str = self.fetch("LIST -a ${path}", path)
+            now: datetime = datetime.now()
+            text.split("\n").walk(raw) {
+                l: str = raw.trim()
+                if l == "" || l.starts("total ") {
+                    skip
+                }
+                e: entry = from_list(l, now)
+                if e.name == "" || e.name == "." || e.name == ".." {
+                    skip
+                }
+                e.path = "${base}${e.name}"
+                out[] = e
+            }
+        }
+        return out.sort(fn(a, b) => a.name < b.name)
+    }
+
+    // info gives a file's or folder's entry. Error NOT_FOUND if it isn't
+    // there.
+    fn info(path: str): entry {
+        e: entry = entry { path: path, name: last_part(path) }
+        if self.has_feature("MLST") {
+            r: reply = self.ask("MLST ${path}")
+            if r.code == 250 && len(r.lines) >= 2 {
+                f: entry = from_facts(r.lines[1].trim())
+                f.path = path
+                f.name = last_part(path)
+                if f.kind == "cdir" || f.kind == "pdir" {
+                    f.kind = "folder"
+                }
+                return f
+            }
+            if r.code >= 500 && r.code != 500 && r.code != 502 {
+                throw error(NOT_FOUND, "ftp: ${path}: no such file or folder")
+            }
+        }
+        s: reply = self.ask("SIZE ${path}")
+        if s.code == 213 {
+            e.kind = "file"
+            e.size = convert(s.text.trim())
+            m: reply = self.ask("MDTM ${path}")
+            if m.code == 213 {
+                e.modified = utc_time(m.text.trim())
+            }
+            return e
+        }
+        if self.is_folder(path) {
+            e.kind = "folder"
+            return e
+        }
+        throw error(NOT_FOUND, "ftp: ${path}: no such file or folder")
+    }
+
+    // exists: whether there is a file or folder at path.
+    fn exists(path: str): bool {
+        err: error = nil
+        try err {
+            e: entry = self.info(path)
+        }
+        if err == nil {
+            return true
+        }
+        if err.code == NOT_FOUND {
+            return false
+        }
+        throw err
+    }
+
+    // read gives a file's contents (any bytes: a str holds them all).
+    fn read(path: str): str {
+        return self.fetch("RETR ${path}", path)
+    }
+
+    // write makes a file with these contents, or replaces one.
+    fn write(path: str, data: str) {
+        self.store("STOR ${path}", path, data)
+    }
+
+    // add adds a line (and a new line character) at the end of a file,
+    // making it if it isn't there. A server that doesn't append (APPE;
+    // ProFTPD's default) gets the file written again, with the line.
+    fn add(path: str, line: str) {
+        err: error = nil
+        try err {
+            self.store("APPE ${path}", path, "${line}\n")
+        }
+        if err == nil {
+            return
+        }
+        if err.code != FAILED || !self.exists(path) {
+            throw err
+        }
+        old: str = self.read(path)
+        self.write(path, "${old}${line}\n")
+    }
+
+    // head gives the first n bytes of a file (fewer if it is shorter):
+    // the start of a big one, without fetching it all.
+    fn head(path: str, n: int): str {
+        size: int = -1
+        s: reply = self.ask("SIZE ${path}")
+        if s.code == 213 {
+            size = convert(s.text.trim())
+        }
+        if size >= 0 && size <= n {
+            return self.read(path)
+        }
+        d: tcp = self.open_data("RETR ${path}", path)
+        text: str = ""
+        if size < 0 { // the server doesn't say: all, then cut
+            all: str = d.read()
+            b: buffer = buffer(all)
+            if len(b) > n {
+                text = b.read(n)
+            } else {
+                text = all
+            }
+        } else {
+            text = d.read(n)
+        }
+        d.close()
+        quiet: error = nil
+        try quiet {
+            r: reply = self.answer() // 226, or 426/451: the transfer was cut short
+        }
+        return text
+    }
+
+    // download copies a file of the server's to a file here (made, or
+    // replaced): its size.
+    fn download(remote: str, local: str): int {
+        t: transfer = self.downloading(remote, local)
+        t.finish_all()
+        return t.moved
+    }
+
+    // upload copies a file here to the server (made, or replaced): its size.
+    fn upload(local: str, remote: str): int {
+        t: transfer = self.uploading(local, remote)
+        t.finish_all()
+        return t.moved
+    }
+
+    // downloading starts a download: t.more(n) moves about n bytes more,
+    // and gives false when it is done; t.cancel() stops it.
+    fn downloading(remote: str, local: str): transfer {
+        t: transfer = transfer { c: self, path: remote, size: -1 }
+        s: reply = self.ask("SIZE ${remote}")
+        if s.code == 213 {
+            t.size = convert(s.text.trim())
+        }
+        t.d = self.open_data("RETR ${remote}", remote)
+        f: handle = file(local).open()
+        t.f = f
+        return t
+    }
+
+    // uploading starts an upload, as downloading does.
+    fn uploading(local: str, remote: str): transfer {
+        if !file(local).exists() {
+            throw error(NOT_FOUND, "ftp: ${local}: no such file here")
+        }
+        f: handle = file(local).open()
+        t: transfer = transfer { c: self, path: remote, up: true, size: f.size() }
+        t.f = f
+        err: error = nil
+        try err {
+            t.d = self.open_data("STOR ${remote}", remote)
+        }
+        if err != nil {
+            f.close()
+            throw err
+        }
+        return t
+    }
+
+    // delete deletes a file.
+    fn delete(path: str) {
+        self.on_path("DELE ${path}", path)
+    }
+
+    // delete_folder deletes a folder, which must be empty.
+    fn delete_folder(path: str) {
+        self.on_path("RMD ${path}", path)
+    }
+
+    // make makes a folder, and the folders above it that aren't there;
+    // nothing if it is there already.
+    fn make(path: str) {
+        if self.exists(path) {
+            if self.info(path).kind != "folder" {
+                throw error(FAILED, "ftp: ${path} is there, and isn't a folder")
+            }
+            return
+        }
+        up: str = parent(path)
+        if up != "" {
+            self.make(up)
+        }
+        self.on_path("MKD ${path}", path)
+    }
+
+    // move moves or renames a file or folder.
+    fn move(from: str, to: str) {
+        r: reply = self.ask("RNFR ${from}")
+        if r.code != 350 {
+            self.trouble(r, from, from)
+        }
+        r = self.ask("RNTO ${to}")
+        if r.code >= 300 {
+            self.trouble(r, to, parent(to))
+        }
+    }
+
+    // mode sets the permission bits (SITE CHMOD, where the server has it).
+    fn mode(path: str, bits: str) {
+        ok: bool = len(bits) == 3
+        bits.chars().walk(d) {
+            if d < "0" || d > "7" {
+                ok = false
+            }
+        }
+        if !ok {
+            throw error(FAILED, "ftp: a mode is three digits from 0 to 7 (\"644\"), not \"${bits}\"")
+        }
+        self.on_path("SITE CHMOD ${bits} ${path}", path)
+    }
+
+    // command sends a command of its own ("SITE ...", "NOOP") and gives
+    // the reply: "200 NOOP ok". A reply of 400 or more is error FAILED.
+    fn command(line: str): str {
+        r: reply = self.ask(line)
+        if r.code >= 400 {
+            throw error(FAILED, "ftp: ${line.split(" ")[0]}: ${r.code} ${r.text}")
+        }
+        return "${r.code} ${r.text}"
+    }
+
+    // close says goodbye and closes the connection.
+    fn close() {
+        if self.done {
+            return
+        }
+        err: error = nil
+        try err {
+            r: reply = self.ask("QUIT")
+        }
+        self.done = true
+        c: ?tcp = self.control
+        if c != nil {
+            c.close()
+        }
+    }
+
+    // ---- inside ----
+
+    fn where(): str {
+        return "${self.host}:${self.port}"
+    }
+
+    fn sock(): tcp {
+        c: ?tcp = self.control
+        if c == nil || self.done {
+            throw error(FAILED, "ftp: the connection to ${self.where()} is closed")
+        }
+        return c
+    }
+
+    fn has_feature(name: str): bool {
+        found: bool = false
+        self.features.walk(f) {
+            if f.upper() == name || f.upper().starts("${name} ") {
+                found = true
+            }
+        }
+        return found
+    }
+
+    // answer reads a reply (all its lines).
+    fn answer(): reply {
+        c: tcp = self.sock()
+        first: str = c.line()
+        r: reply = reply { lines: [first] }
+        if len(first) < 3 {
+            throw error(FAILED, "ftp: ${self.where()} answered \"${first}\": not FTP")
+        }
+        r.code = convert(first.part(0, 3))
+        r.text = first.part(4, len(first))
+        if first.part(3, 4) == "-" {
+            end: str = "${first.part(0, 3)} "
+            while true {
+                l: str = c.line()
+                r.lines[] = l
+                if l.starts(end) {
+                    stop
+                }
+            }
+        }
+        return r
+    }
+
+    fn ask(line: str): reply {
+        c: tcp = self.sock()
+        c.write("${line}\r\n")
+        return self.answer()
+    }
+
+    // must: the command must succeed (a reply under 400).
+    fn must(line: str): reply {
+        r: reply = self.ask(line)
+        if r.code >= 400 {
+            throw error(FAILED, "ftp: ${line.split(" ")[0]}: ${r.code} ${r.text}")
+        }
+        return r
+    }
+
+    // on_path: a command on path, which must succeed.
+    fn on_path(line: str, path: str) {
+        r: reply = self.ask(line)
+        if r.code >= 400 {
+            self.trouble(r, path, path)
+        }
+    }
+
+    // trouble throws the error a reply means. FTP's 550 (and 553 for a
+    // file that can't be made) is "no such file" and much else: whether
+    // there is is asked (check: that path).
+    fn trouble(r: reply, path: str, check: str) {
+        low: str = r.text.lower()
+        if r.code == 530 {
+            throw error(LOGIN, "ftp: log in first: ${r.text}")
+        }
+        if low.contains("permission") || low.contains("denied") || low.contains("not allowed") {
+            throw error(DENIED, "ftp: ${path}: permission denied (${r.code} ${r.text})")
+        }
+        if r.code == 550 || r.code == 450 || r.code == 553 {
+            there: bool = true
+            if check != "" {
+                err: error = nil
+                try err {
+                    there = self.exists(check)
+                }
+            }
+            if !there {
+                throw error(NOT_FOUND, "ftp: ${check}: no such file or folder")
+            }
+        }
+        throw error(FAILED, "ftp: ${path}: ${r.code} ${r.text}")
+    }
+
+    fn is_folder(path: str): bool {
+        here: str = self.home()
+        r: reply = self.ask("CWD ${path}")
+        if r.code != 250 {
+            return false
+        }
+        back: reply = self.ask("CWD ${here}")
+        return true
+    }
+
+    // passive opens a data connection.
+    fn passive(): tcp {
+        port: int = 0
+        if !self.no_epsv {
+            r: reply = self.ask("EPSV")
+            if r.code == 229 {
+                p: [str] = r.text.split("|")
+                if len(p) >= 5 {
+                    port = convert(p[3])
+                }
+            } else {
+                self.no_epsv = true
+            }
+        }
+        if port == 0 {
+            r: reply = self.must("PASV")
+            open: int = r.text.index("(")
+            inside: str = r.text.part(open + 1, len(r.text))
+            nums: [str] = inside.split(")")[0].split(",")
+            if len(nums) != 6 {
+                throw error(FAILED, "ftp: ${self.where()} answered PASV with \"${r.text}\"")
+            }
+            hi: int = convert(nums[4].trim())
+            lo: int = convert(nums[5].trim())
+            port = hi * 256 + lo
+        }
+        d: tcp = tcp.connect(self.host, port, self.seconds)
+        d.timeout(self.seconds * 4)
+        return d
+    }
+
+    // open_data: a data connection for a command (RETR, STOR, LIST ...),
+    // ready to read or write.
+    fn open_data(line: str, path: str): tcp {
+        d: tcp = self.passive()
+        r: reply = self.ask(line)
+        if r.code >= 400 {
+            d.close()
+            check: str = path
+            if line.starts("STOR") || line.starts("APPE") {
+                check = parent(path)
+            }
+            self.trouble(r, path, check)
+        }
+        if self.tls {
+            d.resume(self.sock())
+            d.secure(self.host)
+        }
+        return d
+    }
+
+    // end_data reads the reply that ends a transfer.
+    fn end_data(path: str) {
+        r: reply = self.answer()
+        if r.code >= 400 {
+            self.trouble(r, path, "")
+        }
+    }
+
+    // fetch gives all a command's data connection brings.
+    fn fetch(line: str, path: str): str {
+        d: tcp = self.open_data(line, path)
+        text: str = d.read()
+        d.close()
+        self.end_data(path)
+        return text
+    }
+
+    fn store(line: str, path: str, data: str) {
+        d: tcp = self.open_data(line, path)
+        if data != "" {
+            d.write(data)
+        }
+        d.close()
+        self.end_data(path)
+    }
+}
+
+// A download or upload under way. more(n) moves about n more bytes, so a
+// program can show how far it got between the calls; cancel() stops it
+// (what was moved stays). The connection does nothing else meanwhile.
+pub obj transfer {
+    size: int = -1          // the bytes in all; -1: the server didn't say
+    moved: int = 0          // the bytes moved so far
+    done: bool = false      // all moved, or cancelled
+    c: client = client {}
+    path: str = ""          // the server's file
+    up: bool = false        // an upload
+    d: ?tcp = nil           // the data connection
+    f: ?handle = nil        // the file here
+
+    // more moves about n more bytes; false when the transfer is done
+    fn more(n: int): bool {
+        if self.done {
+            return false
+        }
+        d: ?tcp = self.d
+        f: ?handle = self.f
+        if d == nil || f == nil {
+            self.done = true
+            return false
+        }
+        target: int = self.moved + n
+        if !self.up && self.size < 0 { // no size: all of it at once
+            all: str = d.read()
+            f.write(0, all)
+            self.moved = len(buffer(all))
+            self.size = self.moved
+        }
+        while self.moved < target && self.moved < self.size {
+            k: int = CHUNK
+            if self.size - self.moved < k {
+                k = self.size - self.moved
+            }
+            if self.up {
+                piece: str = f.read(self.moved, k)
+                d.write(piece)
+            } else {
+                piece: str = d.read(k)
+                f.write(self.moved, piece)
+            }
+            self.moved = self.moved + k
+        }
+        if self.moved >= self.size {
+            self.done = true
+            d.close()
+            if !self.up {
+                f.cut(self.moved)
+            }
+            f.close()
+            self.c.end_data(self.path)
+        }
+        return !self.done
+    }
+
+    // finish_all moves all that is left
+    fn finish_all() {
+        while self.more(1073741824) {
+        }
+    }
+
+    // cancel stops the transfer; the server's file (an upload), or the
+    // one here (a download), is as far as it got
+    fn cancel() {
+        if self.done {
+            return
+        }
+        self.done = true
+        d: ?tcp = self.d
+        if d != nil {
+            d.close()
+        }
+        f: ?handle = self.f
+        if f != nil {
+            if !self.up {
+                f.cut(self.moved)
+            }
+            f.close()
+        }
+        quiet: error = nil
+        try quiet {
+            r: reply = self.c.answer() // 226, or 426: cut short
+        }
+    }
+}
+
+// connect connects to an FTP server and switches to TLS (FTPS): error
+// UNSAFE if the server can't. trust: "" checks the server's certificate
+// (local names may have their own), "sha256//..." pins its key, "any"
+// takes any certificate. "ftps://host:port", and port 990, are TLS from
+// the start (implicit FTPS).
+pub fn connect(address: str, trust: str = "", seconds: int = 15): client {
+    c: client = start(address, seconds, true, trust)
+    return c
+}
+
+// plain connects without encryption: for servers and devices that have
+// no TLS, on a network of one's own.
+pub fn plain(address: str, seconds: int = 15): client {
+    c: client = start(address, seconds, false, "")
+    return c
+}
+
+// secured switches to TLS; a certificate that isn't trusted is CERTIFICATE
+fn secured(sock: tcp, host: str) {
+    err: error = nil
+    try err {
+        sock.secure(host)
+    }
+    if err != nil {
+        sock.close()
+        if err.message.starts("the certificate of ") {
+            throw error(CERTIFICATE, "ftp: ${err.message}")
+        }
+        throw err
+    }
+}
+
+fn start(address: str, seconds: int, tls: bool, trust: str): client {
+    a: str = address
+    implicit: bool = false
+    port: int = 21
+    if a.starts("ftps://") { // TLS from the start
+        implicit = true
+        port = 990
+        a = a.part(7, len(a))
+    } else if a.starts("ftp://") {
+        a = a.part(6, len(a))
+    }
+    a = a.split("/")[0]
+    host: str = a
+    colon: int = a.index(":")
+    if colon >= 0 {
+        host = a.part(0, colon)
+        port = convert(a.part(colon + 1, len(a)))
+    }
+    if port == 990 {
+        implicit = true
+    }
+    if implicit && !tls {
+        throw error(FAILED, "ftp: ${address} is FTPS (TLS from the start): use ftp.connect")
+    }
+    c: client = client { host: host, port: port, seconds: seconds }
+    sock: tcp = tcp.connect(host, port, seconds)
+    sock.timeout(seconds * 4)
+    c.control = sock
+    if implicit {
+        guard(sock, trust)
+        secured(sock, host)
+        c.tls = true
+        c.pin = sock.server_pin()
+    }
+    w: reply = c.answer()
+    c.welcome = "${w.code} ${w.text}"
+    if w.code != 220 {
+        c.done = true
+        sock.close()
+        throw error(FAILED, "ftp: ${c.where()} said ${c.welcome}")
+    }
+    if tls && !c.tls {
+        r: reply = c.ask("AUTH TLS")
+        if r.code != 234 {
+            c.close()
+            throw error(UNSAFE, "ftp: ${c.where()} has no TLS (it answered AUTH TLS with ${r.code} ${r.text}): files and the password would go unencrypted. If that is all right on this network, use ftp.plain")
+        }
+        guard(sock, trust)
+        secured(sock, host)
+        c.tls = true
+        c.pin = sock.server_pin()
+    }
+    f: reply = c.ask("FEAT")
+    if f.code == 211 {
+        f.lines.walk(l) {
+            if l.starts(" ") {
+                c.features[] = l.trim()
+            }
+        }
+    }
+    return c
+}
+
+// guard tells the control connection what to trust, before secure.
+fn guard(sock: tcp, trust: str) {
+    if trust == "any" {
+        sock.insecure()
+    } else if trust.starts("sha256//") {
+        sock.pin(trust)
+    } else if trust != "" {
+        sock.trust(trust) // a file of certificates: the authorities (or the very certificate) to trust
+    }
+}
+
+// ---- listings ----
+
+// from_facts reads an MLSD/MLST line: "type=file;size=3;modify=20261208095600; name".
+fn from_facts(l: str): entry {
+    e: entry = entry { kind: "other" }
+    cut: int = l.index(" ")
+    if cut < 0 {
+        e.name = l
+        return e
+    }
+    e.name = l.part(cut + 1, len(l))
+    l.part(0, cut).split(";").walk(fact) {
+        eq: int = fact.index("=")
+        if eq < 0 {
+            skip
+        }
+        k: str = fact.part(0, eq).lower()
+        v: str = fact.part(eq + 1, len(fact))
+        if k == "type" {
+            t: str = v.lower()
+            if t == "file" {
+                e.kind = "file"
+            } else if t == "dir" {
+                e.kind = "folder"
+            } else if t == "cdir" || t == "pdir" {
+                e.kind = t
+            } else if t.starts("os.unix=symlink") || t.starts("os.unix=slink") {
+                e.kind = "link"
+            }
+        } else if k == "size" {
+            e.size = convert(v)
+        } else if k == "modify" {
+            e.modified = utc_time(v)
+        } else if k == "unix.mode" {
+            m: str = v
+            if len(m) > 3 {
+                m = m.part(len(m) - 3, len(m))
+            }
+            e.mode = m
+        }
+    }
+    return e
+}
+
+// from_list reads a line of LIST: Unix ls -l, or Windows' (IIS) form.
+fn from_list(l: str, now: datetime): entry {
+    e: entry = entry { kind: "other" }
+    f: [str] = words(l)
+    if len(f) >= 4 && l.part(2, 3) == "-" && l.part(5, 6) == "-" { // 12-08-26  09:56AM  <DIR>  name
+        e.modified = dos_time(f[0], f[1])
+        if f[2] == "<DIR>" {
+            e.kind = "folder"
+        } else {
+            e.kind = "file"
+            e.size = convert(f[2])
+        }
+        e.name = rest(l, 3)
+        return e
+    }
+    if len(f) < 9 {
+        return e
+    }
+    p: str = f[0]
+    t: str = p.part(0, 1)
+    if t == "-" {
+        e.kind = "file"
+    } else if t == "d" {
+        e.kind = "folder"
+    } else if t == "l" {
+        e.kind = "link"
+    }
+    if len(p) >= 10 {
+        e.mode = "${digit(p.part(1, 4))}${digit(p.part(4, 7))}${digit(p.part(7, 10))}"
+    }
+    e.size = convert(f[4])
+    e.modified = list_time(f[5], f[6], f[7], now)
+    e.name = rest(l, 8)
+    if e.kind == "link" {
+        arrow: int = e.name.index(" -> ")
+        if arrow >= 0 {
+            e.name = e.name.part(0, arrow)
+        }
+    }
+    return e
+}
+
+// words splits on runs of spaces.
+fn words(l: str): [str] {
+    out: [str] = []
+    l.replace("\t", " ").split(" ").walk(w) {
+        if w != "" {
+            out[] = w
+        }
+    }
+    return out
+}
+
+// rest is the line from its n-th word on, spaces in it kept.
+fn rest(l: str, n: int): str {
+    at: int = 0
+    seen: int = 0
+    in_word: bool = false
+    chars: [str] = l.chars()
+    i: int = 0
+    while i < len(chars) {
+        space: bool = chars[i] == " " || chars[i] == "\t"
+        if !space && !in_word {
+            if seen == n {
+                return l.part(i, len(l))
+            }
+            seen = seen + 1
+        }
+        in_word = !space
+        i = i + 1
+    }
+    return ""
+}
+
+// digit: "rwx" → 7, "r-x" → 5 (s and t count as x).
+fn digit(rwx: str): int {
+    v: int = 0
+    if rwx.part(0, 1) == "r" {
+        v = v + 4
+    }
+    if rwx.part(1, 2) == "w" {
+        v = v + 2
+    }
+    x: str = rwx.part(2, 3)
+    if x == "x" || x == "s" || x == "t" {
+        v = v + 1
+    }
+    return v
+}
+
+fn month(name: str): int {
+    i: int = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].index(name.lower().part(0, 3))
+    return i + 1
+}
+
+// list_time: "Dec 08 09:56" (this year, or last if that is ahead) or
+// "Dec 08 2025", on the server's clock, taken as the local one.
+fn list_time(mon: str, day: str, t: str, now: datetime): datetime {
+    m: int = month(mon)
+    d: int = convert(day)
+    if m < 1 || d < 1 || d > 31 {
+        return datetime(1970, 1, 1, 0, 0)
+    }
+    if t.contains(":") {
+        h: int = convert(t.split(":")[0])
+        mi: int = convert(t.split(":")[1])
+        y: int = now.year()
+        out: datetime = datetime(y, m, d, h, mi)
+        if out > now.days(2) {
+            out = datetime(y - 1, m, d, h, mi)
+        }
+        return out
+    }
+    y: int = convert(t)
+    return datetime(y, m, d, 0, 0)
+}
+
+// dos_time: "12-08-26" and "09:56AM".
+fn dos_time(day: str, t: str): datetime {
+    p: [str] = day.split("-")
+    if len(p) != 3 {
+        return datetime(1970, 1, 1, 0, 0)
+    }
+    m: int = convert(p[0])
+    d: int = convert(p[1])
+    y: int = convert(p[2])
+    if y < 70 {
+        y = y + 2000
+    } else if y < 100 {
+        y = y + 1900
+    }
+    hm: [str] = t.part(0, 5).split(":")
+    h: int = convert(hm[0])
+    mi: int = convert(hm[1])
+    pm: bool = t.upper().ends("PM")
+    if pm && h < 12 {
+        h = h + 12
+    } else if !pm && t.upper().ends("AM") && h == 12 {
+        h = 0
+    }
+    return datetime(y, m, d, h, mi)
+}
+
+// utc_time: "20261208095600" (or with .sss) in UTC, on the local clock.
+fn utc_time(v: str): datetime {
+    if len(v) < 14 {
+        return datetime(1970, 1, 1, 0, 0)
+    }
+    y: int = convert(v.part(0, 4))
+    m: int = convert(v.part(4, 6))
+    d: int = convert(v.part(6, 8))
+    h: int = convert(v.part(8, 10))
+    mi: int = convert(v.part(10, 12))
+    s: int = convert(v.part(12, 14))
+    // days since 1970-01-01 (Howard Hinnant's days_from_civil)
+    yy: int = y
+    if m <= 2 {
+        yy = yy - 1
+    }
+    era: int = yy / 400
+    yoe: int = yy - era * 400
+    mp: int = m + 9
+    if m > 2 {
+        mp = m - 3
+    }
+    doy: int = (153 * mp + 2) / 5 + d - 1
+    doe: int = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    days: int = era * 146097 + doe - 719468
+    unix: int = days * 86400 + h * 3600 + mi * 60 + s
+    out: datetime = convert(unix)
+    return out
+}
+
+// quoted: the path in PWD's answer: "/home/mari" is the current directory
+// ("" inside is one ").
+fn quoted(text: str): str {
+    open: int = text.index("\"")
+    if open < 0 {
+        return text.trim()
+    }
+    out: str = ""
+    chars: [str] = text.chars()
+    i: int = open + 1
+    while i < len(chars) {
+        if chars[i] == "\"" {
+            if i + 1 < len(chars) && chars[i + 1] == "\"" {
+                out = "${out}\""
+                i = i + 2
+                skip
+            }
+            stop
+        }
+        out = "${out}${chars[i]}"
+        i = i + 1
+    }
+    return out
+}
+
+// ---- paths ----
+
+fn no_slash(path: str): str {
+    p: str = path
+    while len(p) > 1 && p.ends("/") {
+        p = p.part(0, len(p) - 1)
+    }
+    return p
+}
+
+fn last_part(path: str): str {
+    parts: [str] = no_slash(path).split("/")
+    return parts[len(parts) - 1]
+}
+
+fn parent(path: str): str {
+    parts: [str] = no_slash(path).split("/")
+    if len(parts) <= 1 {
+        return ""
+    }
+    up: str = parts.part(0, len(parts) - 1).join("/")
+    if up == "" {
+        return ""
+    }
+    return up
+}

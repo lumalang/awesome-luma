@@ -3193,7 +3193,7 @@
       "type": "IMMEDIATE_TOKEN",
       "content": {
         "type": "PATTERN",
-        "value": "\\\\[nrt0\"\\\\$]"
+        "value": "\\\\[nrt0e\"\\\\$]"
       }
     },
     "interpolation": {

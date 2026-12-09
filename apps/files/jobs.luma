@@ -1,0 +1,372 @@
+// jobs: copying, moving and deleting, without the screen. A job is a list
+// of steps made first (every file and folder, all the way down), then
+// done a little at a time: work(ms) does what fits in ms milliseconds, so
+// the screen can show how far it got, and stops to ask when a file is
+// there already. A job works between two sites: a, where the files are,
+// and b, where they go (this computer, or a server).
+import "files"
+import "site"
+
+lock PIECE: int = 1048576 // a file is copied a MB at a time
+
+// A step: one thing to do.
+pub obj step {
+    kind: str = ""  // "make" a folder, "copy" a file, "move" a file or folder, "delete" a file, "remove" an empty folder, "mode": set the rights (to: the bits)
+    from: str = ""
+    to: str = ""
+    size: int = 0   // a file's bytes, for copy
+    folder: bool = false
+}
+
+pub obj job {
+    what: str = ""             // "copy", "move", "delete" or "mode"
+    steps: [step] = []
+    at: int = 0                // the step being done
+    total: int = 0             // the bytes to copy
+    done: int = 0              // the bytes copied, and those skipped
+    part: int = 0              // bytes of the file being copied, so far
+    cp: ?site.copier = nil     // the file being copied
+    a: site.site = site.site {} // where the files are
+    b: site.site = site.site {} // where they go
+    question: str = ""         // not "": a file is there already, the job waits for answer
+    policy: str = ""           // "overwrite" or "skip": the answer for all
+    failed: [str] = []         // what went wrong: those were left out
+    skipped: int = 0           // files left as they were, as asked
+    copied: int = 0            // files copied
+    copied_bytes: int = 0
+    cancelled: bool = false
+
+    // finished: whether all is done, or the job was cancelled
+    fn finished(): bool {
+        return self.cancelled || self.at >= len(self.steps)
+    }
+
+    // current gives the step being done
+    fn current(): ?step {
+        if self.at < len(self.steps) {
+            return self.steps[self.at]
+        }
+        return nil
+    }
+
+    // work does steps for about ms milliseconds, or until it must ask
+    fn work(ms: int) {
+        start: datetime = datetime.now()
+        while !self.finished() && self.question == "" {
+            self.one()
+            if start.until(datetime.now()).millis() >= ms {
+                return
+            }
+        }
+    }
+
+    // answer answers the question: "Overwrite", "Skip", "All" (overwrite
+    // all), "None" (skip all) or "Cancel"
+    fn answer(a: str) {
+        self.question = ""
+        if a == "All" {
+            self.policy = "overwrite"
+        } else if a == "None" {
+            self.policy = "skip"
+        } else if a == "Skip" {
+            self.skip_step()
+        } else if a == "Overwrite" {
+            self.replace_target()
+        } else {
+            self.cancel()
+        }
+    }
+
+    // cancel stops the job; a file half copied is deleted
+    fn cancel() {
+        if self.cp != nil {
+            c: ?step = self.current()
+            self.close()
+            if c != nil {
+                gone(self.b, c.to)
+            }
+        }
+        self.cancelled = true
+    }
+
+    // one does a step, or a piece of one
+    fn one() {
+        c: ?step = self.current()
+        if c == nil {
+            return
+        }
+        err: error = nil
+        try err {
+            if c.kind == "copy" {
+                self.copy_piece(c)
+                return
+            }
+            if c.kind == "make" {
+                self.b.make(c.to)
+            } else if c.kind == "move" {
+                if !c.folder && self.b.exists(c.to) && !self.may_replace(c) {
+                    return
+                }
+                self.b.move(c.from, c.to, c.folder)
+            } else if c.kind == "delete" {
+                self.a.delete(c.from)
+            } else if c.kind == "remove" {
+                self.a.delete_folder(c.from)
+            } else if c.kind == "mode" {
+                self.a.set_mode(c.from, c.folder, c.to)
+            }
+            self.at = self.at + 1
+        }
+        if err != nil {
+            self.fail(c, err.message)
+        }
+    }
+
+    // copy_piece copies the next MB of a file; the first piece checks the
+    // target and starts the copy, the last one ends it
+    fn copy_piece(c: step) {
+        if self.cp == nil {
+            if c.from == c.to && site.same_place(self.a, self.b) {
+                self.fail(c, "a file can't be copied onto itself")
+                return
+            }
+            if self.b.exists(c.to) && !self.may_replace(c) {
+                return
+            }
+            self.part = 0
+            self.cp = site.copying(self.a, c.from, self.b, c.to)
+        }
+        cp: ?site.copier = self.cp
+        if cp == nil {
+            return
+        }
+        going: bool = cp.more(PIECE)
+        self.done = self.done + cp.moved - self.part
+        self.part = cp.moved
+        if going {
+            return
+        }
+        self.cp = nil
+        if self.a.local() && self.b.local() {
+            when: datetime = file(c.from).modified()
+            file(c.to).modified(when)
+            bits: str = file(c.from).mode()
+            if bits != "" {
+                file(c.to).mode(bits)
+            }
+        }
+        self.done = self.done - self.part + c.size // the size it was planned with
+        self.copied = self.copied + 1
+        self.copied_bytes = self.copied_bytes + self.part
+        self.part = 0
+        self.at = self.at + 1
+    }
+
+    // may_replace: whether the file at c.to may be replaced now (it is
+    // deleted then); false if the step was skipped, or the job asks
+    fn may_replace(c: step): bool {
+        if self.policy == "overwrite" {
+            self.b.delete(c.to)
+            return true
+        }
+        if self.policy == "skip" {
+            self.skip_step()
+            return false
+        }
+        t: files.entry = self.b.info(c.to)
+        f: files.entry = self.a.info(c.from)
+        self.question = "${files.last(c.to)} is there already (${files.size_text(t.size)}, ${t.when}). Replace it with the new one (${files.size_text(c.size)}, ${f.when})?"
+        return false
+    }
+
+    fn replace_target() {
+        c: ?step = self.current()
+        if c == nil {
+            return
+        }
+        err: error = nil
+        try err {
+            self.b.delete(c.to)
+        }
+        if err != nil {
+            self.fail(c, err.message)
+        }
+    }
+
+    fn skip_step() {
+        c: ?step = self.current()
+        if c != nil {
+            self.skipped = self.skipped + 1
+            self.done = self.done + c.size
+            self.at = self.at + 1
+        }
+    }
+
+    // fail notes what went wrong with a step, and goes on with the next
+    fn fail(c: step, why: str) {
+        if self.cp != nil {
+            self.close()
+            gone(self.b, c.to)
+        }
+        self.failed[] = "${files.last(c.from)}: ${why}"
+        self.done = self.done - self.part + c.size
+        self.part = 0
+        self.at = self.at + 1
+    }
+
+    fn close() {
+        cp: ?site.copier = self.cp
+        if cp != nil {
+            cp.cancel()
+        }
+        self.cp = nil
+    }
+}
+
+// gone deletes a file, if it can
+fn gone(on: site.site, path: str) {
+    err: error = nil
+    try err {
+        on.delete(path)
+    }
+}
+
+// site_of gives the site, or this computer for nil
+fn site_of(s: ?site.site): site.site {
+    if s == nil {
+        return site.site {}
+    }
+    return s
+}
+
+// copying plans copying entries from site a to the paths in to on site b
+// (nil: this computer)
+pub fn copying(entries: [files.entry], to: [str], a: ?site.site = nil, b: ?site.site = nil): job {
+    j: job = job { what: "copy", a: site_of(a), b: site_of(b) }
+    entries.walk(k, e) {
+        add_copy(j, e, to[k])
+    }
+    return j
+}
+
+fn add_copy(j: job, e: files.entry, to: str) {
+    if !e.folder {
+        size: int = e.size
+        if j.a.local() {
+            size = file(e.path).size()
+        }
+        j.steps[] = step { kind: "copy", from: e.path, to: to, size: size }
+        j.total = j.total + size
+        return
+    }
+    j.steps[] = step { kind: "make", from: e.path, to: to, folder: true }
+    inside: [files.entry] = files.sorted(j.a.list(e.path, true), "name")
+    inside.walk(x) {
+        add_copy(j, x, files.into(to, x.name))
+    }
+}
+
+// moving plans moving entries: each to the path in to. On one site that
+// is a rename (or what the system does to another disk); from one site to
+// another, a copy, then deleting what was copied.
+pub fn moving(entries: [files.entry], to: [str], a: ?site.site = nil, b: ?site.site = nil): job {
+    from: site.site = site_of(a)
+    dest: site.site = site_of(b)
+    if !site.same_place(from, dest) {
+        j: job = copying(entries, to, from, dest)
+        j.what = "move"
+        entries.walk(e) {
+            add_delete(j, e.path, e.folder)
+        }
+        return j
+    }
+    j: job = job { what: "move", a: from, b: dest }
+    entries.walk(k, e) {
+        j.steps[] = step { kind: "move", from: e.path, to: to[k], folder: e.folder }
+    }
+    return j
+}
+
+// deleting plans deleting entries, folders with all in them: the files
+// first, then each folder when it is empty
+pub fn deleting(entries: [files.entry], a: ?site.site = nil): job {
+    j: job = job { what: "delete", a: site_of(a) }
+    entries.walk(e) {
+        add_delete(j, e.path, e.folder)
+    }
+    return j
+}
+
+fn add_delete(j: job, path: str, is_folder: bool) {
+    if !is_folder {
+        j.steps[] = step { kind: "delete", from: path }
+        return
+    }
+    j.a.list(path, true).walk(x) {
+        add_delete(j, x.path, x.folder)
+    }
+    j.steps[] = step { kind: "remove", from: path, folder: true }
+}
+
+// moding plans setting the rights of entries to bits ("755"); inside:
+// of all in the folders too, folders with bits, files with them without
+// run (x), what is in a folder before the folder (whose rights may keep
+// one from going in)
+pub fn moding(entries: [files.entry], bits: str, inside: bool, a: ?site.site = nil): job {
+    j: job = job { what: "mode", a: site_of(a) }
+    entries.walk(e) {
+        add_mode(j, e.path, e.folder, bits, inside)
+    }
+    return j
+}
+
+fn add_mode(j: job, path: str, is_folder: bool, bits: str, inside: bool) {
+    if is_folder && inside {
+        files_bits: str = ""
+        bits.chars().walk(d) {
+            v: int = convert(d)
+            files_bits = "${files_bits}${v & 6}"
+        }
+        j.a.list(path, true).walk(x) {
+            if x.folder {
+                add_mode(j, x.path, true, bits, true)
+            } else {
+                j.steps[] = step { kind: "mode", from: x.path, to: files_bits }
+            }
+        }
+    }
+    j.steps[] = step { kind: "mode", from: path, to: bits, folder: is_folder }
+}
+
+// targets gives where each entry goes for a copy or a move to dest on
+// site b: into it if it is a folder; to that name if there is one entry
+// and dest isn't a folder. same: the entries are on that site too. The
+// second result says what is wrong, or "".
+pub fn targets(entries: [files.entry], dest: str, b: ?site.site = nil, same: bool = true): ([str], str) {
+    on_b: site.site = site_of(b)
+    out: [str] = []
+    if dest == "" {
+        return out, "no place to go to"
+    }
+    into: bool = on_b.is_folder(dest)
+    if !into && len(entries) > 1 {
+        return out, "no folder ${dest}: ${len(entries)} things go into a folder"
+    }
+    if !into && !on_b.is_folder(files.up(dest)) {
+        return out, "no folder ${files.up(dest)}"
+    }
+    why: str = ""
+    entries.walk(e) {
+        to: str = dest
+        if into {
+            to = files.into(dest, e.name)
+        }
+        if same && to == e.path {
+            why = "${e.name} would go onto itself"
+        } else if same && e.folder && to.starts("${e.path}/") {
+            why = "${e.name} can't go into itself"
+        }
+        out[] = to
+    }
+    return out, why
+}

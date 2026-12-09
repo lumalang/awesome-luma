@@ -1,0 +1,136 @@
+// pick: what the picker shows, without the screen: a folder's folders and
+// its SQLite databases, known by what they start with, not their name.
+
+// A spot: a folder, a database, or the demo shop that can be made.
+pub obj spot {
+    name: str = ""
+    kind: str = "db"  // "folder", "db" or "demo"
+    size: int = 0
+    path: str = ""
+}
+
+// spots gives a folder's folders, then its databases, each sorted by
+// name; names that start with "." are left out. A folder that can't be
+// read is an error.
+pub fn spots(path: str): [spot] {
+    out: [spot] = []
+    d: folder = folder(path)
+    d.folders().walk(f) {
+        if !f.name().starts(".") {
+            out[] = spot { name: f.name(), kind: "folder", path: into(path, f.name()) }
+        }
+    }
+    d.files().walk(f) {
+        p: str = into(path, f.name())
+        if !f.name().starts(".") && sqlite_file(p) {
+            s: spot = spot { name: f.name(), path: p }
+            err: error = nil
+            try err {
+                s.size = f.size()
+            }
+            out[] = s
+        }
+    }
+    return out
+}
+
+// sqlite_file: whether the file at path is an SQLite database: they all
+// start with the 16 bytes "SQLite format 3" and a 0
+pub fn sqlite_file(path: str): bool {
+    yes: bool = false
+    err: error = nil
+    try err { // one that can't be read isn't offered
+        h: handle = file(path).open()
+        yes = h.read(0, 16) == "SQLite format 3\0"
+        h.close()
+    }
+    return yes
+}
+
+// into gives the path of name in the folder at path
+pub fn into(path: str, name: str): str {
+    if path.ends("/") {
+        return "${path}${name}"
+    }
+    return "${path}/${name}"
+}
+
+// root: whether path is the top of its disk: "/" or "C:/"
+pub fn root(path: str): bool {
+    return path == "/" || (len(path) == 3 && path.ends(":/"))
+}
+
+// up gives the folder that path is in: "/home" for "/home/ann"
+pub fn up(path: str): str {
+    if root(path) {
+        return path
+    }
+    parts: [str] = path.split("/")
+    above: str = parts.part(0, len(parts) - 1).join("/")
+    if above == "" {
+        return "/"
+    }
+    if above.ends(":") {
+        return "${above}/"
+    }
+    return above
+}
+
+// last gives the last name in a path: "ann" for "/home/ann"
+pub fn last(path: str): str {
+    parts: [str] = path.split("/")
+    return parts[len(parts) - 1]
+}
+
+// whole gives a path from where the program runs as a whole one, and a
+// whole one as it is: "/home/ann/shop.db" for "shop.db" or "./shop.db"
+pub fn whole(here: str, path: str): str {
+    while path.starts("./") {
+        path = path.part(2, len(path))
+    }
+    if path == "" || path == "." {
+        return here
+    }
+    if path.starts("/") || path.contains(":") {
+        return path
+    }
+    return into(here, path)
+}
+
+// size_text gives a size as people read it: "512 B", "1.5 KB", "12 MB"
+pub fn size_text(n: int): str {
+    units: [str] = ["B", "KB", "MB", "GB", "TB"]
+    k: int = 0
+    x: float = convert(n)
+    while x >= 1023.5 && k < len(units) - 1 {
+        x = x / 1024.0
+        k = k + 1
+    }
+    if k == 0 {
+        return "${n} B"
+    }
+    if x < 10.0 {
+        tenths: int = convert(x * 10.0 + 0.5)
+        if tenths < 100 {
+            return "${tenths / 10}.${tenths % 10} ${units[k]}"
+        }
+    }
+    rounded: int = convert(x + 0.5)
+    return "${rounded} ${units[k]}"
+}
+
+// db_name makes a name typed for a new database one to use: .db at the
+// end when it has no ending, and what is wrong with it, or ""
+pub fn db_name(name: str): (str, str) {
+    name = name.trim()
+    if name == "" {
+        return "", "no name"
+    }
+    if name.contains("/") || name.contains("\\") {
+        return "", "just a name, without folders: the picker's folder is where it goes"
+    }
+    if !name.contains(".") {
+        name = "${name}.db"
+    }
+    return name, ""
+}

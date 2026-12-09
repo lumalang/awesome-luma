@@ -1,0 +1,2193 @@
+// tui: terminal user interfaces: full-screen programs drawn in a grid of
+// characters, with colors, boxes and text in any language.
+//
+//   import "tui"
+//   s: tui.screen = tui.screen(40, 10)
+//   inside: tui.rect = s.box(s.area(), "Hello")
+//   s.text(inside, "Tere, 世界! 😀", tui.style { fg: "green", bold: true })
+//   print(s.lines().join("\n"))         // the screen as plain text
+//   stdout.write(s.codes(nil))          // or drawn in a terminal
+//
+// An app: an obj that is a tui.app (view and key), run by tui.run(app).
+// A screen is drawn in memory, then shown: s.codes(before) gives the
+// escape codes that turn the screen shown before into this one, only
+// what changed. Characters take the columns a terminal gives them
+// (s.width()): Chinese characters and most emoji two, accents none.
+// Errors: tui.COLOR (a color it doesn't know).
+
+pub lock COLOR: int = 100
+
+// TRUECOLOR: the colors of a terminal with any color, as screen.colors.
+pub lock TRUECOLOR: int = 16777216
+
+// An app: a full-screen program. Its fields are its state; view draws
+// all of it, each time, from scratch; key changes it. run shows what
+// view drew, only what changed since the frame before.
+pub trait app {
+    // view draws the app on a fresh, empty screen
+    fn view(s: screen)
+    // key is called with each key (term.key's names): false ends the app
+    fn key(k: str): bool
+    // tick is called every tick_seconds(), if that is more than 0: for a
+    // clock, or to show what work in the background changed; false ends
+    fn tick(): bool => true
+    fn tick_seconds(): float => 0.0
+    // keeps_ctrl_c: true if the app takes ctrl+c as a key; otherwise it
+    // ends the app, so that every app can be stopped
+    fn keeps_ctrl_c(): bool => false
+    // theme: the styles the screen's widgets draw with
+    fn theme(): theme => theme {}
+}
+
+// run runs an app in full screen until it ends, then puts the terminal
+// back as it was. It needs a terminal (error 19 without one).
+pub fn run(a: app) {
+    term.screen()
+    colors: int = colors_here()
+    before: ?screen = nil
+    k: str = term.key(0.0) // raw mode, and a key typed before it started
+    every: float = a.tick_seconds()
+    next: datetime = datetime.now().millis(ms(every))
+    while true {
+        if k == "" {
+            if !term.full() { // the app gave the terminal to another program (program, command)
+                term.screen()
+                before = nil
+            }
+            cols: int, rows: int = term.size()
+            if before == nil || before.w != cols || before.h != rows {
+                before = nil // all of it
+            }
+            s: screen = screen(cols, rows)
+            s.colors = colors
+            s.theme = a.theme()
+            a.view(s)
+            stdout.write(s.codes(before))
+            before = s
+            if every > 0.0 {
+                left: int = datetime.now().until(next).millis()
+                if left <= 0 {
+                    if !a.tick() {
+                        stop
+                    }
+                    every = a.tick_seconds()
+                    next = datetime.now().millis(ms(every))
+                    skip
+                }
+                k = term.key(convert(left) / 1000.0)
+            } else {
+                k = term.key()
+            }
+        }
+        if k == "resize" {
+            before = nil
+        } else if k == "ctrl+c" && !a.keeps_ctrl_c() {
+            stop
+        } else if k != "" && !a.key(k) {
+            stop
+        }
+        k = ""
+        was: float = every
+        every = a.tick_seconds() // an app may tick only while it works
+        if every > 0.0 && (was <= 0.0 || every < was) {
+            next = datetime.now().millis(ms(every))
+        }
+    }
+    term.normal()
+}
+
+// program runs another program on the terminal, an editor or a shell,
+// and gives its exit code: the app's screen goes away while it runs, and
+// tui.run draws it again after. args are the program and its arguments.
+pub fn program(args: [str]): int {
+    term.normal()
+    return shell.run(args)
+}
+
+// command is program with a command for the system's shell: pipes and
+// wildcards work.
+pub fn command(line: str): int {
+    term.normal()
+    return shell.run(line)
+}
+
+// play runs an app without a terminal, for tests: each key of keys goes
+// to key ("" is a tick), as run does, and view draws on a screen w x h,
+// which comes back as it was last drawn.
+pub fn play(a: app, keys: [str], w: int, h: int): screen {
+    s: screen = screen(w, h)
+    s.theme = a.theme()
+    a.view(s)
+    keys.walk(k) {
+        if k == "resize" {
+            skip
+        }
+        if k == "" {
+            if !a.tick() {
+                stop
+            }
+        } else if k == "ctrl+c" && !a.keeps_ctrl_c() {
+            stop
+        } else if !a.key(k) {
+            stop
+        }
+        s = screen(w, h)
+        s.theme = a.theme()
+        a.view(s)
+    }
+    return s
+}
+
+// colors_here: the colors the terminal shows: none if term.color() says
+// so (NO_COLOR, TERM=dumb), any (TRUECOLOR) where COLORTERM says so or in
+// Windows Terminal, else 256
+fn colors_here(): int {
+    if !term.color() {
+        return 0
+    }
+    c: str = env.get("COLORTERM")
+    if c == "truecolor" || c == "24bit" || env.get("WT_SESSION") != "" {
+        return TRUECOLOR
+    }
+    return 256
+}
+
+fn ms(seconds: float): int {
+    return convert(seconds * 1000.0)
+}
+
+// A rect: a part of the screen, from column x and row y (from 0), w
+// columns wide and h rows high.
+pub obj rect {
+    x: int = 0
+    y: int = 0
+    w: int = 0
+    h: int = 0
+
+    // inset gives the rect n columns and rows smaller on each side
+    fn inset(n: int): rect {
+        return rect { x: self.x + n, y: self.y + n, w: larger(self.w - 2 * n, 0), h: larger(self.h - 2 * n, 0) }
+    }
+
+    // rows cuts the rect into rows of the heights given; a 0 is a share of
+    // what the others leave. What doesn't fit is taken from the last ones.
+    //   parts: [tui.rect] = r.rows([1, 0, 1])   // a line, the rest, a line
+    fn rows(heights: [int]): [rect] {
+        out: [rect] = []
+        y: int = self.y
+        split(self.h, heights).walk(n) {
+            out[] = rect { x: self.x, y: y, w: self.w, h: n }
+            y = y + n
+        }
+        return out
+    }
+
+    // cols cuts the rect into columns of the widths given, as rows does
+    fn cols(widths: [int]): [rect] {
+        out: [rect] = []
+        x: int = self.x
+        split(self.w, widths).walk(n) {
+            out[] = rect { x: x, y: self.y, w: n, h: self.h }
+            x = x + n
+        }
+        return out
+    }
+
+    // center gives a rect of w x h in the middle of this one (smaller if
+    // it doesn't fit)
+    fn center(w: int, h: int): rect {
+        w = larger(smaller(w, self.w), 0)
+        h = larger(smaller(h, self.h), 0)
+        return rect { x: self.x + (self.w - w) / 2, y: self.y + (self.h - h) / 2, w: w, h: h }
+    }
+
+    // meet gives the part that is in both rects (w and h 0 if none)
+    fn meet(o: rect): rect {
+        x: int = larger(self.x, o.x)
+        y: int = larger(self.y, o.y)
+        w: int = larger(smaller(self.x + self.w, o.x + o.w) - x, 0)
+        h: int = larger(smaller(self.y + self.h, o.y + o.h) - y, 0)
+        return rect { x: x, y: y, w: w, h: h }
+    }
+}
+
+// A style: colors and kinds of text. fg and bg are a color's name
+// ("red", "bright red", "gray"), one of 256 ("0" to "255") or any color
+// ("#ff8800"); "" is the terminal's own.
+pub obj style {
+    fg: str = ""
+    bg: str = ""
+    bold: bool = false
+    dim: bool = false
+    italic: bool = false
+    underline: bool = false
+    reverse: bool = false
+
+    // code gives the style's SGR parameters ("1;31"), for a terminal of
+    // that many colors: TRUECOLOR, 256, or 0 (none: only bold and the rest)
+    fn code(colors: int = 16777216): str {
+        parts: [str] = []
+        if self.bold {
+            parts[] = "1"
+        }
+        if self.dim {
+            parts[] = "2"
+        }
+        if self.italic {
+            parts[] = "3"
+        }
+        if self.underline {
+            parts[] = "4"
+        }
+        if self.reverse {
+            parts[] = "7"
+        }
+        if colors > 0 && self.fg != "" {
+            parts[] = color_code(self.fg, 30, colors)
+        }
+        if colors > 0 && self.bg != "" {
+            parts[] = color_code(self.bg, 40, colors)
+        }
+        return parts.join(";")
+    }
+}
+
+// A theme: the styles widgets draw with, by what they are for. An app
+// gives its own with fn theme(): tui.theme.
+pub obj theme {
+    normal: style = style {}
+    title: style = style { bold: true }
+    dim: style = style { dim: true }
+    border: style = style {}
+    selected: style = style { reverse: true }  // the chosen item of a list
+    accent: style = style { fg: "cyan", bold: true }
+    alert: style = style { fg: "red", bold: true }
+    cursor: style = style { reverse: true }    // where typing goes
+}
+
+// color_code: the SGR parameters of a color, for the text (base 30) or
+// the background (40)
+fn color_code(name: str, base: int, colors: int): str {
+    names: [str] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+    k: int = names.index(name)
+    if k >= 0 {
+        return "${base + k}"
+    }
+    if name == "gray" || name == "grey" {
+        return "${base + 60}"
+    }
+    if name.starts("bright ") {
+        k = names.index(name.part(7, len(name)))
+        if k >= 0 {
+            return "${base + 60 + k}"
+        }
+    }
+    if name.starts("#") && len(name) == 7 {
+        err: error = nil
+        rgb: [byte] = []
+        try err {
+            rgb = name.part(1, 7).unhex()
+        }
+        if err == nil {
+            r: int = convert(rgb[0])
+            g: int = convert(rgb[1])
+            b: int = convert(rgb[2])
+            if colors >= TRUECOLOR {
+                return "${base + 8};2;${r};${g};${b}"
+            }
+            return "${base + 8};5;${nearest256(r, g, b)}"
+        }
+    }
+    if len(name) > 0 && len(name) <= 3 {
+        err: error = nil
+        n: int = -1
+        try err {
+            n = convert(name)
+        }
+        if err == nil && n >= 0 && n <= 255 {
+            return "${base + 8};5;${n}"
+        }
+    }
+    throw error(COLOR, "tui: no color \"${name}\" (a name as \"red\" or \"bright red\", \"0\" to \"255\", or \"#rrggbb\")")
+}
+
+// nearest256: the nearest of the 256 colors to red, green and blue, as
+// xterm has them: 216 in a cube of 6 levels, 24 grays
+fn nearest256(r: int, g: int, b: int): int {
+    if r == g && g == b {
+        if r < 8 {
+            return 16
+        }
+        if r > 248 {
+            return 231
+        }
+        return 232 + ((r - 8) * 24 + 123) / 247
+    }
+    return 16 + 36 * level6(r) + 6 * level6(g) + level6(b)
+}
+
+fn level6(v: int): int {
+    if v < 48 {
+        return 0
+    }
+    if v < 115 {
+        return 1
+    }
+    return (v - 35) / 40
+}
+
+// A screen: w columns, h rows of cells, each a character and a style.
+// A wide character takes two cells; the second holds "".
+pub obj screen {
+    w: int = 0
+    h: int = 0
+    colors: int = 16777216 // how many colors to use: TRUECOLOR, 256 or 0
+    theme: theme = theme {} // the styles widgets draw with
+    chars: [str] = []
+    styles: [str] = [] // each cell's SGR parameters, "" for none
+
+    fn init(w: int, h: int) {
+        self.w = larger(w, 0)
+        self.h = larger(h, 0)
+        n: int = self.w * self.h
+        (1..n).walk(i) {
+            self.chars[] = " "
+            self.styles[] = ""
+        }
+    }
+
+    // area gives the whole screen
+    fn area(): rect {
+        return rect { w: self.w, h: self.h }
+    }
+
+    // text writes text into r, a line of it on each row, from r's top
+    // left; what doesn't fit is cut off
+    fn text(r: rect, text: str, st: ?style = nil) {
+        code: str = ""
+        if st != nil {
+            code = st.code(self.colors)
+        }
+        c: rect = r.meet(self.area())
+        lines: [str] = text.split("\n")
+        lines.walk(k, line) {
+            row: int = r.y + k
+            if row >= c.y + c.h {
+                stop
+            }
+            if row >= c.y {
+                self.line(c, r.x, row, line, code)
+            }
+        }
+    }
+
+    // at writes text at column x of row y, up to the screen's edge
+    fn at(x: int, y: int, text: str, st: ?style = nil) {
+        self.text(rect { x: x, y: y, w: self.w - x, h: 1 }, text, st)
+    }
+
+    // fill fills r with a character
+    fn fill(r: rect, ch: str = " ", st: ?style = nil) {
+        if ch == "" {
+            ch = " "
+        }
+        cw: int = larger(ch.width(), 1)
+        row: str = "".rpad(r.w / cw, ch)
+        lines: [str] = []
+        (1..r.h).walk(i) {
+            lines[] = row
+        }
+        self.text(r, lines.join("\n"), st)
+    }
+
+    // box draws a border around r, with a title in its top line, and
+    // gives what is inside it
+    fn box(r: rect, title: str = "", st: ?style = nil): rect {
+        if r.w < 2 || r.h < 2 {
+            return rect { x: r.x, y: r.y }
+        }
+        self.at(r.x, r.y, "┌${"".rpad(r.w - 2, "─")}┐", st)
+        (1..r.h - 2).walk(k) {
+            self.at(r.x, r.y + k, "│", st)
+            self.at(r.x + r.w - 1, r.y + k, "│", st)
+        }
+        self.at(r.x, r.y + r.h - 1, "└${"".rpad(r.w - 2, "─")}┘", st)
+        if title != "" && r.w > 4 {
+            self.text(rect { x: r.x + 1, y: r.y, w: r.w - 2, h: 1 }, " ${title} ", st)
+        }
+        return r.inset(1)
+    }
+
+    // lines gives the screen as text, a str a row, without the spaces at
+    // the end of a row
+    fn lines(): [str] {
+        out: [str] = []
+        (0..self.h - 1).walk(y) {
+            start: int = y * self.w
+            end: int = start + self.w
+            while end > start && self.chars[end - 1] == " " {
+                end = end - 1
+            }
+            out[] = self.chars.part(start, end).join("")
+        }
+        return out
+    }
+
+    // codes gives the escape codes that turn the screen before (a screen
+    // shown before, or nil: whatever is on the terminal) into this one:
+    // only the cells that changed, unless before is nil or of another size
+    fn codes(before: ?screen): str {
+        out: [str] = []
+        all: bool = true
+        old: screen = screen(0, 0)
+        if before != nil && before.w == self.w && before.h == self.h {
+            all = false
+            old = before
+        }
+        if all {
+            out[] = "\e[0m\e[H\e[2J"
+        }
+        cur: str = ""  // the style the terminal writes in
+        cx: int = -1   // where the cursor is (-1: not known)
+        cy: int = -1
+        i: int = 0
+        (0..self.h - 1).walk(y) {
+            (0..self.w - 1).walk(x) {
+                ch: str = self.chars[i]
+                code: str = self.styles[i]
+                i = i + 1
+                if ch == "" {
+                    skip // the right half of a wide character
+                }
+                if !all && ch == old.chars[i - 1] && code == old.styles[i - 1] {
+                    skip
+                }
+                if all && ch == " " && code == "" {
+                    skip // cleared already
+                }
+                if y != cy || x != cx {
+                    out[] = "\e[${y + 1};${x + 1}H"
+                }
+                if code != cur {
+                    if code == "" {
+                        out[] = "\e[0m"
+                    } else {
+                        out[] = "\e[0;${code}m"
+                    }
+                    cur = code
+                }
+                out[] = ch
+                cy = y
+                cx = x + larger(ch.width(), 1)
+            }
+        }
+        if cur != "" {
+            out[] = "\e[0m"
+        }
+        return out.join("")
+    }
+
+    // bar draws a progress bar in the first line of r, part (0.0 to 1.0)
+    // of it full, to an eighth of a column, and a label after it
+    fn bar(r: rect, part: float, label: str = "") {
+        part = fmax(fmin(part, 1.0), 0.0)
+        w: int = r.w
+        if label != "" {
+            w = larger(r.w - label.width() - 1, 0)
+            self.text(rect { x: r.x + w + 1, y: r.y, w: r.w - w - 1, h: smaller(r.h, 1) }, label, self.theme.normal)
+        }
+        eighths: int = convert(part * convert(w * 8))
+        full: int = eighths / 8
+        cells: [str] = []
+        (1..full).walk(k) {
+            cells[] = "█"
+        }
+        if full < w && eighths % 8 > 0 {
+            cells[] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"][eighths % 8 - 1]
+        }
+        line: rect = rect { x: r.x, y: r.y, w: w, h: smaller(r.h, 1) }
+        self.fill(line, "░", self.theme.dim)
+        self.text(line, cells.join(""), self.theme.accent)
+    }
+
+    // line writes one line of text on row, from column x, within c
+    fn line(c: rect, x: int, row: int, text: str, code: str) {
+        col: int = x
+        last: int = -1 // the cell written last, for the marks after it
+        right: int = c.x + c.w
+        text.chars().walk(ch) {
+            cw: int = ch.width()
+            if ch == "\t" {
+                ch = " "
+                cw = 1
+            }
+            if cw == 0 {
+                if last >= 0 && ch.category() != "Cc" {
+                    self.chars[last] = "${self.chars[last]}${ch}" // an accent, on the character before
+                }
+                skip
+            }
+            if col + cw > right {
+                stop
+            }
+            if col >= c.x {
+                self.put(col, row, ch, cw, code)
+                last = row * self.w + col
+            } else {
+                last = -1
+            }
+            col = col + cw
+        }
+    }
+
+    // svg gives the screen as a picture, as a dark terminal shows it: an
+    // SVG for a README or a web page. With a title, it is in a window
+    // with the title above. Box lines and blocks are drawn, not written,
+    // so they meet in any font.
+    fn svg(title: str = ""): str {
+        pad: int = 14
+        top: int = pad
+        if title != "" {
+            top = 34 + 8
+        }
+        width: int = pad * 2 + self.w * SVG_W
+        height: int = top + pad + self.h * SVG_H
+        out: [str] = []
+        out[] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"${height}\" viewBox=\"0 0 ${width} ${height}\">"
+        out[] = "<rect width=\"${width}\" height=\"${height}\" rx=\"10\" fill=\"${SVG_BG}\"/>"
+        if title != "" {
+            out[] = "<path d=\"M0 10a10 10 0 0 1 10-10h${width - 20}a10 10 0 0 1 10 10v24h-${width}z\" fill=\"#2c313a\"/>"
+            out[] = "<circle cx=\"20\" cy=\"17\" r=\"6\" fill=\"#ff5f57\"/><circle cx=\"40\" cy=\"17\" r=\"6\" fill=\"#febc2e\"/><circle cx=\"60\" cy=\"17\" r=\"6\" fill=\"#28c840\"/>"
+            out[] = "<text x=\"${width / 2}\" y=\"22\" text-anchor=\"middle\" font-family=\"${SVG_SANS}\" font-size=\"13\" fill=\"#9da5b4\">${xml(title)}</text>"
+        }
+        out[] = "<g font-family=\"${SVG_MONO}\" font-size=\"15\">"
+        backs: [str] = []
+        shapes: [str] = []
+        words: [str] = []
+        (0..self.h - 1).walk(y) {
+            py: int = top + y * SVG_H
+            // the backgrounds: a rectangle for each run of cells of one
+            bx: int = 0
+            while bx < self.w {
+                bg: str = looks(self.styles[y * self.w + bx]).bg
+                n: int = 1
+                while bx + n < self.w && looks(self.styles[y * self.w + bx + n]).bg == bg {
+                    n = n + 1
+                }
+                if bg != SVG_BG {
+                    backs[] = "<rect x=\"${pad + bx * SVG_W}\" y=\"${py}\" width=\"${n * SVG_W}\" height=\"${SVG_H}\" fill=\"${bg}\"/>"
+                }
+                bx = bx + n
+            }
+            x: int = 0
+            while x < self.w {
+                i: int = y * self.w + x
+                lk: look = looks(self.styles[i])
+                ch: str = self.chars[i]
+                cw: int = 1
+                if x + 1 < self.w && self.chars[i + 1] == "" {
+                    cw = 2
+                }
+                px: int = pad + x * SVG_W
+                shape: str = drawn(ch, px, py)
+                if shape != "" {
+                    shapes[] = "<g fill=\"${lk.fg}\" stroke=\"${lk.fg}\"${lk.extra()}>${shape}</g>"
+                    x = x + 1
+                    skip
+                }
+                if ch == " " || ch == "" {
+                    x = x + 1
+                    skip
+                }
+                // a run of letters of one look, to the next space or shape
+                letters: [str] = [ch]
+                n: int = cw
+                if cw == 1 {
+                    while x + n < self.w && self.styles[i + n] == self.styles[i] && self.chars[i + n] != " " && self.chars[i + n] != "" && drawn(self.chars[i + n], 0, 0) == "" && (x + n + 1 >= self.w || self.chars[i + n + 1] != "") {
+                        letters[] = self.chars[i + n]
+                        n = n + 1
+                    }
+                }
+                fit: str = ""
+                if cw == 1 {
+                    fit = " textLength=\"${n * SVG_W}\" lengthAdjust=\"spacingAndGlyphs\""
+                }
+                words[] = "<text x=\"${px}\" y=\"${py + 14}\" fill=\"${lk.fg}\"${fit}${lk.extra()}${lk.font()}>${xml(letters.join(""))}</text>"
+                x = x + n
+            }
+        }
+        backs.walk(b) {
+            out[] = b
+        }
+        shapes.walk(b) {
+            out[] = b
+        }
+        words.walk(b) {
+            out[] = b
+        }
+        out[] = "</g></svg>"
+        return "${out.join("\n")}\n"
+    }
+
+    // put writes a character of width cw (1 or 2) at x, y, mending a
+    // wide character it cuts in two
+    fn put(x: int, y: int, ch: str, cw: int, code: str) {
+        i: int = y * self.w + x
+        if x > 0 && self.chars[i] == "" {
+            self.chars[i - 1] = " " // the left half of a wide one
+        }
+        next: int = i + cw
+        if next < (y + 1) * self.w && self.chars[next] == "" {
+            self.chars[next] = " " // the right half of a wide one
+        }
+        self.chars[i] = ch
+        self.styles[i] = code
+        if cw == 2 {
+            self.chars[i + 1] = ""
+            self.styles[i + 1] = code
+        }
+    }
+}
+
+fn larger(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn smaller(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// split: sizes for the parts of a length, as rect.rows says
+fn split(total: int, sizes: [int]): [int] {
+    fixed: int = 0
+    shares: int = 0
+    sizes.walk(n) {
+        if n > 0 {
+            fixed = fixed + n
+        } else {
+            shares = shares + 1
+        }
+    }
+    rest: int = larger(total - fixed, 0)
+    out: [int] = []
+    left: int = larger(total, 0)
+    k: int = 0
+    sizes.walk(n) {
+        size: int = n
+        if n <= 0 {
+            size = rest / shares
+            if k < rest % shares {
+                size = size + 1
+            }
+            k = k + 1
+        }
+        size = smaller(size, left)
+        out[] = size
+        left = left - size
+    }
+    return out
+}
+
+// A list to choose from: up and down move the choice, the list scrolls
+// to keep it in sight. The items are the app's; the list keeps where it is.
+//   self.pick.draw(s, r, self.names)        // in view
+//   self.pick.key(k, len(self.names))       // in key: true if it used k
+//   self.names[self.pick.at]                // the chosen one
+pub obj list {
+    at: int = 0   // the chosen item
+    top: int = 0  // the first item in sight
+    page: int = 1 // how many were in sight, last drawn
+
+    // draw draws the items in r, the chosen one as s.theme.selected
+    fn draw(s: screen, r: rect, items: [str]) {
+        self.page = larger(r.h, 1)
+        self.fit(len(items))
+        (0..r.h - 1).walk(k) {
+            i: int = self.top + k
+            if i >= len(items) {
+                stop
+            }
+            line: rect = rect { x: r.x, y: r.y + k, w: r.w, h: 1 }
+            if i == self.at {
+                s.fill(line, " ", s.theme.selected)
+                s.text(line, " ${items[i]}", s.theme.selected)
+            } else {
+                s.text(line, " ${items[i]}", s.theme.normal)
+            }
+        }
+    }
+
+    // key moves the choice among n items: up, down, pageup, pagedown,
+    // home, end; false for any other key
+    fn key(k: str, n: int): bool {
+        if k == "up" {
+            self.at = self.at - 1
+        } else if k == "down" {
+            self.at = self.at + 1
+        } else if k == "pageup" {
+            self.at = self.at - self.page
+        } else if k == "pagedown" {
+            self.at = self.at + self.page
+        } else if k == "home" {
+            self.at = 0
+        } else if k == "end" {
+            self.at = n - 1
+        } else {
+            return false
+        }
+        self.fit(n)
+        return true
+    }
+
+    // fit keeps the choice among n items, and in sight
+    fn fit(n: int) {
+        self.at = larger(smaller(self.at, n - 1), 0)
+        if self.at < self.top {
+            self.top = self.at
+        }
+        if self.at >= self.top + self.page {
+            self.top = self.at - self.page + 1
+        }
+        self.top = larger(smaller(self.top, n - self.page), 0)
+    }
+}
+
+// An input: a line to type in, with a cursor that left, right, home and
+// end move; backspace and delete, ctrl+u (all before the cursor), ctrl+k
+// (all after it) and ctrl+w (the word before it) take text away.
+//   self.name.draw(s, r, "Name: ")          // in view
+//   done: str = self.name.key(k)            // in key: "enter", "escape" or ""
+//   self.name.value                         // what was typed
+pub obj input {
+    value: str = ""
+    cursor: int = 0 // where typing goes, in characters
+    from: int = 0   // the first character in sight
+    secret: bool = false // a password: shown as •, one for each character
+
+    // set gives it a value, the cursor at its end
+    fn set(value: str) {
+        self.value = value
+        self.cursor = len(value)
+        self.from = 0
+    }
+
+    // clear empties it
+    fn clear() {
+        self.set("")
+    }
+
+    // key handles a key: "enter" and "escape" come back (the app decides
+    // what they mean), "" for all others
+    fn key(k: str): str {
+        if k == "enter" || k == "escape" {
+            return k
+        }
+        chars: [str] = self.value.chars()
+        c: int = larger(smaller(self.cursor, len(chars)), 0)
+        if len(k) == 1 && k.width() > 0 {
+            chars = inserted(chars, c, k)
+            c = c + 1
+        } else if k == "left" || k == "ctrl+b" {
+            c = larger(c - 1, 0)
+        } else if k == "right" || k == "ctrl+f" {
+            c = smaller(c + 1, len(chars))
+        } else if k == "home" || k == "ctrl+a" {
+            c = 0
+        } else if k == "end" || k == "ctrl+e" {
+            c = len(chars)
+        } else if k == "backspace" || k == "ctrl+h" {
+            if c > 0 {
+                remove(chars, c - 1)
+                c = c - 1
+            }
+        } else if k == "delete" || k == "ctrl+d" {
+            if c < len(chars) {
+                remove(chars, c)
+            }
+        } else if k == "ctrl+u" {
+            chars = chars.part(c, len(chars))
+            c = 0
+        } else if k == "ctrl+k" {
+            chars = chars.part(0, c)
+        } else if k == "ctrl+w" {
+            start: int = c
+            while start > 0 && chars[start - 1] == " " {
+                start = start - 1
+            }
+            while start > 0 && chars[start - 1] != " " {
+                start = start - 1
+            }
+            rest: [str] = chars.part(c, len(chars))
+            chars = chars.part(0, start)
+            rest.walk(x) {
+                chars[] = x
+            }
+            c = start
+        }
+        self.value = chars.join("")
+        self.cursor = c
+        return ""
+    }
+
+    // draw draws a label, then the value, in the first line of r, scrolled
+    // to keep the cursor in sight, the cursor as s.theme.cursor
+    fn draw(s: screen, r: rect, label: str = "") {
+        line: rect = rect { x: r.x, y: r.y, w: r.w, h: smaller(r.h, 1) }
+        s.text(line, label, s.theme.title)
+        x: int = r.x + label.width()
+        room: int = r.x + r.w - x
+        if room <= 0 || line.h == 0 {
+            return
+        }
+        chars: [str] = self.value.chars()
+        c: int = larger(smaller(self.cursor, len(chars)), 0)
+        self.from = larger(smaller(self.from, c), 0)
+        shown: [str] = chars
+        if self.secret {
+            shown = chars.map(fn(x) => "•")
+        }
+        while self.from < c && cols_of(shown, self.from, c) + 1 > room {
+            self.from = self.from + 1
+        }
+        i: int = self.from
+        while i <= len(chars) {
+            ch: str = " "
+            if i < len(chars) {
+                ch = chars[i]
+                if self.secret {
+                    ch = "•"
+                }
+            }
+            cw: int = larger(ch.width(), 1)
+            if x + cw > r.x + r.w {
+                stop
+            }
+            if i == c {
+                s.at(x, r.y, ch, s.theme.cursor)
+            } else {
+                s.at(x, r.y, ch, s.theme.normal)
+            }
+            x = x + cw
+            i = i + 1
+        }
+    }
+}
+
+// cols_of: the columns of chars from..to (to not included)
+fn cols_of(chars: [str], from: int, to: int): int {
+    n: int = 0
+    (from..to - 1).walk(i) {
+        n = n + chars[i].width()
+    }
+    return n
+}
+
+// inserted: the list with x put at i
+fn inserted(l: [str], i: int, x: str): [str] {
+    out: [str] = l.part(0, i)
+    out[] = x
+    l.part(i, len(l)).walk(y) {
+        out[] = y
+    }
+    return out
+}
+
+// wrap cuts text into lines of at most width columns, between words
+// where it can (a word longer than a line is cut where it must be); a
+// "\n" always starts a new line
+pub fn wrap(text: str, width: int): [str] {
+    out: [str] = []
+    width = larger(width, 1)
+    text.split("\n").walk(para) {
+        line: [str] = []
+        used: int = 0
+        para.split(" ").walk(k, word) {
+            ww: int = word.width()
+            gap: int = 0
+            if k > 0 {
+                gap = 1
+            }
+            if used + gap + ww <= width {
+                if k > 0 {
+                    line[] = " "
+                }
+                line[] = word
+                used = used + gap + ww
+                skip
+            }
+            if used > 0 || k > 0 {
+                out[] = line.join("")
+                line = []
+                used = 0
+            }
+            word.chars().walk(ch) { // a word longer than a line
+                cw: int = ch.width()
+                if used + cw > width && used > 0 {
+                    out[] = line.join("")
+                    line = []
+                    used = 0
+                }
+                line[] = ch
+                used = used + cw
+            }
+        }
+        out[] = line.join("")
+    }
+    return out
+}
+
+// A view: text to read, longer than its place: up, down, pageup,
+// pagedown, home and end scroll it. Lines are wrapped to the width (unless
+// wrap is false: then they are cut).
+pub obj view {
+    top: int = 0      // the first line in sight
+    wrap: bool = true
+    page: int = 1     // how many lines were in sight, last drawn
+    lines: int = 0    // how many lines the text had, last drawn
+
+    // draw draws text in r, from the line at top; with more lines than
+    // fit, the last column shows where in the text it is
+    fn draw(s: screen, r: rect, text: str, st: ?style = nil) {
+        width: int = r.w
+        all: [str] = text.split("\n")
+        if self.wrap {
+            all = wrap(text, width)
+            if len(all) > r.h && width > 1 {
+                width = width - 1 // room for the bar
+                all = wrap(text, width)
+            }
+        } else if len(all) > r.h && width > 1 {
+            width = width - 1
+        }
+        self.page = larger(r.h, 1)
+        self.lines = len(all)
+        self.fit()
+        shown: [str] = all.part(self.top, smaller(self.top + r.h, len(all)))
+        s.text(rect { x: r.x, y: r.y, w: width, h: r.h }, shown.join("\n"), st ?? s.theme.normal)
+        if len(all) > r.h && r.h > 0 {
+            // the bar: where the lines in sight are among all of them
+            size: int = larger(r.h * r.h / len(all), 1)
+            at: int = (r.h - size) * self.top / larger(len(all) - r.h, 1)
+            (0..r.h - 1).walk(k) {
+                if k >= at && k < at + size {
+                    s.at(r.x + r.w - 1, r.y + k, "█", s.theme.dim)
+                } else {
+                    s.at(r.x + r.w - 1, r.y + k, "│", s.theme.dim)
+                }
+            }
+        }
+    }
+
+    // key scrolls: up, down, pageup, pagedown, home, end; false for any
+    // other key
+    fn key(k: str): bool {
+        if k == "up" {
+            self.top = self.top - 1
+        } else if k == "down" {
+            self.top = self.top + 1
+        } else if k == "pageup" {
+            self.top = self.top - self.page
+        } else if k == "pagedown" {
+            self.top = self.top + self.page
+        } else if k == "home" {
+            self.top = 0
+        } else if k == "end" {
+            self.top = self.lines
+        } else {
+            return false
+        }
+        self.fit()
+        return true
+    }
+
+    fn fit() {
+        self.top = larger(smaller(self.top, self.lines - self.page), 0)
+    }
+}
+
+// A table: rows of cells under a header, one row chosen, as in a list.
+// Columns are as wide as their widest cell, the last ones cut if they
+// don't all fit.
+//   self.people.draw(s, r, ["Name", "Age"], rows)
+//   self.people.key(k, len(rows))
+pub obj table {
+    at: int = 0
+    top: int = 0
+    page: int = 1
+    choose: bool = true // false: no row is chosen, it only shows them
+
+    fn draw(s: screen, r: rect, header: [str], rows: [[str]]) {
+        widths: [int] = []
+        header.walk(h) {
+            widths[] = h.width()
+        }
+        rows.walk(row) {
+            row.walk(k, cell) {
+                if k < len(widths) {
+                    widths[k] = larger(widths[k], cell.width())
+                }
+            }
+        }
+        self.cells(s, rect { x: r.x, y: r.y, w: r.w, h: smaller(r.h, 1) }, header, widths, s.theme.title)
+        self.page = larger(r.h - 1, 1)
+        self.fit(len(rows))
+        (0..r.h - 2).walk(k) {
+            i: int = self.top + k
+            if i >= len(rows) {
+                stop
+            }
+            line: rect = rect { x: r.x, y: r.y + 1 + k, w: r.w, h: 1 }
+            st: style = s.theme.normal
+            if i == self.at && self.choose {
+                st = s.theme.selected
+                s.fill(line, " ", st)
+            }
+            self.cells(s, line, rows[i], widths, st)
+        }
+    }
+
+    fn cells(s: screen, line: rect, cells: [str], widths: [int], st: style) {
+        x: int = line.x + 1
+        widths.walk(k, w) {
+            if k < len(cells) {
+                s.text(rect { x: x, y: line.y, w: smaller(w, line.x + line.w - x), h: 1 }, cells[k], st)
+            }
+            x = x + w + 2
+        }
+    }
+
+    // key moves the chosen row among n, as list.key does
+    fn key(k: str, n: int): bool {
+        l: list = list { at: self.at, top: self.top, page: self.page }
+        used: bool = l.key(k, n)
+        self.at = l.at
+        self.top = l.top
+        return used
+    }
+
+    fn fit(n: int) {
+        l: list = list { at: self.at, top: self.top, page: self.page }
+        l.fit(n)
+        self.at = l.at
+        self.top = l.top
+    }
+}
+
+// Tabs: names in a row, one chosen; left and right, tab and shift+tab
+// choose another.
+pub obj tabs {
+    at: int = 0
+
+    fn draw(s: screen, r: rect, names: [str]) {
+        self.at = larger(smaller(self.at, len(names) - 1), 0)
+        x: int = r.x
+        names.walk(k, name) {
+            st: style = s.theme.dim
+            if k == self.at {
+                st = s.theme.selected
+            }
+            s.text(rect { x: x, y: r.y, w: r.x + r.w - x, h: smaller(r.h, 1) }, " ${name} ", st)
+            x = x + name.width() + 3
+        }
+    }
+
+    // key chooses another among n; false for other keys
+    fn key(k: str, n: int): bool {
+        if n <= 0 {
+            return false
+        }
+        if k == "right" || k == "tab" {
+            self.at = (self.at + 1) % n
+        } else if k == "left" || k == "shift+tab" {
+            self.at = (self.at + n - 1) % n
+        } else {
+            return false
+        }
+        return true
+    }
+}
+
+// A confirm: a question in a box in the middle of the screen, with yes
+// and no. left, right and tab choose; y and n answer at once; enter
+// answers what is chosen; escape is no.
+//   done: str = self.sure.key(k)            // "yes", "no" or ""
+pub obj confirm {
+    yes: bool = true // which one is chosen
+
+    fn draw(s: screen, question: str) {
+        lines: [str] = wrap(question, larger(smaller(s.w - 6, 50), 1))
+        w: int = 12
+        lines.walk(l) {
+            w = larger(w, l.width())
+        }
+        r: rect = s.area().center(w + 4, len(lines) + 4)
+        s.fill(r, " ", s.theme.normal)
+        frame: rect = s.box(r, "", s.theme.accent)
+        s.text(rect { x: r.x + 2, y: r.y + 1, w: r.w - 4, h: len(lines) }, lines.join("\n"), s.theme.normal)
+        yes: style = s.theme.normal
+        no: style = s.theme.selected
+        if self.yes {
+            yes = s.theme.selected
+            no = s.theme.normal
+        }
+        bx: int = r.x + (r.w - 10) / 2 // " Yes " and " No ", a column between
+        s.at(bx, r.y + r.h - 2, " Yes ", yes)
+        s.at(bx + 6, r.y + r.h - 2, " No ", no)
+    }
+
+    fn key(k: str): str {
+        if k == "left" || k == "right" || k == "tab" || k == "shift+tab" {
+            self.yes = !self.yes
+        } else if k == "y" {
+            return "yes"
+        } else if k == "n" || k == "escape" {
+            return "no"
+        } else if k == "enter" {
+            if self.yes {
+                return "yes"
+            }
+            return "no"
+        }
+        return ""
+    }
+}
+
+// A choice: a question in the middle of the screen, over what is behind
+// it, with buttons under it. The arrows and tab choose one, enter takes
+// it, and so does a button's first letter.
+pub obj choice {
+    at: int = 0 // the button chosen
+
+    fn draw(s: screen, question: str, buttons: [str]) {
+        row: int = 0
+        buttons.walk(b) {
+            row = row + b.width() + 3
+        }
+        widest: int = 50 // a long word (a key, a path) isn't cut if the screen has room for it
+        question.split("\n").walk(l) {
+            l.split(" ").walk(word) {
+                widest = larger(widest, word.width())
+            }
+        }
+        lines: [str] = wrap(question, larger(smaller(s.w - 6, larger(widest, row)), 1))
+        w: int = row
+        lines.walk(l) {
+            w = larger(w, l.width())
+        }
+        r: rect = s.area().center(w + 4, len(lines) + 4)
+        s.fill(r, " ", s.theme.normal)
+        s.box(r, "", s.theme.accent)
+        s.text(rect { x: r.x + 2, y: r.y + 1, w: r.w - 4, h: len(lines) }, lines.join("\n"), s.theme.normal)
+        x: int = r.x + (r.w - row + 1) / 2
+        buttons.walk(k, b) {
+            st: style = s.theme.normal
+            if k == self.at {
+                st = s.theme.selected
+            }
+            s.at(x, r.y + r.h - 2, " ${b} ", st)
+            x = x + b.width() + 3
+        }
+    }
+
+    // key gives the button taken, "escape", or "" while none is
+    fn key(k: str, buttons: [str]): str {
+        n: int = len(buttons)
+        if n == 0 {
+            return "escape"
+        }
+        if k == "right" || k == "tab" {
+            self.at = (self.at + 1) % n
+        } else if k == "left" || k == "shift+tab" {
+            self.at = (self.at + n - 1) % n
+        } else if k == "enter" {
+            return buttons[smaller(self.at, n - 1)]
+        } else if k == "escape" {
+            return "escape"
+        } else if len(k.chars()) == 1 {
+            found: str = ""
+            buttons.walk(b) {
+                if found == "" && b.lower().starts(k.lower()) {
+                    found = b
+                }
+            }
+            return found
+        }
+        return ""
+    }
+}
+
+// An ask: a question in the middle of the screen with a line to type the
+// answer in. Its line is an input: ask.line.set(text) puts a text there
+// to change.
+pub obj ask {
+    line: input = input {}
+
+    fn draw(s: screen, question: str) {
+        w: int = smaller(larger(question.width(), 40), larger(s.w - 6, 10))
+        lines: [str] = wrap(question, w)
+        r: rect = s.area().center(w + 4, len(lines) + 4)
+        s.fill(r, " ", s.theme.normal)
+        s.box(r, "", s.theme.accent)
+        s.text(rect { x: r.x + 2, y: r.y + 1, w: w, h: len(lines) }, lines.join("\n"), s.theme.normal)
+        self.line.draw(s, rect { x: r.x + 2, y: r.y + r.h - 2, w: w, h: 1 }, "")
+    }
+
+    // key gives "enter" (the answer is in ask.line.value), "escape", or ""
+    fn key(k: str): str {
+        return self.line.key(k)
+    }
+}
+
+// An editor: text of many lines to change, as in a text editor. It keeps
+// the cursor in sight, scrolling both ways; tabs go to the next column of
+// 4, and wide letters (中, 😀) take two columns.
+//
+//   arrows, home, end, pageup, pagedown, ctrl+home, ctrl+end   move
+//   ctrl+left, ctrl+right                                      a word
+//   shift and any of those                                     select
+//   ctrl+a                                                     select all
+//   typing, enter, backspace, delete                           change (what is selected goes)
+//   tab, shift+tab        indent, unindent (the selected lines, with more than one)
+//   ctrl+c, ctrl+x, ctrl+v  copy, cut, paste (nothing selected: the line)
+//   ctrl+k  cut the line (again: the next one too)   ctrl+u  paste
+//   ctrl+z  undo
+//
+// set(text) gives it a text, text() gives it back with the same line
+// endings (\r\n stays \r\n, and a last line break stays, or stays away).
+// ctrl+c is a key the app must keep from tui.run (keeps_ctrl_c) for the
+// editor to copy with it.
+pub obj editor {
+    lines: [str] = []      // the text, a line each (set() gives at least one)
+    row: int = 0           // the cursor's line, from 0
+    col: int = 0           // its place in the line, in letters, from 0
+    top: int = 0           // the first line in sight
+    left: int = 0          // the first column in sight
+    changed: bool = false  // changed since set() or saved()
+    numbers: bool = false  // line numbers on the left
+    tab: str = "    "      // what tab puts in: a tab if the text has lines that start with one
+    want: int = -1         // the column up and down keep to
+    height: int = 1
+    mark_row: int = -1     // where the selection starts (-1: none); it ends at the cursor
+    mark_col: int = 0
+    clip: [str] = []       // what was copied or cut, a line each
+    whole: bool = false    // the clip is whole lines (ctrl+k, or a line copied): pasted above the cursor's line
+    cutting: bool = false  // the last key was ctrl+k
+    undos: [edit_state] = []
+    typing: bool = false   // the last change was typing: the next one is in the same undo
+    crlf: bool = false
+    ending: bool = true    // the text ends with a line break
+
+    fn set(text: str) {
+        self.crlf = text.contains("\r\n")
+        self.ending = text == "" || text.ends("\n")
+        self.lines = []
+        text.split("\n").walk(l) {
+            if l.ends("\r") {
+                l = l.part(0, len(l) - 1)
+            }
+            self.lines[] = l
+        }
+        if self.ending && len(self.lines) > 1 {
+            self.lines = self.lines.part(0, len(self.lines) - 1)
+        }
+        if len(self.lines) == 0 {
+            self.lines = [""]
+        }
+        self.tab = "    "
+        self.lines.walk(l) {
+            if l.starts("\t") {
+                self.tab = "\t"
+            }
+        }
+        self.row = 0
+        self.col = 0
+        self.top = 0
+        self.left = 0
+        self.want = -1
+        self.mark_row = -1
+        self.undos = []
+        self.changed = false
+    }
+
+    fn text(): str {
+        nl: str = "\n"
+        if self.crlf {
+            nl = "\r\n"
+        }
+        out: str = self.lines.join(nl)
+        if self.ending {
+            out = "${out}${nl}"
+        }
+        return out
+    }
+
+    // saved: the text was saved; changed is false until the next change
+    fn saved() {
+        self.changed = false
+    }
+
+    // selecting: whether some text is selected
+    fn selecting(): bool {
+        return self.mark_row >= 0 && (self.mark_row != self.row || self.mark_col != self.col)
+    }
+
+    // unselect drops the selection; the text stays
+    fn unselect() {
+        self.mark_row = -1
+    }
+
+    // selected gives the selected text, lines joined with \n
+    fn selected(): str {
+        if !self.selecting() {
+            return ""
+        }
+        return self.span().join("\n")
+    }
+
+    // find goes to the next place with what (case doesn't matter), after
+    // the cursor, from the top again at the end, and selects it; false if
+    // there is none
+    fn find(what: str): bool {
+        self.ready()
+        if what == "" {
+            return false
+        }
+        w: str = what.lower()
+        n: int = len(self.lines)
+        k: int = 0
+        while k <= n {
+            r: int = (self.row + k) % n
+            l: str = self.lines[r].lower()
+            from: int = 0
+            if k == 0 {
+                from = self.col
+                if self.selecting() {
+                    from = self.col // past the one found before: the cursor is at its end
+                } else {
+                    from = self.col + 1
+                }
+            }
+            i: int = -1
+            if from <= len(l) {
+                i = l.part(from, len(l)).index(w)
+            }
+            if i >= 0 {
+                self.mark_row = r
+                self.mark_col = from + i
+                self.row = r
+                self.col = from + i + len(w)
+                self.want = -1
+                return true
+            }
+            k = k + 1
+        }
+        return false
+    }
+
+    fn draw(s: screen, r: rect) {
+        if r.w <= 0 || r.h <= 0 {
+            return
+        }
+        self.height = r.h
+        self.ready()
+        s.fill(r, " ", s.theme.normal)
+        gutter: int = 0
+        if self.numbers {
+            gutter = "${len(self.lines)}".width() + 1
+        }
+        w: int = r.w - gutter
+        if w <= 0 {
+            return
+        }
+        self.row = larger(smaller(self.row, len(self.lines) - 1), 0)
+        self.col = larger(smaller(self.col, len(self.lines[self.row])), 0)
+        if self.row < self.top {
+            self.top = self.row
+        }
+        if self.row >= self.top + r.h {
+            self.top = self.row - r.h + 1
+        }
+        cx: int = columns_to(self.lines[self.row], self.col)
+        if cx < self.left {
+            self.left = larger(cx - w / 4, 0)
+        }
+        if cx >= self.left + w {
+            self.left = cx - w + w / 4 + 1
+        }
+        r1: int = 0
+        c1: int = 0
+        r2: int = 0
+        c2: int = 0
+        on: bool = self.selecting()
+        if on {
+            r1, c1, r2, c2 = self.bounds()
+        }
+        y: int = 0
+        while y < r.h && self.top + y < len(self.lines) {
+            n: int = self.top + y
+            l: str = self.lines[n]
+            if self.numbers {
+                s.at(r.x, r.y + y, "${n + 1}".lpad(gutter - 1), s.theme.dim)
+            }
+            s.at(r.x + gutter, r.y + y, in_sight(l, self.left, w), s.theme.normal)
+            if on && n >= r1 && n <= r2 {
+                from: int = 0
+                to: int = len(l)
+                if n == r1 {
+                    from = c1
+                }
+                if n == r2 {
+                    to = c2
+                }
+                x: int = 0
+                part: str = ""
+                x, part = piece(l, from, to, self.left, w)
+                if n < r2 && columns_to(l, len(l)) - self.left < w && columns_to(l, len(l)) >= self.left {
+                    part = "${part} " // the line break is selected too
+                    if x < 0 {
+                        x = columns_to(l, len(l)) - self.left
+                    }
+                }
+                if part != "" && x >= 0 {
+                    s.at(r.x + gutter + x, r.y + y, part, s.theme.selected)
+                }
+            }
+            y = y + 1
+        }
+        l: str = self.lines[self.row]
+        under: str = " "
+        if self.col < len(l) {
+            under = l.part(self.col, self.col + 1)
+            if under == "\t" || under.width() == 0 {
+                under = " "
+            }
+        }
+        s.at(r.x + gutter + cx - self.left, r.y + self.row - self.top, under, s.theme.cursor)
+    }
+
+    // ready makes sure there is a line, for an editor never set
+    fn ready() {
+        if len(self.lines) == 0 {
+            self.lines = [""]
+        }
+    }
+
+    // key changes the text or moves; true if it used the key
+    fn key(k: str): bool {
+        self.ready()
+        was_cutting: bool = self.cutting
+        self.cutting = false
+        typed: bool = len(k) == 1 && k.width() > 0
+        if !typed {
+            self.typing = false
+        }
+        if k.contains("shift+") && k != "shift+tab" {
+            plain: str = k.replace("shift+", "")
+            if !moves(plain) {
+                return false
+            }
+            if self.mark_row < 0 {
+                self.mark_row = self.row
+                self.mark_col = self.col
+            }
+            self.go(plain)
+            return true
+        }
+        if moves(k) {
+            self.mark_row = -1
+            self.go(k)
+            return true
+        }
+        self.want = -1
+        if k == "ctrl+a" {
+            self.mark_row = 0
+            self.mark_col = 0
+            self.row = len(self.lines) - 1
+            self.col = len(self.lines[self.row])
+        } else if k == "ctrl+c" {
+            self.copy()
+        } else if k == "ctrl+x" {
+            if self.selecting() {
+                self.copy()
+                self.remember(false)
+                self.cut_selection()
+            } else {
+                self.cut_line(false)
+            }
+        } else if k == "ctrl+v" || k == "ctrl+u" {
+            if len(self.clip) == 0 {
+                return true
+            }
+            self.remember(false)
+            self.cut_selection()
+            self.paste()
+        } else if (k == "tab" || k == "shift+tab") && (k == "shift+tab" || (self.selecting() && self.mark_row != self.row)) {
+            self.remember(false)
+            self.indent(k == "tab")
+        } else if typed || k == "tab" {
+            put: str = k
+            if k == "tab" {
+                put = self.tab
+            }
+            self.remember(typed && !self.selecting())
+            self.cut_selection()
+            l: str = self.lines[self.row]
+            self.lines[self.row] = "${l.part(0, self.col)}${put}${l.part(self.col, len(l))}"
+            self.col = self.col + len(put)
+        } else if k == "enter" {
+            self.remember(false)
+            self.cut_selection()
+            l: str = self.lines[self.row]
+            rest: str = l.part(self.col, len(l))
+            self.lines[self.row] = l.part(0, self.col)
+            self.lines = inserted(self.lines, self.row + 1, rest)
+            self.row = self.row + 1
+            self.col = 0
+        } else if (k == "backspace" || k == "delete") && self.selecting() {
+            self.remember(false)
+            self.cut_selection()
+        } else if k == "backspace" {
+            self.mark_row = -1
+            l: str = self.lines[self.row]
+            if self.col > 0 {
+                self.remember(false)
+                self.lines[self.row] = "${l.part(0, self.col - 1)}${l.part(self.col, len(l))}"
+                self.col = self.col - 1
+            } else if self.row > 0 {
+                self.remember(false)
+                above: str = self.lines[self.row - 1]
+                self.lines[self.row - 1] = "${above}${l}"
+                remove(self.lines, self.row)
+                self.row = self.row - 1
+                self.col = len(above)
+            }
+        } else if k == "delete" {
+            self.mark_row = -1
+            l: str = self.lines[self.row]
+            if self.col < len(l) {
+                self.remember(false)
+                self.lines[self.row] = "${l.part(0, self.col)}${l.part(self.col + 1, len(l))}"
+            } else if self.row < len(self.lines) - 1 {
+                self.remember(false)
+                self.lines[self.row] = "${l}${self.lines[self.row + 1]}"
+                remove(self.lines, self.row + 1)
+            }
+        } else if k == "ctrl+k" {
+            self.cut_line(was_cutting)
+            self.cutting = true
+        } else if k == "ctrl+z" {
+            self.undo()
+        } else {
+            return false
+        }
+        return true
+    }
+
+    // go moves the cursor for a key that moves
+    fn go(k: str) {
+        l: str = self.lines[self.row]
+        if k == "up" || k == "down" || k == "pageup" || k == "pagedown" {
+            if self.want < 0 {
+                self.want = columns_to(l, self.col)
+            }
+            step: int = 1
+            if k == "pageup" || k == "pagedown" {
+                step = larger(self.height - 1, 1)
+            }
+            if k == "up" || k == "pageup" {
+                step = -step
+            }
+            self.row = larger(smaller(self.row + step, len(self.lines) - 1), 0)
+            self.col = index_at(self.lines[self.row], self.want)
+            return
+        }
+        self.want = -1
+        if k == "left" {
+            if self.col > 0 {
+                self.col = self.col - 1
+            } else if self.row > 0 {
+                self.row = self.row - 1
+                self.col = len(self.lines[self.row])
+            }
+        } else if k == "right" {
+            if self.col < len(l) {
+                self.col = self.col + 1
+            } else if self.row < len(self.lines) - 1 {
+                self.row = self.row + 1
+                self.col = 0
+            }
+        } else if k == "home" {
+            first: int = 0 // to the text first, then to the start
+            while first < len(l) && (l.part(first, first + 1) == " " || l.part(first, first + 1) == "\t") {
+                first = first + 1
+            }
+            if self.col == first {
+                first = 0
+            }
+            self.col = first
+        } else if k == "end" {
+            self.col = len(l)
+        } else if k == "ctrl+home" {
+            self.row = 0
+            self.col = 0
+        } else if k == "ctrl+end" {
+            self.row = len(self.lines) - 1
+            self.col = len(self.lines[self.row])
+        } else if k == "ctrl+left" {
+            self.col = word_back(l, self.col)
+        } else if k == "ctrl+right" {
+            self.col = word_on(l, self.col)
+        }
+    }
+
+    // bounds: where the selection starts and ends, the first one first
+    fn bounds(): (int, int, int, int) {
+        if self.mark_row < self.row || (self.mark_row == self.row && self.mark_col <= self.col) {
+            return self.mark_row, self.mark_col, self.row, self.col
+        }
+        return self.row, self.col, self.mark_row, self.mark_col
+    }
+
+    // span: the selected text, a line each
+    fn span(): [str] {
+        r1: int = 0
+        c1: int = 0
+        r2: int = 0
+        c2: int = 0
+        r1, c1, r2, c2 = self.bounds()
+        if r1 == r2 {
+            return [self.lines[r1].part(c1, c2)]
+        }
+        out: [str] = [self.lines[r1].part(c1, len(self.lines[r1]))]
+        n: int = r1 + 1
+        while n < r2 {
+            out[] = self.lines[n]
+            n = n + 1
+        }
+        out[] = self.lines[r2].part(0, c2)
+        return out
+    }
+
+    // copy puts the selection in the clip; nothing selected: the line
+    fn copy() {
+        if self.selecting() {
+            self.clip = self.span()
+            self.whole = false
+        } else {
+            self.clip = [self.lines[self.row]]
+            self.whole = true
+        }
+    }
+
+    // cut_selection deletes the selected text, the cursor where it was
+    fn cut_selection() {
+        if !self.selecting() {
+            self.mark_row = -1
+            return
+        }
+        r1: int = 0
+        c1: int = 0
+        r2: int = 0
+        c2: int = 0
+        r1, c1, r2, c2 = self.bounds()
+        last: str = self.lines[r2]
+        self.lines[r1] = "${self.lines[r1].part(0, c1)}${last.part(c2, len(last))}"
+        n: int = r2
+        while n > r1 {
+            remove(self.lines, n)
+            n = n - 1
+        }
+        self.row = r1
+        self.col = c1
+        self.mark_row = -1
+    }
+
+    // cut_line cuts the cursor's line into the clip; more says to add it to
+    // what the last ctrl+k cut
+    fn cut_line(more: bool) {
+        self.remember(false)
+        self.mark_row = -1
+        if !more || !self.whole {
+            self.clip = []
+        }
+        self.whole = true
+        self.clip[] = self.lines[self.row]
+        if len(self.lines) > 1 {
+            remove(self.lines, self.row)
+            self.row = smaller(self.row, len(self.lines) - 1)
+        } else {
+            self.lines[0] = ""
+        }
+        self.col = 0
+    }
+
+    // paste puts the clip in: whole lines above the cursor's line, text at
+    // the cursor
+    fn paste() {
+        if self.whole {
+            self.clip.walk(c) {
+                self.lines = inserted(self.lines, self.row, c)
+                self.row = self.row + 1
+            }
+            self.col = 0
+            return
+        }
+        l: str = self.lines[self.row]
+        before: str = l.part(0, self.col)
+        after: str = l.part(self.col, len(l))
+        n: int = len(self.clip)
+        if n == 1 {
+            self.lines[self.row] = "${before}${self.clip[0]}${after}"
+            self.col = self.col + len(self.clip[0])
+            return
+        }
+        self.lines[self.row] = "${before}${self.clip[0]}"
+        k: int = 1
+        while k < n {
+            line: str = self.clip[k]
+            if k == n - 1 {
+                self.col = len(line)
+                line = "${line}${after}"
+            }
+            self.lines = inserted(self.lines, self.row + k, line)
+            k = k + 1
+        }
+        self.row = self.row + n - 1
+    }
+
+    // indent puts self.tab before the selected lines (or the cursor's), or
+    // takes one away (more is false); the selection stays on them
+    fn indent(more: bool) {
+        r1: int = self.row
+        r2: int = self.row
+        if self.selecting() {
+            c1: int = 0
+            c2: int = 0
+            r1, c1, r2, c2 = self.bounds()
+            if c2 == 0 && r2 > r1 {
+                r2 = r2 - 1 // a selection that ends at the start of a line leaves that line out
+            }
+        }
+        n: int = r1
+        while n <= r2 {
+            l: str = self.lines[n]
+            cut: int = 0
+            if more {
+                if l != "" {
+                    self.lines[n] = "${self.tab}${l}"
+                }
+            } else if l.starts("\t") {
+                cut = 1
+            } else {
+                while cut < len(self.tab) && cut < len(l) && l.part(cut, cut + 1) == " " {
+                    cut = cut + 1
+                }
+            }
+            if cut > 0 {
+                self.lines[n] = l.part(cut, len(l))
+            }
+            if n == self.row {
+                if more && l != "" {
+                    self.col = self.col + len(self.tab)
+                } else {
+                    self.col = larger(self.col - cut, 0)
+                }
+            }
+            if n == self.mark_row {
+                if more && l != "" {
+                    self.mark_col = self.mark_col + len(self.tab)
+                } else {
+                    self.mark_col = larger(self.mark_col - cut, 0)
+                }
+            }
+            n = n + 1
+        }
+        if self.mark_row >= 0 && self.selecting() {
+            if self.mark_row <= self.row {
+                self.mark_col = 0
+            }
+        }
+    }
+
+    // remember keeps the text as it is, for ctrl+z; typing letter after
+    // letter is one change
+    fn remember(typed: bool) {
+        self.changed = true
+        if typed && self.typing {
+            return
+        }
+        self.typing = typed
+        self.undos[] = edit_state { lines: self.lines.part(0, len(self.lines)), row: self.row, col: self.col }
+        if len(self.undos) > 200 {
+            self.undos = self.undos.part(1, len(self.undos))
+        }
+    }
+
+    fn undo() {
+        n: int = len(self.undos)
+        if n == 0 {
+            return
+        }
+        last: edit_state = self.undos[n - 1]
+        self.undos = self.undos.part(0, n - 1)
+        self.lines = last.lines
+        self.row = last.row
+        self.col = last.col
+        self.mark_row = -1
+        self.changed = true
+    }
+}
+
+// moves: whether a key moves the cursor in an editor
+fn moves(k: str): bool {
+    return !k.contains(" ") && " up down left right home end pageup pagedown ctrl+home ctrl+end ctrl+left ctrl+right ".contains(" ${k} ")
+}
+
+// piece: the letters from to to of a line, as far as they are in sight
+// (from column left, w columns), and the column they start at in sight;
+// -1 and "" if none is
+fn piece(line: str, from: int, to: int, left: int, w: int): (int, str) {
+    out: [str] = []
+    start: int = -1
+    x: int = 0
+    i: int = 0
+    line.chars().walk(ch) {
+        cw: int = ch.width()
+        if ch == "\t" {
+            cw = TAB - x % TAB
+        }
+        if i >= from && i < to && x >= left && x + cw <= left + w {
+            if start < 0 {
+                start = x - left
+            }
+            if ch == "\t" {
+                out[] = "".rpad(cw)
+            } else {
+                out[] = ch
+            }
+        }
+        x = x + cw
+        i = i + 1
+    }
+    return start, out.join("")
+}
+
+// The text as it was, for undo.
+obj edit_state {
+    lines: [str] = []
+    row: int = 0
+    col: int = 0
+}
+
+lock TAB: int = 4
+
+// columns_to: how many columns the first n letters of a line take
+fn columns_to(line: str, n: int): int {
+    x: int = 0
+    i: int = 0
+    line.chars().walk(ch) {
+        if i < n {
+            if ch == "\t" {
+                x = x + TAB - x % TAB
+            } else {
+                x = x + ch.width()
+            }
+        }
+        i = i + 1
+    }
+    return x
+}
+
+// index_at: the letter at column want, or the end of the line
+fn index_at(line: str, want: int): int {
+    x: int = 0
+    i: int = 0
+    found: int = -1
+    line.chars().walk(ch) {
+        if found < 0 {
+            w: int = ch.width()
+            if ch == "\t" {
+                w = TAB - x % TAB
+            }
+            if x + w > want {
+                found = i
+            }
+            x = x + w
+            i = i + 1
+        }
+    }
+    if found < 0 {
+        return len(line)
+    }
+    return found
+}
+
+// in_sight: the part of a line in sight, from column left, w columns, tabs
+// as spaces; a wide letter cut in two by the edge is a space
+fn in_sight(line: str, left: int, w: int): str {
+    out: [str] = []
+    x: int = 0
+    line.chars().walk(ch) {
+        cw: int = ch.width()
+        if ch == "\t" {
+            cw = TAB - x % TAB
+        }
+        if x >= left && x + cw <= left + w {
+            if ch == "\t" {
+                out[] = "".rpad(cw)
+            } else {
+                out[] = ch
+            }
+        } else if x < left && x + cw > left {
+            out[] = "".rpad(smaller(x + cw - left, w))
+        }
+        x = x + cw
+    }
+    return out.join("")
+}
+
+fn word_back(l: str, c: int): int {
+    chars: [str] = l.chars()
+    while c > 0 && chars[c - 1] == " " {
+        c = c - 1
+    }
+    while c > 0 && chars[c - 1] != " " {
+        c = c - 1
+    }
+    return c
+}
+
+fn word_on(l: str, c: int): int {
+    chars: [str] = l.chars()
+    while c < len(chars) && chars[c] != " " {
+        c = c + 1
+    }
+    while c < len(chars) && chars[c] == " " {
+        c = c + 1
+    }
+    return c
+}
+
+fn fmax(a: float, b: float): float {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn fmin(a: float, b: float): float {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// ---- pictures: screen.svg ----
+
+lock SVG_W: int = 9          // a cell's width and height in the picture
+lock SVG_H: int = 19
+lock SVG_BG: str = "#1e2127" // the terminal's background and text
+lock SVG_FG: str = "#d7dae0"
+lock SVG_MONO: str = "ui-monospace, SFMono-Regular, 'DejaVu Sans Mono', Menlo, Consolas, 'Liberation Mono', monospace"
+lock SVG_SANS: str = "-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
+
+// the 16 colors of the picture's terminal: black, red, green, yellow,
+// blue, magenta, cyan, white, then the bright ones
+fn svg_colors(): [str] {
+    return ["#2c313a", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d7dae0", "#5c6370", "#f08b94", "#b5e08f", "#f2d494", "#82c4fa", "#d99be8", "#76d2dc", "#ffffff"]
+}
+
+// A cell's look in the picture: its colors and the rest of its style.
+obj look {
+    fg: str = "#d7dae0"
+    bg: str = "#1e2127"
+    bold: bool = false
+    dim: bool = false
+    italic: bool = false
+    underline: bool = false
+
+    fn extra(): str {
+        if self.dim {
+            return " opacity=\"0.55\""
+        }
+        return ""
+    }
+
+    fn font(): str {
+        out: str = ""
+        if self.bold {
+            out = "${out} font-weight=\"bold\""
+        }
+        if self.italic {
+            out = "${out} font-style=\"italic\""
+        }
+        if self.underline {
+            out = "${out} text-decoration=\"underline\""
+        }
+        return out
+    }
+}
+
+// looks reads a cell's SGR parameters ("1;38;5;208") into its look
+fn looks(code: str): look {
+    lk: look = look {}
+    if code == "" {
+        return lk
+    }
+    fg: str = SVG_FG
+    bg: str = SVG_BG
+    reverse: bool = false
+    nums: [int] = []
+    code.split(";").walk(p) {
+        n: int = 0
+        err: error = nil
+        try err {
+            n = convert(p)
+        }
+        nums[] = n
+    }
+    colors: [str] = svg_colors()
+    k: int = 0
+    while k < len(nums) {
+        n: int = nums[k]
+        if n == 0 {
+            lk = look {}
+            fg = SVG_FG
+            bg = SVG_BG
+            reverse = false
+        } else if n == 1 {
+            lk.bold = true
+        } else if n == 2 {
+            lk.dim = true
+        } else if n == 3 {
+            lk.italic = true
+        } else if n == 4 {
+            lk.underline = true
+        } else if n == 7 {
+            reverse = true
+        } else if n >= 30 && n <= 37 {
+            fg = colors[n - 30]
+        } else if n >= 90 && n <= 97 {
+            fg = colors[n - 90 + 8]
+        } else if n >= 40 && n <= 47 {
+            bg = colors[n - 40]
+        } else if n >= 100 && n <= 107 {
+            bg = colors[n - 100 + 8]
+        } else if (n == 38 || n == 48) && k + 2 < len(nums) && nums[k + 1] == 5 {
+            c: str = color256(nums[k + 2])
+            if n == 38 {
+                fg = c
+            } else {
+                bg = c
+            }
+            k = k + 2
+        } else if (n == 38 || n == 48) && k + 4 < len(nums) && nums[k + 1] == 2 {
+            c: str = "#${hex2(nums[k + 2])}${hex2(nums[k + 3])}${hex2(nums[k + 4])}"
+            if n == 38 {
+                fg = c
+            } else {
+                bg = c
+            }
+            k = k + 4
+        }
+        k = k + 1
+    }
+    if reverse {
+        lk.fg = bg
+        lk.bg = fg
+    } else {
+        lk.fg = fg
+        lk.bg = bg
+    }
+    return lk
+}
+
+// color256 gives one of the 256 colors as #rrggbb, as xterm has them
+fn color256(n: int): str {
+    if n < 16 {
+        return svg_colors()[smaller(larger(n, 0), 15)]
+    }
+    if n >= 232 {
+        g: int = 8 + (n - 232) * 10
+        return "#${hex2(g)}${hex2(g)}${hex2(g)}"
+    }
+    levels: [int] = [0, 95, 135, 175, 215, 255]
+    c: int = n - 16
+    return "#${hex2(levels[c / 36])}${hex2(levels[c / 6 % 6])}${hex2(levels[c % 6])}"
+}
+
+fn hex2(n: int): str {
+    digits: str = "0123456789abcdef"
+    v: int = smaller(larger(n, 0), 255)
+    return "${digits.part(v / 16, v / 16 + 1)}${digits.part(v % 16, v % 16 + 1)}"
+}
+
+fn xml(s: str): str {
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+// drawn gives the shapes of a box line or a block at a cell (px, py), or
+// "" for a character written as text
+fn drawn(ch: str, px: int, py: int): str {
+    arms: str = ""        // the box line's arms: l(eft), r(ight), u(p), d(own)
+    if ch == "─" {
+        arms = "lr"
+    } else if ch == "│" {
+        arms = "ud"
+    } else if ch == "┌" {
+        arms = "rd"
+    } else if ch == "┐" {
+        arms = "ld"
+    } else if ch == "└" {
+        arms = "ru"
+    } else if ch == "┘" {
+        arms = "lu"
+    } else if ch == "├" {
+        arms = "rud"
+    } else if ch == "┤" {
+        arms = "lud"
+    } else if ch == "┬" {
+        arms = "lrd"
+    } else if ch == "┴" {
+        arms = "lru"
+    } else if ch == "┼" {
+        arms = "lrud"
+    }
+    if arms != "" {
+        // a half-pixel off, so that a 1-pixel line is sharp
+        cx: str = "${px + SVG_W / 2}.5"
+        cy: str = "${py + SVG_H / 2}.5"
+        d: [str] = []
+        if arms.contains("l") {
+            d[] = "M${px} ${cy}H${cx}"
+        }
+        if arms.contains("r") {
+            d[] = "M${cx} ${cy}H${px + SVG_W}"
+        }
+        if arms.contains("u") {
+            d[] = "M${cx} ${py}V${cy}"
+        }
+        if arms.contains("d") {
+            d[] = "M${cx} ${cy}V${py + SVG_H}"
+        }
+        return "<path d=\"${d.join("")}\" fill=\"none\" stroke-width=\"1\" stroke-linecap=\"square\"/>"
+    }
+    eighths: int = ["▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"].index(ch) + 1
+    if eighths > 0 {
+        w: str = "${SVG_W * eighths / 8}"
+        if eighths == 8 {
+            w = "${SVG_W}"
+        }
+        return "<rect x=\"${px}\" y=\"${py}\" width=\"${w}\" height=\"${SVG_H}\" stroke=\"none\"/>"
+    }
+    if ch == "░" {
+        return "<rect x=\"${px}\" y=\"${py}\" width=\"${SVG_W}\" height=\"${SVG_H}\" stroke=\"none\" fill-opacity=\"0.3\"/>"
+    }
+    return ""
+}

@@ -1,0 +1,575 @@
+// Tests of the browser: keys played to it, against a server. MYSQL_TEST
+// is the address of a user that may make and drop the database luma_shop,
+// e.g.
+//   MYSQL_TEST="root:secret@127.0.0.1:3306/?tls=insecure" luma test main_test.luma
+import "tui"
+import "mysql"
+import "seed"
+import "saved"
+import "data"
+
+lock TMP: str = "main-test-tmp"
+
+// server_and_password reads MYSQL_TEST: user:password@host:port/?tls=...
+fn server_and_password(): (saved.server, str) {
+    address: str = env.get("MYSQL_TEST")
+    assert address != "", "set MYSQL_TEST to user:password@host:port/"
+    at: int = -1
+    address.chars().walk(k, ch) {
+        if ch == "@" {
+            at = k
+        }
+    }
+    login: str = address.part(0, at)
+    rest: str = address.part(at + 1, len(address))
+    colon: int = login.index(":")
+    s: saved.server = saved.parse("${login.part(0, colon)}@${rest.split("/")[0]}")
+    s.tls = "off"
+    if rest.contains("tls=true") {
+        s.tls = "on"
+    } else if rest.contains("tls=insecure") {
+        s.tls = "insecure"
+    }
+    return s, login.part(colon + 1, len(login))
+}
+
+fn typing(keys: [str], text: str): [str] {
+    out: [str] = keys
+    text.chars().walk(c) {
+        out[] = c
+    }
+    return out
+}
+
+// connected gives a browser connected to the test server, luma_shop made
+// again; keys: the password typed and a tick
+fn connected(): (browser, [str]) {
+    s: saved.server = saved.server {}
+    pw: str = ""
+    s, pw = server_and_password()
+    conn: db = db.open(mysql.connect(s.address(pw)))
+    seed.seed(conn)
+    conn.close()
+    b: browser = browser {}
+    b.start("")
+    b.srv = s
+    b.ask_password()
+    keys: [str] = typing([], pw)
+    keys[] = "enter"
+    keys[] = ""
+    return b, keys
+}
+
+// to_shop gives the keys that go down to luma_shop and open it
+fn to_shop(b: browser, keys: [str]): [str] {
+    out: [str] = keys
+    s: saved.server = saved.server {}
+    pw: str = ""
+    s, pw = server_and_password()
+    conn: db = db.open(mysql.connect(s.address(pw)))
+    data.databases(conn).walk(k, x) {
+        if x.name == "luma_shop" {
+            (1..k).walk(i) {
+                out[] = "down"
+            }
+        }
+    }
+    conn.close()
+    out[] = "enter"
+    return out
+}
+
+fn screen_has(s: tui.screen, text: str): bool {
+    return s.lines().join("\n").contains(text)
+}
+
+fn test_connect() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    s: tui.screen = tui.play(b, ["x"], 100, 16)
+    assert screen_has(s, "The password of") && screen_has(s, "•")
+    b, keys = connected()
+    s = tui.play(b, keys, 100, 16)
+    assert !b.connecting
+    assert screen_has(s, "luma_shop") && screen_has(s, "Connected to ")
+    assert screen_has(s, "· mysql")                               // the server's own
+}
+
+fn test_wrong_password() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    s: tui.screen = tui.play(b, ["n", "o", "p", "e", "enter", ""], 100, 16)
+    assert b.connecting && b.failed
+    assert screen_has(s, "can't log in with that password")
+}
+
+fn test_tables_and_rows() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    s: tui.screen = tui.play(b, to_shop(b, keys), 100, 16)
+    assert b.base == "luma_shop" && len(b.items) == 5
+    assert b.shown == "customers"
+    assert screen_has(s, "← databases") && screen_has(s, "◇ sales")
+    assert screen_has(s, "Jüri") && screen_has(s, "rows 1–10 of 10")
+    s = tui.play(b, ["escape"], 100, 16)                           // back to the databases
+    assert b.base == "" && b.bases[b.pick.at].name == "luma_shop"
+}
+
+fn test_pages_of_rows() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "down"                                                // log
+    keys[] = "right"
+    keys[] = "]"
+    s: tui.screen = tui.play(b, keys, 100, 16)
+    assert b.shown == "log" && b.paging
+    assert screen_has(s, "rows 101–200 of 2500") && screen_has(s, "event 101")
+    s = tui.play(b, ["[", "up"], 100, 16)                          // up from the first row: the page before
+    assert b.pg.offset == 0
+    s = tui.play(b, ["end", "down"], 100, 16)                      // down from the last: the next page
+    assert b.pg.offset == 100 && b.grid.at == 0
+}
+
+fn test_sort_and_search() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "down"
+    keys[] = "right"
+    keys[] = "s"                                                   // by id, up; again: down
+    keys[] = "s"
+    keys[] = "/"
+    keys = typing(keys, "error")
+    keys[] = "enter"
+    s: tui.screen = tui.play(b, keys, 100, 16)
+    assert b.pg.sort == "id" && b.pg.down
+    assert b.total == 500 && b.rows.rows[0][0] == "2499"
+    assert screen_has(s, "id ▼") && screen_has(s, "with \"error\"")
+    s = tui.play(b, ["right", "right", "s"], 100, 16)              // by message
+    assert b.pg.sort == "message" && screen_has(s, "▸message ▲")
+}
+
+fn test_whole_row() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "right"
+    keys[] = "enter"
+    s: tui.screen = tui.play(b, keys, 100, 16)
+    assert b.reading
+    assert screen_has(s, "customers, row 1") && screen_has(s, "line one") && screen_has(s, "line two")
+    tui.play(b, ["escape"], 100, 16)
+    assert !b.reading && b.paging
+}
+
+fn test_structure() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "2"
+    s: tui.screen = tui.play(b, keys, 120, 24)
+    assert b.tabs.at == 1
+    assert screen_has(s, "primary") && screen_has(s, "auto_increment")
+    assert screen_has(s, "PRIMARY") && screen_has(s, "CREATE TABLE `customers`")
+}
+
+fn test_sql() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "3"
+    keys = typing(keys, "SELECT level, COUNT(*) AS n FROM log GROUP BY level ORDER BY n DESC")
+    keys[] = "enter"
+    s: tui.screen = tui.play(b, keys, 100, 16)
+    assert len(b.answer.rows) == 3 && b.answer.rows[0][0] == "info"
+    assert screen_has(s, "1500") && screen_has(s, "3 rows")
+    keys = ["ctrl+u"]
+    keys = typing(keys, "DELETE FROM log WHERE level = 'error'")
+    keys[] = "enter"
+    s = tui.play(b, keys, 100, 16)
+    assert screen_has(s, "500 rows changed")
+    tui.play(b, ["ctrl+u", "ctrl+p", "ctrl+p"], 100, 16)
+    assert b.line.value.starts("SELECT level")
+    s = tui.play(b, ["ctrl+u", "x", "enter"], 100, 16)
+    assert b.failed && screen_has(s, "1064")
+}
+
+fn test_saved_servers() {
+    gone()
+    folder(TMP).make()
+    path: str = "${TMP}/conf/servers"
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    b.start(path)
+    b.ask_password()
+    tui.play(b, keys, 100, 16)
+    kept: [saved.server] = saved.read(path)
+    assert len(kept) == 1 && kept[0].host == b.srv.host
+    lines: [str] = file(path).read()
+    srv2: saved.server = saved.server {}
+    pw: str = ""
+    srv2, pw = server_and_password()
+    assert !lines[0].contains(pw)                                 // never the password
+
+    // a new one, from the form; then forgotten
+    c: browser = browser {}
+    c.start(path)
+    keys = ["n", "ctrl+u"]
+    keys = typing(keys, "db.example.com")
+    keys[] = "tab"
+    keys[] = "ctrl+u"
+    keys = typing(keys, "3307")
+    keys[] = "tab"
+    keys[] = "ctrl+u"
+    keys = typing(keys, "shop")
+    keys[] = "shift+tab"
+    keys[] = "shift+tab"
+    keys[] = "shift+tab"
+    keys = typing(keys, "Shop")
+    keys[] = "up"                                                  // to TLS
+    keys[] = "right"
+    s: tui.screen = tui.play(c, keys, 100, 16)
+    assert c.details && c.tls == "insecure"
+    assert screen_has(s, "shop") && screen_has(s, "3307")
+    s = tui.play(c, ["enter"], 100, 16)
+    assert c.asking && c.srv.where() == "shop@db.example.com:3307" && c.srv.name == "Shop"
+    tui.play(c, ["escape", "d", "left", "enter"], 100, 16)          // forget the first (Shop isn't kept: it never connected)
+    assert len(saved.read(path)) == 0
+    gone()
+}
+
+fn test_parse_and_address() {
+    s: saved.server = saved.parse("app@db.example.com:3307")
+    assert s.user == "app" && s.host == "db.example.com" && s.port == 3307
+    assert s.name == "app@db.example.com:3307"
+    t: saved.server = saved.parse("10.0.0.5")
+    assert t.user == "root" && t.port == 3306
+    assert s.address("p@ss:w") == "app:p@ss:w@db.example.com:3307/?tls=true&timeout=10"
+    s.tls = "off"
+    assert s.address("x") == "app:x@db.example.com:3307/?timeout=10"
+}
+
+fn test_plain_errors() {
+    s: saved.server = saved.parse("app@db:3306")
+    assert plain("mysql: 1045 Access denied", s).starts("app can't log in")
+    assert plain("dial tcp: connection refused", s).starts("Nothing answers on db:3306")
+    assert plain("mysql: db doesn't offer TLS", s).starts("This server has no TLS")
+    assert plain("mysql: the server wants the password itself, which needs TLS: add ?tls=true", s).starts("This server sends the password only encrypted")
+}
+
+// gone takes the test's folder away, with what is in it
+fn gone() {
+    if folder(TMP).exists() {
+        folder(TMP).clear()
+        folder(TMP).delete()
+    }
+}
+
+// shop gives a connection of the test's own, to see what changed
+fn shop(): db {
+    s: saved.server = saved.server {}
+    pw: str = ""
+    s, pw = server_and_password()
+    return db.open(mysql.connect(s.address(pw)))
+}
+
+fn test_edit_a_row() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "right"
+    keys[] = "down"
+    keys[] = "down"
+    keys[] = "down"                                                // Jüri, city NULL
+    keys[] = "e"
+    keys[] = "down"                                                // city
+    keys = typing(keys, "Tartu")
+    keys[] = "ctrl+s"
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert b.review && b.doing == "update"
+    assert screen_has(s, "This SQL will run") && screen_has(s, "SET `city` = 'Tartu'") && screen_has(s, "WHERE `id` = 4")
+    c: db = shop()
+    assert c.query("SELECT city FROM luma_shop.customers WHERE id = 4")[0]["city"].kind() == "null"   // not yet
+    s = tui.play(b, ["enter"], 100, 20)
+    assert !b.review && !b.changing && screen_has(s, "Saved.")
+    assert data.full(c.query("SELECT city FROM luma_shop.customers WHERE id = 4")[0]["city"]) == "Tartu"
+    assert b.grid.at == 3 && screen_has(s, "Tartu")
+    assert b.history[len(b.history) - 1].starts("UPDATE `luma_shop`.`customers` SET `city` = 'Tartu'")
+    c.close()
+}
+
+fn test_review_can_go_back() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "right"
+    keys[] = "e"
+    keys = typing(keys, "!")
+    keys[] = "ctrl+s"
+    keys[] = "escape"                                              // back to the form
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert b.changing && !b.review
+    tui.play(b, ["escape", "escape"], 100, 20)                     // leave it: twice, as it is changed
+    assert !b.changing
+    c: db = shop()
+    assert data.full(c.query("SELECT name FROM luma_shop.customers WHERE id = 1")[0]["name"]) == "Ann"
+    c.close()
+}
+
+fn test_add_a_row() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "down"
+    keys[] = "down"
+    keys[] = "down"                                                // products
+    keys[] = "right"
+    keys[] = "a"
+    keys = typing(keys, "Tea")
+    keys[] = "down"
+    keys = typing(keys, "2.50")
+    keys[] = "ctrl+s"
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert screen_has(s, "INSERT INTO `luma_shop`.`products`") && screen_has(s, "VALUES ('Tea', '2.50')")
+    s = tui.play(b, ["enter"], 100, 20)
+    assert screen_has(s, "Added, with id 7.") && b.total == 7
+}
+
+fn test_mark_and_delete() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "down"                                                // log
+    keys[] = "right"
+    keys[] = " "
+    keys[] = "down"
+    keys[] = " "
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert len(b.marks) == 2 && screen_has(s, "● 1") && screen_has(s, "● 3")
+    s = tui.play(b, ["d"], 100, 20)
+    assert screen_has(s, "Delete 2 rows? This SQL will run") && screen_has(s, "WHERE `id` IN (1, 3)")
+    s = tui.play(b, ["enter"], 100, 20)
+    assert screen_has(s, "Deleted 2 rows.") && b.total == 2498 && len(b.marks) == 0
+}
+
+fn test_what_cant_be_changed() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "right"
+    keys[] = "d"                                                   // Ann has orders
+    keys[] = "enter"
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert b.failed && screen_has(s, "Other rows point to this one")
+    tui.play(b, ["escape", "down", "down", "down", "down", "right", "e"], 100, 20)   // sales: a view
+    assert !b.changing && b.message.contains("is a view")
+}
+
+fn more(keys: [str], add: [str]): [str] {
+    out: [str] = keys
+    add.walk(k) {
+        out[] = k
+    }
+    return out
+}
+
+fn downs(n: int): [str] {
+    out: [str] = []
+    (1..n).walk(i) {
+        out[] = "down"
+    }
+    return out
+}
+
+fn ticks(n: int): [str] {
+    out: [str] = []
+    (1..n).walk(i) {
+        out[] = ""
+    }
+    return out
+}
+
+fn index_of(names: [str], name: str): int {
+    at: int = -1
+    names.walk(k, n) {
+        if n == name {
+            at = k
+        }
+    }
+    return at
+}
+
+fn test_status_page() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert b.page() == "Status"
+    assert screen_has(s, "Running for") && screen_has(s, "Connections") && screen_has(s, "Memory for data")
+    s = tui.play(b, [""], 100, 20)                                 // read again on the timer
+    assert b.tick_seconds() == 2.0
+}
+
+fn test_end_a_connection() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    other: db = shop()
+    other.query("SELECT 1")
+    s: tui.screen = tui.play(b, more(keys, ["2", "a"]), 120, 20)
+    assert b.paging && b.page() == "Processes" && screen_has(s, "this app")
+    id: int = convert(other.query("SELECT CONNECTION_ID() AS id")[0]["id"])
+    at: int = index_of(b.sessions.map(fn(p) => "${p.id}"), "${id}")
+    s = tui.play(b, more(downs(at), ["x"]), 120, 20)
+    assert b.review && screen_has(s, "KILL ${id}")
+    tui.play(b, ["enter"], 120, 20)
+    err: error = nil
+    try err {
+        other.query("SELECT 1")
+    }
+    assert err != nil
+    s = tui.play(b, ["k"], 120, 20)
+    if b.sessions[b.sgrid.at].mine {
+        assert screen_has(s, "this app's own connection")
+    }
+}
+
+fn test_users() {
+    c: db = shop()
+    c.exec("DROP USER IF EXISTS 'luma_t2'@'%'")
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = more(keys, ["3", "n"])
+    keys = typing(keys, "luma_t2")
+    keys = more(keys, ["enter", "ctrl+u", "%", "enter"])
+    keys = typing(keys, "pw'1")
+    keys[] = "enter"
+    keys = typing(keys, "pw'1")
+    keys[] = "enter"
+    s: tui.screen = tui.play(b, keys, 100, 24)
+    assert b.review && screen_has(s, "CREATE USER 'luma_t2'@'%'") && screen_has(s, "IDENTIFIED BY '•••'")
+    s = tui.play(b, ["enter"], 100, 24)
+    at: int = index_of(b.accts.map(fn(a) => a.user), "luma_t2")
+    assert at >= 0 && screen_has(s, "Done.")
+    keys = more(downs(at), ["g"])
+    keys = more(keys, downs(index_of(b.base_names(), "luma_shop")))
+    keys = more(keys, ["enter", "down", "enter"])                  // change
+    s = tui.play(b, keys, 100, 24)
+    assert b.review && screen_has(s, "GRANT SELECT, INSERT, UPDATE, DELETE ON `luma_shop`.* TO 'luma_t2'@'%'")
+    s = tui.play(b, ["enter"], 100, 24)
+    assert b.rights.join("\n").contains("`luma_shop`.*") && screen_has(s, "What luma_t2@% may do:")
+    s = tui.play(b, more(["p"], ["a", "enter", "b", "enter"]), 100, 24)   // two passwords that differ
+    assert b.failed && screen_has(s, "weren't the same")
+    s = tui.play(b, ["d", "enter"], 100, 24)
+    assert index_of(b.accts.map(fn(a) => a.user), "luma_t2") == -1
+    c.close()
+}
+
+fn test_new_and_dropped_database() {
+    c: db = shop()
+    c.exec("DROP DATABASE IF EXISTS luma_new3")
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys[] = "n"
+    keys = typing(keys, "luma_new3")
+    keys[] = "enter"
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert screen_has(s, "CREATE DATABASE `luma_new3` CHARACTER SET utf8mb4")
+    tui.play(b, ["enter"], 100, 20)
+    at: int = index_of(b.bases.map(fn(x) => x.name), "luma_new3")
+    assert at >= 0
+    keys = more(["home"], downs(at))
+    keys[] = "d"
+    keys = typing(keys, "luma_new")
+    keys[] = "enter"
+    s = tui.play(b, keys, 100, 20)
+    assert b.failed && screen_has(s, "nothing is dropped") && !b.review
+    keys = ["d"]
+    keys = typing(keys, "luma_new3")
+    keys[] = "enter"
+    s = tui.play(b, keys, 100, 20)
+    assert screen_has(s, "DROP DATABASE `luma_new3`")
+    tui.play(b, ["enter"], 100, 20)
+    assert index_of(b.bases.map(fn(x) => x.name), "luma_new3") == -1
+    c.close()
+}
+
+fn test_export_and_import() {
+    gone()
+    folder(TMP).make()
+    c: db = shop()
+    c.exec("DROP DATABASE IF EXISTS luma_copy2")
+    c.exec("CREATE DATABASE luma_copy2")
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    keys = to_shop(b, keys)
+    keys[] = "escape"                                              // back on luma_shop in the list
+    keys[] = "x"
+    s: tui.screen = tui.play(b, keys, 100, 20)
+    assert b.prompting && b.prompt.line.value.starts("luma_shop-") && b.prompt.line.value.ends(".sql")
+    keys = ["ctrl+u"]
+    keys = typing(keys, "${TMP}/shop.sql")
+    keys[] = "enter"
+    keys[] = ""
+    s = tui.play(b, keys, 100, 20)
+    assert b.job == "export" && screen_has(s, "Exporting luma_shop into ${TMP}/shop.sql")
+    s = tui.play(b, ticks(40), 100, 20)
+    assert b.job == "" && screen_has(s, "Exported: 2576 rows")
+    at: int = index_of(b.bases.map(fn(x) => x.name), "luma_copy2")
+    keys = more(["home"], downs(at))
+    keys[] = "i"
+    s = tui.play(b, keys, 100, 20)
+    assert b.prompting                                             // no .sql files here: a path to type
+    keys = typing([], "${TMP}/shop.sql")
+    keys[] = "enter"
+    s = tui.play(b, keys, 100, 20)
+    assert b.choosing && screen_has(s, "Tables of the same name are replaced")
+    s = tui.play(b, more(["enter"], ticks(40)), 100, 20)
+    assert b.job == "" && screen_has(s, "Imported: ")
+    sums: json = c.query("CHECKSUM TABLE luma_shop.log, luma_copy2.log")
+    assert data.full(sums[0]["Checksum"]) == data.full(sums[1]["Checksum"])
+    c.exec("DROP DATABASE luma_copy2")
+    c.close()
+    gone()
+}
+
+// The picture of the README: products of luma_shop, a row chosen, as a
+// terminal shows it. With SCREENSHOT=1 it is written into screenshot.svg:
+//   SCREENSHOT=1 MYSQL_TEST="..." luma test main_test.luma
+fn test_screenshot() {
+    b: browser = browser {}
+    keys: [str] = []
+    b, keys = connected()
+    tui.play(b, keys, 108, 15)
+    b.srv.host = "db.example.com" // shown only: it is connected
+    b.srv.port = 3306
+    then: [str] = to_shop(b, [])
+    ["down", "down", "down", "enter", "down", "down", "down", "down"].walk(k) {
+        then[] = k
+    }
+    s: tui.screen = tui.play(b, then, 108, 15)
+    assert screen_has(s, "Rice 米") && screen_has(s, "root@db.example.com")
+    picture: str = s.svg("Luma MySQL")
+    assert picture.contains("<svg") && picture.contains(">Rice<") && picture.contains(">米<")
+    if env.get("SCREENSHOT") == "1" {
+        file("screenshot.svg").write(picture)
+    }
+}

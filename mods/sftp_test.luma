@@ -1,0 +1,212 @@
+// Tests of sftp.luma against a real OpenSSH server: mods_ssh_test.go starts
+// one (SSH_TEST_PORT, keys in SSH_TEST_DIR). The server is this computer,
+// so what it does can be checked in the files themselves.
+
+import "ssh"
+
+fn opened(): client {
+    conn: ssh.conn = ssh.connect("127.0.0.1:${env.get("SSH_TEST_PORT")}", "any")
+    conn.login_key(env.get("SSH_TEST_USER"), file("${env.get("SSH_TEST_DIR")}/client_ed25519").read())
+    return open(conn)
+}
+
+// a new empty folder for one test
+fn place(name: str): str {
+    p: str = "${env.get("SSH_TEST_DIR")}/remote/${name}"
+    if folder(p).exists() {
+        folder(p).clear()
+    }
+    folder(p).make()
+    return p
+}
+
+fn code_of(f: fn()): int {
+    err: error = nil
+    try err {
+        f()
+    }
+    if err == nil {
+        return 0
+    }
+    return err.code
+}
+
+fn bytes_of(n: int): str {
+    b: buffer = buffer()
+    i: int = 0
+    while i < n {
+        b.write((i * 7 + i / 251) % 256, 1)
+        i = i + 1
+    }
+    b.reset()
+    return b.read()
+}
+
+fn test_read_and_write() {
+    s: client = opened()
+    p: str = place("rw")
+    s.write("${p}/a.txt", "tere, õun\n")
+    assert file("${p}/a.txt").read() == "tere, õun\n"
+    assert s.read("${p}/a.txt") == "tere, õun\n"
+    s.add("${p}/a.txt", "teine")
+    s.add("${p}/new.txt", "esimene")
+    assert s.read("${p}/a.txt") == "tere, õun\nteine\n"
+    assert s.read("${p}/new.txt") == "esimene\n"
+    s.write("${p}/a.txt", "short")                 // replaced, not kept longer
+    assert s.read("${p}/a.txt") == "short"
+    s.write("${p}/empty", "")
+    assert s.read("${p}/empty") == ""
+    // all byte values, sizes around the pieces requests are cut in
+    [1, 32767, 32768, 32769, 65536, 300001].walk(n) {
+        data: str = bytes_of(n)
+        s.write("${p}/b${n}", data)
+        assert file("${p}/b${n}").size() == n
+        assert s.read("${p}/b${n}") == data
+    }
+    s.close()
+}
+
+fn test_download_and_upload() {
+    s: client = opened()
+    p: str = place("updown")
+    here: str = place("here")
+    data: str = bytes_of(1000003)
+    file("${here}/src.bin").write(data)
+    assert s.upload("${here}/src.bin", "${p}/up.bin") == 1000003
+    assert file("${p}/up.bin").read() == data
+    file("${here}/back.bin").write(bytes_of(2000000))  // longer: cut to the new size
+    assert s.download("${p}/up.bin", "${here}/back.bin") == 1000003
+    assert file("${here}/back.bin").read() == data
+    file("${p}/zero").write("")
+    assert s.download("${p}/zero", "${here}/zero") == 0
+    assert file("${here}/zero").size() == 0
+    assert code_of(fn() {
+        n: int = s.upload("${here}/nothing", "${p}/x")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        n: int = s.download("${p}/nothing", "${here}/x")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        n: int = s.upload("${here}/src.bin", "${p}/no/such/folder/x")
+    }) == NOT_FOUND
+    s.close()
+}
+
+fn test_folders_and_info() {
+    s: client = opened()
+    p: str = place("info")
+    s.make("${p}/a/b/c")
+    s.make("${p}/a/b/c")                           // there already: nothing
+    assert folder("${p}/a/b/c").exists()
+    s.write("${p}/a/f.txt", "12345")
+    s.mode("${p}/a/f.txt", "640")
+    l: [entry] = s.list("${p}/a")
+    assert len(l) == 2
+    assert l[0].name == "b" && l[0].kind == "folder" && l[0].path == "${p}/a/b"
+    assert l[1].name == "f.txt" && l[1].kind == "file" && l[1].size == 5 && l[1].mode == "640"
+    late: int = l[1].modified.until(file("${p}/a/f.txt").modified()).millis()
+    assert late >= 0 && late < 1000                // SFTP 3 keeps whole seconds
+    e: entry = s.info("${p}/a/f.txt")
+    assert e.name == "f.txt" && e.size == 5 && e.kind == "file"
+    assert s.info("${p}/a/").name == "a"
+    assert s.exists("${p}/a/f.txt") && !s.exists("${p}/a/g.txt")
+    assert code_of(fn() {
+        x: entry = s.info("${p}/nothing")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        x: [entry] = s.list("${p}/nothing")
+    }) == NOT_FOUND
+    assert code_of(fn() {
+        s.make("${p}/a/f.txt")
+    }) == FAILED
+    assert code_of(fn() {
+        s.mode("${p}/a/f.txt", "9")
+    }) == FAILED
+    assert code_of(fn() {
+        s.delete_folder("${p}/a")                  // not empty
+    }) == FAILED
+    s.delete_folder("${p}/a/b/c")
+    assert !folder("${p}/a/b/c").exists()
+    s.delete("${p}/a/f.txt")
+    assert !file("${p}/a/f.txt").exists()
+    assert s.home().starts("/")
+    assert s.real("${p}/a/b/..") == s.real("${p}/a")
+    s.close()
+}
+
+fn test_move_and_links() {
+    s: client = opened()
+    p: str = place("move")
+    s.write("${p}/a", "A")
+    s.write("${p}/b", "B")
+    s.move("${p}/a", "${p}/b")                     // b is replaced
+    assert s.read("${p}/b") == "A" && !s.exists("${p}/a")
+    s.make("${p}/d")
+    s.move("${p}/d", "${p}/e")
+    assert s.info("${p}/e").kind == "folder"
+    s.link("${p}/l", "b")
+    assert s.target("${p}/l") == "b"
+    assert s.link_info("${p}/l").kind == "link"
+    assert s.info("${p}/l").kind == "file"
+    assert s.read("${p}/l") == "A"
+    l: [entry] = s.list(p)
+    assert l.map(fn(e) => e.kind).join(",") == "file,folder,link"
+    s.close()
+}
+
+fn test_closed() {
+    s: client = opened()
+    s.close()
+    s.close()                                      // again: nothing
+    assert code_of(fn() {
+        t: str = s.read("x")
+    }) == FAILED
+    r: ssh.result = s.conn.run("echo still")       // the connection goes on
+    assert r.output == "still\n"
+    s.conn.close()
+}
+
+fn test_paths() {
+    assert no_slash("/a/b/") == "/a/b" && no_slash("/") == "/"
+    assert parent("/a/b") == "/a" && parent("/a") == "" && parent("a") == ""
+    assert parent("a/b/c/") == "a/b"
+}
+
+fn test_head_and_transfers() {
+    s: client = opened()
+    p: str = place("transfers")
+    here: str = place("transfers_here")
+    data: str = bytes_of(1000003)
+    file("${p}/big").write(data)
+    assert s.head("${p}/big", 10) == bytes_of(10)    // bytes_of(n) starts as bytes_of(m) does
+    assert s.head("${p}/big", 100000) == bytes_of(100000)
+    assert s.head("${p}/big", 2000000) == data        // shorter than asked: all of it
+    file("${p}/small").write("abc")
+    assert s.head("${p}/small", 2) == "ab"
+    // a download a piece at a time
+    t: transfer = s.downloading("${p}/big", "${here}/big")
+    assert t.size == 1000003 && t.moved == 0
+    steps: int = 0
+    while t.more(100000) {
+        steps = steps + 1
+        assert t.moved <= t.size
+    }
+    assert steps >= 5 && t.done && t.moved == 1000003
+    assert file("${here}/big").read() == data
+    // an upload, the same way
+    u: transfer = s.uploading("${here}/big", "${p}/up")
+    while u.more(65536) {
+    }
+    assert u.moved == 1000003 && file("${p}/up").read() == data
+    // cancelled half way: the connection goes on, the file is as far as it got
+    c: transfer = s.downloading("${p}/big", "${here}/half")
+    c.more(200000)
+    c.cancel()
+    assert c.done && !c.more(1)
+    assert file("${here}/half").size() < 1000003
+    cu: transfer = s.uploading("${here}/big", "${p}/half")
+    cu.more(200000)
+    cu.cancel()
+    assert s.read("${p}/small") == "abc"
+    s.close()
+}

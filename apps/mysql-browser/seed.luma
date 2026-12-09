@@ -1,0 +1,35 @@
+// seed makes luma_shop, a small shop to look around in and to test with:
+// customers, products, orders, a view, and a log of 2,500 lines. What was
+// there of it is made again.
+pub fn seed(conn: db) {
+    conn.exec("DROP DATABASE IF EXISTS luma_shop")
+    conn.exec("CREATE DATABASE luma_shop CHARACTER SET utf8mb4")
+    conn.exec("CREATE TABLE luma_shop.customers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(60) NOT NULL, city VARCHAR(40), email VARCHAR(80) UNIQUE, joined DATE, notes TEXT)")
+    conn.exec("CREATE TABLE luma_shop.products (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(60) NOT NULL, price DECIMAL(8,2) NOT NULL, stock INT NOT NULL DEFAULT 0, details JSON, photo BLOB, INDEX (name))")
+    conn.exec("CREATE TABLE luma_shop.orders (id INT AUTO_INCREMENT PRIMARY KEY, customer INT NOT NULL, product INT NOT NULL, qty INT NOT NULL, at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (customer) REFERENCES luma_shop.customers(id), FOREIGN KEY (product) REFERENCES luma_shop.products(id))")
+    conn.exec("CREATE TABLE luma_shop.log (id INT AUTO_INCREMENT PRIMARY KEY, level VARCHAR(8) NOT NULL, message VARCHAR(200) NOT NULL)")
+    conn.exec("CREATE VIEW luma_shop.sales AS SELECT c.name AS customer, c.city, p.name AS product, o.qty, o.qty * p.price AS total, o.at FROM luma_shop.orders o JOIN luma_shop.customers c ON c.id = o.customer JOIN luma_shop.products p ON p.id = o.product")
+    people: [str] = ["Ann", "Bo", "Mari", "Jüri", "Aiko", "Omar", "Olga", "李明", "Pedro", "Zoë"]
+    cities: [str] = ["Tallinn", "Tartu", "Narva", "Pärnu", "Tokyo", "Beijing"]
+    people.walk(k, name) {
+        city: json = cities[k % len(cities)]
+        if k == 3 {
+            city = convert("null") // a NULL to see
+        }
+        conn.exec("INSERT INTO luma_shop.customers (name, city, email, joined, notes) VALUES (:n, :c, :e, :j, :t)", {"n": name, "c": city, "e": "${name.lower()}@example.com", "j": "2024-0${k % 9 + 1}-1${k}", "t": "line one\nline two"})
+    }
+    goods: [str] = ["Apples (õunad)", "Bread", "Coffee", "Honey", "Rice 米", "Chocolate"]
+    goods.walk(k, name) {
+        price: str = "${k + 1}.${k * 7 % 10}5"
+        conn.exec("INSERT INTO luma_shop.products (name, price, stock, details, photo) VALUES (:n, :p, :s, :d, :b)", {"n": name, "p": price, "s": k * 12, "d": "{\"organic\": ${k % 2 == 0}}", "b": "\0PNG\r\n"})
+    }
+    (1..60).walk(i) {
+        conn.exec("INSERT INTO luma_shop.orders (customer, product, qty, at) VALUES (:c, :p, :q, :a)", {"c": i % 10 + 1, "p": i % 6 + 1, "q": i % 5 + 1, "a": "2024-11-${i % 28 + 1} 1${i % 10}:30:00"})
+    }
+    levels: [str] = ["info", "info", "info", "warning", "error"]
+    values: [str] = []
+    (1..2500).walk(i) {
+        values[] = "('${levels[i % 5]}', 'event ${i}')"
+    }
+    conn.exec("INSERT INTO luma_shop.log (level, message) VALUES ${values.join(", ")}")
+}

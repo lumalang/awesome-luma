@@ -1,0 +1,76 @@
+// Tests of data.luma, on the shop in memory.
+import "sqlite"
+import "seed"
+
+fn shop(): db {
+    conn: db = db.open(sqlite.connect(":memory:"))
+    seed.seed(conn)
+    return conn
+}
+
+fn test_tables() {
+    conn: db = shop()
+    found: [str] = []
+    tables(conn).walk(it) {
+        found[] = "${it.name}:${it.kind}:${it.rows}"
+    }
+    assert found.join(" ") == "customers:table:20 orders:table:300 products:table:10 sales:view:300"
+}
+
+fn test_browse() {
+    conn: db = shop()
+    r: result = browse(conn, "products", 2)
+    assert r.header.join(",") == "id,name,price,stock,note"
+    assert len(r.rows) == 2 && r.rows[0][1] == "Coffee" && r.rows[0][4] == "Line one of a note.↵Line two."
+    conn.exec("CREATE TABLE \"odd \"\"name\" (a INTEGER, b TEXT)")
+    e: result = browse(conn, "odd \"name", 10) // no rows: the header from the schema
+    assert e.header.join(",") == "a,b" && len(e.rows) == 0
+}
+
+fn test_columns_and_ddl() {
+    conn: db = shop()
+    c: result = columns(conn, "customers")
+    assert c.rows[0].join(",") == "id,INTEGER,yes,primary,"
+    assert c.rows[1].join(",") == "name,TEXT,no,,"
+    assert c.rows[4][4] == "CURRENT_DATE"
+    orders: item = tables(conn)[1]
+    sql: str = ddl(conn, orders)
+    assert sql.starts("CREATE TABLE orders") && sql.contains("CREATE INDEX orders_by_customer") && sql.contains("CREATE TRIGGER take_stock")
+}
+
+fn test_run() {
+    conn: db = shop()
+    assert run(conn, "UPDATE products SET stock = 0 WHERE price > 5").changed == 4
+    r: result = run(conn, "  select name from products where stock = 0 order by name")
+    assert r.changed == -1 && len(r.rows) == 4 && r.rows[0][0] == "Cheese"
+    back: result = run(conn, "DELETE FROM products WHERE id = 1 RETURNING name")
+    assert back.rows[0][0] == "Coffee"
+    assert run(conn, "WITH x AS (SELECT 1 AS one) SELECT one FROM x").rows[0][0] == "1"
+    err: error = nil
+    try err {
+        r = run(conn, "SELEC 1")
+    }
+    assert err != nil && err.code == 15 && err.message.contains("syntax error")
+}
+
+fn test_cells() {
+    assert cell(convert("null"), 10) == "NULL"
+    j: json = 5
+    assert cell(j, 10) == "5"
+    j = 2.5
+    assert cell(j, 10) == "2.5"
+    j = "a\nb\tc"
+    assert cell(j, 10) == "a↵b c"
+    j = "abcdefghij"
+    assert cell(j, 5) == "abcd…"
+    j = "中文中文"
+    assert cell(j, 5) == "中文…"
+    conn: db = db.open(sqlite.connect(":memory:"))
+    blob: str = data_blob(conn)
+    assert blob == "BLOB (3 bytes)"
+}
+
+fn data_blob(conn: db): str {
+    rows: json = conn.query("SELECT x'00ff10' AS b")
+    return cell(rows[0]["b"], 20)
+}

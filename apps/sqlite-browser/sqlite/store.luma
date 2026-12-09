@@ -1,0 +1,231 @@
+// store: a database, its schema (the table sqlite_schema, on page 1), and
+// its tables and indexes by name: what the SQL layer works on.
+
+import "record"
+import "pager"
+import "btree"
+
+// entry is a row of sqlite_schema: a table, index, view or trigger
+pub obj entry {
+    kind: str = ""
+    name: str = ""
+    table: str = ""  // the table it belongs to
+    root: int = 0    // its B-tree's root page (0 for views and triggers)
+    sql: str = ""    // the SQL that made it ("" for automatic indexes)
+    rowid: int = 0   // its rowid in sqlite_schema
+}
+
+pub obj database {
+    p: pager.pager
+    schema: [entry] = []
+
+    // read reads the schema (a SHARED lock is held)
+    fn read() {
+        self.schema = []
+        if self.p.count == 0 {
+            return
+        }
+        c: btree.cursor = btree.open(self.p, 1)
+        while c.valid {
+            v: [record.value] = c.values()
+            e: entry = entry {}
+            if len(v) >= 5 {
+                e.kind = v[0].s
+                e.name = v[1].s
+                e.table = v[2].s
+                e.root = v[3].i
+                e.sql = v[4].s
+            }
+            e.rowid = c.rowid()
+            self.schema[] = e
+            c.next()
+        }
+    }
+
+    // find gives the schema entry named name (any case), or one of kind
+    // "" if there is none
+    fn find(name: str): entry {
+        low: str = name.lower()
+        found: entry = entry {}
+        self.schema.walk(e) {
+            if e.name.lower() == low {
+                found = e
+                stop
+            }
+        }
+        return found
+    }
+
+    // cursor is a cursor on the B-tree of a table or index, at its first
+    // entry
+    fn cursor(name: str): btree.cursor {
+        self.current()
+        e: entry = self.find(name)
+        if e.root == 0 {
+            db.fail("sqlite: no such table or index: ${name}")
+        }
+        return btree.open(self.p, e.root)
+    }
+
+    // current reads the schema again if another program changed the
+    // database (it takes a SHARED lock if there is none)
+    fn current() {
+        self.p.shared()
+        if self.p.stale {
+            self.p.stale = false
+            self.read()
+        }
+    }
+
+    // list is the schema: every table, index, view and trigger
+    fn list(): [entry] {
+        self.current()
+        return self.schema
+    }
+
+    // write starts writing: the RESERVED lock first (before reading
+    // pages, so that it may wait for another writer without a deadlock)
+    fn write() {
+        self.p.reserve()
+        self.current()
+    }
+
+    // root is the root page of a table or index
+    fn root(name: str): int {
+        self.current()
+        e: entry = self.find(name)
+        if e.root == 0 {
+            db.fail("sqlite: no such table or index: ${name}")
+        }
+        return e.root
+    }
+
+    // create adds a table ("table") or an index ("index") to the schema,
+    // with the SQL that makes it, and makes its B-tree
+    fn create(kind: str, name: str, table: str, sql: str): entry {
+        self.write()
+        if self.find(name).kind != "" {
+            db.fail("sqlite: there is already a table or index named ${name}")
+        }
+        leaf: int = btree.TABLE_LEAF
+        if kind == "index" {
+            leaf = btree.INDEX_LEAF
+        }
+        e: entry = entry { kind: kind, name: name, table: table, sql: sql }
+        if kind == "table" || kind == "index" {
+            e.root = btree.create(self.p, leaf)
+        }
+        e.rowid = self.last("sqlite_schema") + 1
+        text: record.value = record.text(sql)
+        if sql == "" {
+            text = record.none()
+        }
+        row: [record.value] = [record.text(kind), record.text(name), record.text(table), record.integer(e.root), text]
+        btree.insert(self.p, 1, e.rowid, record.encode(row))
+        self.p.cookie = self.p.cookie + 1
+        self.schema[] = e
+        return e
+    }
+
+    // drop takes a table or index out of the schema, and frees its pages
+    // change writes an entry of the schema anew (ALTER TABLE)
+    fn change(e: entry) {
+        self.write()
+        text: record.value = record.text(e.sql)
+        if e.sql == "" {
+            text = record.none()
+        }
+        row: [record.value] = [record.text(e.kind), record.text(e.name), record.text(e.table), record.integer(e.root), text]
+        btree.delete(self.p, 1, e.rowid)
+        btree.insert(self.p, 1, e.rowid, record.encode(row))
+        self.p.cookie = self.p.cookie + 1
+        self.read()
+    }
+
+    fn drop(name: str) {
+        self.write()
+        e: entry = self.find(name)
+        if e.kind == "" {
+            db.fail("sqlite: no such table or index: ${name}")
+        }
+        if e.root > 0 {
+            btree.destroy(self.p, e.root, false)
+        }
+        btree.delete(self.p, 1, e.rowid)
+        self.p.cookie = self.p.cookie + 1
+        self.read()
+    }
+
+    // last is the largest rowid of a table (0 if it has no rows)
+    fn last(name: str): int {
+        root: int = 1
+        if name != "sqlite_schema" {
+            root = self.root(name)
+        }
+        if self.p.count == 0 {
+            return 0
+        }
+        c: btree.cursor = btree.cursor { p: self.p, root: root }
+        c.last()
+        if !c.valid {
+            return 0
+        }
+        return c.rowid()
+    }
+
+    // insert puts a row into a table (replacing the one with its rowid)
+    fn insert(name: str, rowid: int, values: [record.value]) {
+        self.write()
+        btree.insert(self.p, self.root(name), rowid, record.encode(values))
+    }
+
+    // delete takes a row out of a table; false if it isn't there
+    fn delete(name: str, rowid: int): bool {
+        self.write()
+        return btree.delete(self.p, self.root(name), rowid)
+    }
+
+    // add puts a key (its values, the rowid last) into an index; flags
+    // say each column's order (record.ordered: none for BINARY ascending)
+    fn add(name: str, key: [record.value], flags: [int]) {
+        self.write()
+        btree.add(self.p, self.root(name), record.encode(key), flags)
+    }
+
+    // forget takes a key (all of it) out of an index; false if it isn't
+    // there
+    fn forget(name: str, key: [record.value], flags: [int]): bool {
+        self.write()
+        return btree.forget(self.p, self.root(name), key, flags)
+    }
+
+    // row is a table's row with that rowid, if it has one
+    fn row(name: str, rowid: int): ?[record.value] {
+        c: btree.cursor = btree.cursor { p: self.p, root: self.root(name) }
+        if c.seek(rowid) {
+            return c.values()
+        }
+        return nil
+    }
+
+    // commit writes the changes; rollback forgets them. Both let the
+    // locks go: other programs can read and write again.
+    fn commit() {
+        self.p.commit()
+    }
+
+    fn rollback() {
+        self.p.rollback()
+    }
+
+    // close forgets what isn't committed, and closes the file
+    fn close() {
+        self.p.close()
+    }
+}
+
+// open opens a database file (an empty one if it isn't there); its
+// schema is read when it is first used
+pub fn open(path: str): database {
+    return database { p: pager.open(path) }
+}

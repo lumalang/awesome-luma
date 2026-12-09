@@ -1,0 +1,117 @@
+// Tests of the chat app: keys played to it, in a room on a free port.
+import "tui"
+import "chat"
+
+fn typing(text: str): [str] {
+    keys: [str] = text.chars()
+    keys[] = "enter"
+    return keys
+}
+
+fn test_sending_shows_the_message() {
+    r: chat.room = chat.host(0)
+    defer r.close()
+    ann: chat.link = chat.join("127.0.0.1", r.port, "Ann")
+    defer ann.close()
+    wait(0.2)
+    t: talk = talk { link: ann, place: "here" }
+    tui.play(t, typing("tere, 中文 😀"), 60, 10)
+    wait(0.2)                                  // to the room and back
+    s: tui.screen = tui.play(t, [""], 60, 10) // a tick shows it
+    assert s.lines()[3].contains("Ann: tere, 中文 😀")
+    assert s.lines()[2].contains("Ann (you)")
+    assert t.line.value == ""
+}
+
+fn test_others_and_scrolling() {
+    r: chat.room = chat.host(0)
+    defer r.close()
+    ann: chat.link = chat.join("127.0.0.1", r.port, "Ann")
+    defer ann.close()
+    bo: chat.link = chat.join("127.0.0.1", r.port, "Bo")
+    defer bo.close()
+    wait(0.2)
+    (1..20).walk(n) {
+        bo.say("number ${n}")
+    }
+    wait(0.3)
+    t: talk = talk { link: ann, place: "here" }
+    s: tui.screen = tui.play(t, [""], 60, 10)
+    assert s.lines()[6].contains("Bo: number 20")     // the newest at the bottom
+    s = tui.play(t, ["pageup"], 60, 10)
+    assert t.back == 10 && s.lines()[6].contains("Bo: number 10")
+    bo.say("number 21")
+    wait(0.2)
+    s = tui.play(t, [""], 60, 10)                     // what you read stays put
+    assert s.lines()[6].contains("Bo: number 10") && s.lines()[9].contains("scrolled up 11")
+    s = tui.play(t, ["end"], 60, 10)
+    assert t.back == 0 && s.lines()[6].contains("Bo: number 21")
+}
+
+fn test_the_room_ends() {
+    r: chat.room = chat.host(0)
+    ann: chat.link = chat.join("127.0.0.1", r.port, "Ann")
+    wait(0.2)
+    r.close()
+    wait(0.2)
+    t: talk = talk { link: ann, place: "here" }
+    s: tui.screen = tui.play(t, ["x"], 60, 10)
+    assert s.lines()[8].contains("The chat has ended")
+    assert s.lines()[3].contains("the room closed") && s.lines()[9] == " ctrl+c quit"
+    ann.close()
+}
+
+fn test_quit() {
+    r: chat.room = chat.host(0)
+    defer r.close()
+    ann: chat.link = chat.join("127.0.0.1", r.port, "Ann")
+    defer ann.close()
+    wait(0.2)
+    t: talk = talk { link: ann, place: "here" }
+    tui.play(t, typing("/quit"), 60, 10)
+    assert t.line.value == "/quit"                    // it ended at enter: nothing was sent
+}
+
+// The picture of the README: a room of four, Ann typing, as a terminal
+// shows it. With SCREENSHOT=1 it is written into screenshot.svg:
+//   SCREENSHOT=1 luma test main_test.luma
+fn test_screenshot() {
+    r: chat.room = chat.host(0)
+    defer r.close()
+    ann: chat.link = chat.join("127.0.0.1", r.port, "Ann")
+    defer ann.close()
+    wait(0.1)
+    bo: chat.link = chat.join("127.0.0.1", r.port, "Bo")
+    defer bo.close()
+    wait(0.1)
+    bo.say("tere! is the new server up?")
+    wait(0.1)
+    mari: chat.link = chat.join("127.0.0.1", r.port, "Mari")
+    defer mari.close()
+    wait(0.1)
+    ann.say("yes, since this morning 🎉")
+    wait(0.1)
+    mari.say("the shop's containers too?")
+    wait(0.1)
+    ann.say("all of them, I looked with Luma Containers")
+    wait(0.1)
+    aiko: chat.link = chat.join("127.0.0.1", r.port, "Aiko")
+    defer aiko.close()
+    wait(0.1)
+    aiko.say("こんにちは! I'm late, what did I miss?")
+    wait(0.1)
+    bo.say("only good news 😀")
+    wait(0.3)
+    t: talk = talk { link: ann, place: "office.example.com:7000" }
+    keys: [str] = [""]
+    "welcome Aiko! the server".chars().walk(c) {
+        keys[] = c
+    }
+    s: tui.screen = tui.play(t, keys, 84, 16)
+    assert s.lines()[2].contains("Ann (you)") && s.lines().join("\n").contains("Bo: only good news")
+    picture: str = s.svg("Luma Chat")
+    assert picture.contains("<svg") && picture.contains(">こ<")
+    if env.get("SCREENSHOT") == "1" {
+        file("screenshot.svg").write(picture)
+    }
+}

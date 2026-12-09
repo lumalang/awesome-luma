@@ -1,0 +1,353 @@
+// Tests of Luma Containers: keys played to the app, with a fake Docker.
+import "tui"
+import "docker"
+
+lock PS: str = "{\"id\":\"aaa111222333\",\"name\":\"web\",\"image\":\"nginx:1.27\",\"state\":\"running\",\"status\":\"Up 2 hours\",\"ports\":\"0.0.0.0:8080->80/tcp\",\"created\":\"2026-12-01\",\"project\":\"shop\",\"service\":\"web\",\"files\":\"/srv/shop/compose.yml,/srv/shop/compose.prod.yml\",\"dir\":\"/srv/shop\"}\n{\"id\":\"bbb111222333\",\"name\":\"db\",\"image\":\"postgres:17\",\"state\":\"exited\",\"status\":\"Exited (1) 3 minutes ago\",\"ports\":\"\",\"created\":\"2026-12-01\",\"project\":\"shop\",\"service\":\"db\",\"files\":\"/srv/shop/compose.yml\",\"dir\":\"/srv/shop\"}\n{\"id\":\"ccc111222333\",\"name\":\"scratch\",\"image\":\"alpine:3.23\",\"state\":\"exited\",\"status\":\"Exited (0) 2 days ago\",\"ports\":\"\",\"created\":\"2026-12-07 10:00:00 +0200 EET\",\"project\":\"\",\"service\":\"\",\"files\":\"\",\"dir\":\"\"}"
+
+lock LOG: str = "2026-12-09T10:00:00.000000001Z starting\n2026-12-09T10:00:01.000000000Z \e[32mready\e[0m on :80\n2026-12-09T10:00:01.000000000Z GET / 200"
+
+fn fake(): app {
+    h: docker.host = docker.host { fake: true, name: "test" }
+    h.answers["docker ps"] = PS
+    h.answers["docker logs --timestamps --tail"] = LOG
+    return app { h: h }
+}
+
+fn screen_has(s: tui.screen, text: str): bool {
+    return s.lines().join("\n").contains(text)
+}
+
+fn test_list() {
+    a: app = fake()
+    s: tui.screen = tui.play(a, [""], 120, 14)
+    assert len(a.all) == 3
+    assert a.all[0].name == "db"            // shop's first, by name
+    assert a.all[2].name == "scratch"       // without a project: last
+    assert screen_has(s, "1 running, 2 stopped")
+    assert s.lines()[3].starts("│▶ db")              // stopped: a play mark
+    assert s.lines()[4].starts("│● web")             // running: a dot
+    s = tui.play(a, ["down", "down"], 120, 14)         // scratch chosen: web's row is as it is
+    assert s.styles[4 * 120 + 3] == "32"             // web runs: its row is green
+    assert s.styles[3 * 120 + 3] != "32"             // db doesn't
+    looping: docker.container = docker.container { state: "restarting" }
+    assert looping.running()                         // so its row is green too
+    s = tui.play(a, ["up", "up"], 120, 14)
+    assert screen_has(s, "Compose: /srv/shop/compose.yml")
+    s = tui.play(a, ["down"], 120, 14)
+    assert screen_has(s, "Compose: /srv/shop/compose.yml, /srv/shop/compose.prod.yml")
+    s = tui.play(a, ["down"], 120, 14)
+    assert screen_has(s, "Not made by Compose.")
+}
+
+fn test_running_only_and_filter() {
+    a: app = fake()
+    tui.play(a, ["", "a"], 120, 14)
+    assert len(a.shown) == 1
+    assert a.shown[0].name == "web"
+    tui.play(a, ["a", "/", "s", "c", "enter"], 120, 14)
+    assert len(a.shown) == 1
+    assert a.shown[0].name == "scratch"
+    tui.play(a, ["escape"], 120, 14)
+    assert len(a.shown) == 3
+}
+
+fn test_start_stop_restart() {
+    a: app = fake()
+    s: tui.screen = tui.play(a, ["", "s"], 120, 14)       // db is stopped: start
+    assert screen_has(s, "Starting db")
+    tui.play(a, [""], 120, 14)
+    assert a.h.ran.has("docker start 'bbb111222333'")
+    assert a.message == "db started."
+    tui.play(a, ["down", "s", ""], 120, 14)               // web runs: stop
+    assert a.h.ran.has("docker stop 'aaa111222333'")
+    tui.play(a, ["r", ""], 120, 14)
+    assert a.h.ran.has("docker restart 'aaa111222333'")
+}
+
+fn test_remove_asks() {
+    a: app = fake()
+    s: tui.screen = tui.play(a, ["", "down", "d"], 120, 14)
+    assert screen_has(s, "web is running. Stop and remove it?")
+    tui.play(a, ["n", ""], 120, 14)                       // no: nothing
+    assert !a.h.ran.has("docker rm -f 'aaa111222333'")
+    tui.play(a, ["d", "y", ""], 120, 14)
+    assert a.h.ran.has("docker rm -f 'aaa111222333'")
+    assert a.message == "web removed."
+}
+
+fn test_errors_show() {
+    a: app = fake()
+    a.h.answers["docker stop"] = "!Error response from daemon: cannot stop container"
+    tui.play(a, ["", "down", "s", ""], 120, 14)
+    assert a.alert
+    assert a.message == "web: Error response from daemon: cannot stop container"
+}
+
+fn test_no_docker() {
+    a: app = fake()
+    a.h.answers["docker ps"] = "!permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"
+    s: tui.screen = tui.play(a, [""], 120, 14)
+    assert screen_has(s, "Docker can't be reached")
+    assert screen_has(s, "permission denied")
+}
+
+fn test_logs() {
+    a: app = fake()
+    s: tui.screen = tui.play(a, ["", "down", "enter"], 120, 14)
+    assert a.logs
+    assert len(a.lines) == 3
+    assert a.lines[1].text == "ready on :80"            // colors taken out
+    assert screen_has(s, "GET / 200")
+    assert screen_has(s, "following")
+    // following: only what came after the last line is added
+    a.h.answers["docker logs --timestamps --since"] = "2026-12-09T10:00:01.000000000Z ready on :80\n2026-12-09T10:00:01.000000000Z GET / 200\n2026-12-09T10:00:02.000000000Z GET /shop 200"
+    tui.play(a, [""], 120, 14)
+    assert len(a.lines) == 4
+    assert a.lines[3].text == "GET /shop 200"
+    assert a.h.ran[len(a.h.ran) - 1] == "docker logs --timestamps --since '2026-12-09T10:00:01.000000000Z' 'aaa111222333' 2>&1"
+    s = tui.play(a, ["t"], 120, 14)
+    assert screen_has(s, "2026-12-09 10:00:02 GET /shop 200")
+    tui.play(a, ["/", "s", "h", "o", "p", "enter"], 120, 14)
+    assert !a.follow
+    assert a.message.starts("Found on line 4")
+    tui.play(a, ["escape"], 120, 14)
+    assert !a.logs
+}
+
+fn test_newer() {
+    had: [docker.log_line] = docker.log_lines("2026-12-09T10:00:01.000000000Z a\n2026-12-09T10:00:01.000000000Z b")
+    more: [docker.log_line] = docker.newer(docker.log_lines("2026-12-09T10:00:01.000000000Z a\n2026-12-09T10:00:01.000000000Z b\n2026-12-09T10:00:01.000000000Z c"), "2026-12-09T10:00:01.000000000Z", 2)
+    assert len(more) == 1
+    assert more[0].text == "c"
+    assert len(had) == 2
+}
+
+fn test_plain() {
+    assert docker.plain("command failed (exit 1): Error: No such container: x") == "Error: No such container: x"
+    assert docker.plain("cannot run docker: not found").contains("isn't here")
+    assert docker.plain("command failed (exit 1): permission denied while trying to connect to the docker API").contains("docker group")
+    assert docker.quoted("it's") == "'it'\\''s'"
+    c: docker.container = docker.container { ports: "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 0.0.0.0:5353->53/udp, 5432/tcp" }
+    assert c.short_ports() == "8080→80 5353→53/udp 5432"
+}
+
+// build again --------------------------------------------------------------
+
+fn test_build_again() {
+    a: app = fake()
+    a.h.answers["[ -f "] = "yes"
+    a.h.answers["docker compose"] = "#1 building web\n#2 DONE 0.4s\n Container web  Started"
+    s: tui.screen = tui.play(a, ["", "down", "b"], 120, 16)
+    assert a.dialog == "build"
+    assert screen_has(s, "Build web of shop again")
+    s = tui.play(a, ["enter"], 120, 16)                   // Build
+    want: str = "docker compose -p 'shop' --project-directory '/srv/shop' -f '/srv/shop/compose.yml' -f '/srv/shop/compose.prod.yml' up -d --build 'web'"
+    assert a.h.ran.has(want)
+    assert a.output
+    assert screen_has(s, "Container web  Started")
+    assert a.message == "Done."
+    tui.play(a, ["escape"], 120, 16)
+    assert !a.output
+}
+
+fn test_pull_and_failure() {
+    a: app = fake()
+    a.h.answers["[ -f "] = "yes"
+    a.h.answers["docker compose"] = "!pull access denied for shop-web"
+    s: tui.screen = tui.play(a, ["", "down", "b", "p"], 120, 16)
+    assert a.h.ran.has("docker compose -p 'shop' --project-directory '/srv/shop' -f '/srv/shop/compose.yml' -f '/srv/shop/compose.prod.yml' pull 'web' && docker compose -p 'shop' --project-directory '/srv/shop' -f '/srv/shop/compose.yml' -f '/srv/shop/compose.prod.yml' up -d 'web'")
+    assert a.alert
+    assert screen_has(s, "failed (exit 1)")
+    assert screen_has(s, "pull access denied")
+}
+
+fn test_build_not_compose() {
+    a: app = fake()
+    tui.play(a, ["", "down", "down", "b"], 120, 16)
+    assert a.dialog == ""
+    assert a.message.contains("wasn't made by Compose")
+}
+
+fn test_compose_file_moved() {
+    if file("main-test-tmp/compose").exists() {
+        file("main-test-tmp/compose").delete()
+    }
+    a: app = fake()
+    a.config = "main-test-tmp/compose"
+    a.h.answers["[ -f "] = "no"
+    a.h.answers["[ -f '/new/shop/compose.yml'"] = "yes"
+    s: tui.screen = tui.play(a, ["", "b"], 120, 16)       // db: its file is gone
+    assert a.dialog == "moved"
+    assert screen_has(s, "isn't at /srv/shop/compose.yml anymore")
+    keys: [str] = "/new/shop/compose.yml".chars()
+    keys[] = "enter"
+    tui.play(a, keys, 120, 16)
+    assert a.dialog == "build"
+    assert a.target.dir == "/new/shop"
+    remembered: {str: str} = docker.moved("main-test-tmp/compose")
+    assert remembered["shop"] == "/new/shop/compose.yml"
+    tui.play(a, ["enter"], 120, 16)
+    assert a.h.ran.has("docker compose -p 'shop' --project-directory '/new/shop' -f '/new/shop/compose.yml' up -d --build 'db'")
+    // the next time, the remembered file is used without asking
+    b: app = fake()
+    b.config = "main-test-tmp/compose"
+    b.h.answers["[ -f "] = "no"
+    b.h.answers["[ -f '/new/shop/compose.yml'"] = "yes"
+    tui.play(b, ["", "b"], 120, 16)
+    assert b.dialog == "build"
+    file("main-test-tmp/compose").delete()
+    folder("main-test-tmp").delete()
+}
+
+// images ---------------------------------------------------------------------
+
+fn images(a: app) {
+    a.h.answers["docker inspect"] = "sha256:aaa /web\nsha256:bbb /db\nsha256:ccc /scratch"
+    a.h.answers["docker images"] = "{\"id\":\"sha256:ccc\",\"repo\":\"alpine\",\"tag\":\"3.23\",\"size\":\"8.41MB\",\"created\":\"2 weeks ago\"}\n{\"id\":\"sha256:aaa\",\"repo\":\"nginx\",\"tag\":\"1.27\",\"size\":\"192MB\",\"created\":\"3 weeks ago\"}\n{\"id\":\"sha256:ddd\",\"repo\":\"nginx\",\"tag\":\"1.25\",\"size\":\"187MB\",\"created\":\"8 months ago\"}\n{\"id\":\"sha256:bbb\",\"repo\":\"postgres\",\"tag\":\"17\",\"size\":\"471MB\",\"created\":\"2 months ago\"}\n{\"id\":\"sha256:eee\",\"repo\":\"<none>\",\"tag\":\"<none>\",\"size\":\"1.5GB\",\"created\":\"1 year ago\"}"
+}
+
+fn test_images() {
+    a: app = fake()
+    images(a)
+    s: tui.screen = tui.play(a, ["", "tab"], 130, 16)
+    assert len(a.imgs) == 5
+    assert a.imgs[0].name() == "<none>"
+    assert screen_has(s, "Images · 5, 2 unused (1.7GB)")
+    assert screen_has(s, "nginx:1.27")
+    assert screen_has(s, "web")
+    s = tui.play(a, ["u"], 130, 16)
+    assert screen_has(s, "Remove the 2 images no container")
+    assert screen_has(s, "1.7GB)?")
+    tui.play(a, ["y", ""], 130, 16)
+    assert a.h.ran.has("docker rmi 'eee'")
+    assert a.h.ran.has("docker rmi 'ddd'")
+    assert a.message == "2 unused images removed."
+}
+
+fn test_remove_image() {
+    a: app = fake()
+    images(a)
+    s: tui.screen = tui.play(a, ["", "tab", "down", "d"], 130, 16)   // alpine:3.23, used by scratch
+    assert screen_has(s, "alpine:3.23 is used by scratch. Remove it anyway?")
+    a.h.answers["docker rmi"] = "!Error response from daemon: conflict: unable to remove repository reference \"alpine:3.23\""
+    tui.play(a, ["y", ""], 130, 16)
+    assert a.alert
+    assert a.message.starts("alpine:3.23: Error response from daemon: conflict")
+    tui.play(a, ["tab"], 130, 16)
+    assert a.tab == 0
+}
+
+fn test_sizes() {
+    assert docker.bytes("22.7MB") == 22700000
+    assert docker.bytes("1.2GB") == 1200000000
+    assert docker.bytes("512kB") == 512000
+    assert docker.bytes("0B") == 0
+    assert docker.size_text(1700000000) == "1.7GB"
+}
+
+fn test_build_fresh() {
+    a: app = fake()
+    a.h.answers["[ -f "] = "yes"
+    tui.play(a, ["", "down", "b", "f"], 120, 16)
+    assert a.h.ran.has("docker compose -p 'shop' --project-directory '/srv/shop' -f '/srv/shop/compose.yml' -f '/srv/shop/compose.prod.yml' build --no-cache --pull 'web' && docker compose -p 'shop' --project-directory '/srv/shop' -f '/srv/shop/compose.yml' -f '/srv/shop/compose.prod.yml' up -d --force-recreate 'web'")
+}
+
+// how containers ended ----------------------------------------------------------
+
+fn test_endings() {
+    asked: docker.container = docker.container { state: "exited", status: "Exited (143) 2 minutes ago" }
+    assert asked.code() == 143
+    assert !asked.failed()
+    assert asked.ending() == "Stopped when asked to (exit 143)."
+    clean: docker.container = docker.container { state: "exited", status: "Exited (0) 5 days ago" }
+    assert !clean.failed()
+    assert clean.ending() == "Ended by itself (exit 0)."
+    bad: docker.container = docker.container { state: "exited", status: "Exited (2) 1 hour ago" }
+    assert bad.failed()
+    assert bad.ending() == "Ended with an error (exit 2): its log says why."
+    killed: docker.container = docker.container { state: "exited", status: "Exited (137) 1 hour ago" }
+    assert killed.failed()
+    assert killed.ending().starts("Killed (exit 137)")
+    up: docker.container = docker.container { state: "running", status: "Up 2 hours" }
+    assert up.code() == -1
+    assert up.ending() == ""
+    looping: docker.container = docker.container { state: "restarting", status: "Restarting (2) 5 seconds ago" }
+    assert looping.code() == 2
+    assert !looping.failed()
+    assert looping.ending() == "Restarting: it failed (exit 2), and Docker keeps starting it again. Its log says why."
+    made: docker.container = docker.container { state: "created", status: "Created" }
+    assert !made.failed()
+    assert made.ending() == "Made, but never started."
+}
+
+fn test_out_of_memory() {
+    h: docker.host = docker.host { fake: true }
+    h.answers["docker ps"] = "{\"id\":\"aaa111222333\",\"name\":\"hungry\",\"state\":\"exited\",\"status\":\"Exited (137) 1 minute ago\"}\n{\"id\":\"bbb111222333\",\"name\":\"slow\",\"state\":\"exited\",\"status\":\"Exited (137) 1 minute ago\"}\n{\"id\":\"ccc111222333\",\"name\":\"asked\",\"state\":\"exited\",\"status\":\"Exited (143) 1 minute ago\"}"
+    h.answers["docker inspect"] = "aaa111222333aaaa true\nbbb111222333bbbb false"
+    all: [docker.container] = docker.containers(h)
+    assert h.ran.has("docker inspect --format '{{.Id}} {{.State.OOMKilled}}' 'aaa111222333' 'bbb111222333'")
+    assert all[1].name == "hungry"
+    assert all[1].oom
+    assert all[1].ending() == "Out of memory: the system killed it (exit 137)."
+    assert !all[2].oom
+    assert !all[0].failed()                          // asked: 143
+}
+
+fn test_ending_shown() {
+    a: app = fake()
+    s: tui.screen = tui.play(a, [""], 120, 16)       // db: Exited (1)
+    assert screen_has(s, "Ended with an error (exit 1): its log says why.")
+}
+
+// one of docker ps's lines, for the picture
+fn ps_line(id: str, name: str, image: str, state: str, status: str, ports: str, project: str): str {
+    files: str = ""
+    dir: str = ""
+    if project != "" {
+        dir = "/srv/${project}"
+        files = "${dir}/compose.yml"
+    }
+    j: json = convert("{}")
+    j["id"] = id
+    j["name"] = name
+    j["image"] = image
+    j["state"] = state
+    j["status"] = status
+    j["ports"] = ports
+    j["created"] = "2026-12-01"
+    j["project"] = project
+    j["service"] = ""
+    if project != "" {
+        j["service"] = name.replace("${project}-", "")
+    }
+    j["files"] = files
+    j["dir"] = dir
+    return "${j}"
+}
+
+// The picture of the README: a shop's containers and others, from a fake
+// Docker. With SCREENSHOT=1 it is written into screenshot.svg:
+//   SCREENSHOT=1 luma test main_test.luma
+fn test_screenshot() {
+    h: docker.host = docker.host { fake: true, name: "web-01" }
+    lines: [str] = [
+        ps_line("9f3c2a7b81de", "shop-web", "nginx:1.27", "running", "Up 3 days", "0.0.0.0:443->443/tcp", "shop"),
+        ps_line("4be81d0c9a27", "shop-api", "shop/api:2.4.1", "running", "Up 3 days (healthy)", "127.0.0.1:8080->8080/tcp", "shop"),
+        ps_line("c07a5e2f6d13", "shop-db", "postgres:17", "running", "Up 3 days", "127.0.0.1:5432->5432/tcp", "shop"),
+        ps_line("1d9e4b7ac350", "shop-cache", "redis:7.4", "running", "Up 3 days", "", "shop"),
+        ps_line("e6f21c8d4b09", "shop-worker", "shop/worker:2.4.1", "exited", "Exited (1) 12 minutes ago", "", "shop"),
+        ps_line("72a0d93e5c1f", "metrics-grafana", "grafana/grafana:11.3", "running", "Up 9 days", "127.0.0.1:3000->3000/tcp", "metrics"),
+        ps_line("b85f17c2e0a4", "metrics-prometheus", "prom/prometheus:v3.0", "running", "Up 9 days", "127.0.0.1:9090->9090/tcp", "metrics"),
+        ps_line("3c4d8e1f2a6b", "backup-once", "alpine:3.23", "exited", "Exited (0) 2 days ago", "", "")
+    ]
+    h.answers["docker ps"] = lines.join("\n")
+    h.answers["docker logs --timestamps --tail"] = "2026-12-09T09:58:12.000000000Z worker started, queue orders\n2026-12-09T09:58:13.000000000Z \e[32mconnected\e[0m to shop-db:5432\n2026-12-09T09:59:40.000000000Z order 10412: invoice sent\n2026-12-09T10:01:02.000000000Z \e[31merror\e[0m: smtp.example.com:587 timed out\n2026-12-09T10:01:02.000000000Z exit 1"
+    a: app = app { h: h }
+    s: tui.screen = tui.play(a, ["", "down", "down", "down", "down", "down", "down"], 118, 17) // shop-worker
+    assert screen_has(s, "Ended with an error (exit 1)")
+    picture: str = s.svg("Luma Containers")
+    assert picture.contains("<svg") && picture.contains(">shop-web<")
+    if env.get("SCREENSHOT") == "1" {
+        file("screenshot.svg").write(picture)
+    }
+}

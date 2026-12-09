@@ -1,0 +1,128 @@
+// Tests of files.luma: paths, sizes, listing and previews, in a folder
+// made for them.
+
+fn test_paths() {
+    assert up("/home/ann") == "/home"
+    assert up("/home/ann/") == "/home"
+    assert up("/home") == "/"
+    assert up("/") == "/"
+    assert up("C:/Users") == "C:/"
+    assert up("C:/") == "C:/"
+    assert up(".") == ".."
+    assert up("..") == "../.."
+    assert up("docs") == "."
+    assert up("docs/2024") == "docs"
+    assert into(".", "docs") == "docs"
+    assert into("/", "home") == "/home"
+    assert into("/home", "ann") == "/home/ann"
+    assert last("/home/ann") == "ann"
+    assert root("/") && root("C:/") && !root("/home")
+}
+
+fn test_sizes() {
+    assert size_text(0) == "0 B"
+    assert size_text(1023) == "1023 B"
+    assert size_text(1024) == "1.0 KB"
+    assert size_text(1536) == "1.5 KB"
+    assert size_text(10 * 1024) == "10 KB"
+    assert size_text(1024 * 1024 - 1) == "1.0 MB"
+    assert size_text(3 * 1024 * 1024 * 1024) == "3.0 GB"
+}
+
+fn test_list_and_peek() {
+    d: folder = folder("files-test-tmp")
+    d.make()
+    defer d.delete() // runs last: defers run from the last one up
+    defer d.clear()
+    d.folder("b-folder").make()
+    d.folder(".hidden-folder").make()
+    d.file("a.txt").write("Tere, õun!\n")
+    d.file("binary").write("x\0y")
+    d.file(".hidden").write("")
+
+    names: [str] = []
+    list("files-test-tmp", false).walk(e) {
+        names[] = "${e.name}:${e.folder}:${e.size}"
+    }
+    assert names.join(" ") == "b-folder:true:0 a.txt:false:12 binary:false:3"
+    assert len(list("files-test-tmp", true)) == 5
+    entries: [entry] = list("files-test-tmp", false)
+    assert entries[1].path == "files-test-tmp/a.txt" && len(entries[1].when) == 16
+
+    t: str, bin: bool = peek("files-test-tmp/a.txt", 11, 4)
+    assert t == "Tere" && !bin
+    t, bin = peek("files-test-tmp/binary", 3, 100)
+    assert t == "" && bin
+    t, bin = peek("files-test-tmp/.hidden", 0, 100)
+    assert t == "" && !bin
+
+    assert len(matching(entries, "")) == 3
+    assert len(matching(entries, "TXT")) == 1
+    assert len(matching(entries, "zzz")) == 0
+}
+
+fn test_sorted() {
+    e: [entry] = [
+        entry { name: "b.txt", size: 10, when: "2026-01-02 10:00" },
+        entry { name: "Docs", folder: true },
+        entry { name: "a.txt", size: 300, when: "2025-05-01 09:00" },
+        entry { name: "C.txt", size: 20, when: "2026-03-01 08:00" },
+        entry { name: "art", folder: true }
+    ]
+    assert order(sorted(e, "name")) == "art Docs a.txt b.txt C.txt"
+    assert order(sorted(e, "size")) == "art Docs a.txt C.txt b.txt"
+    assert order(sorted(e, "time")) == "art Docs C.txt b.txt a.txt"
+}
+
+fn test_cut_and_hex() {
+    assert cut("abcdef", 4) == "abc…"
+    assert cut("ab", 4) == "ab  "
+    assert cut("中文中文", 5) == "中文…"
+    assert cut("õun", 5) == "õun  "
+    assert homely("/home/ann/work", "/home/ann") == "~/work" && homely("/home/ann", "/home/ann") == "~" && homely("/home/anna", "/home/ann") == "/home/anna" && homely("/etc", "") == "/etc"
+    assert tail("/home/ann/notes.txt", 10) == "…notes.txt" && tail("short", 10) == "short" && tail("/a/中文", 4) == "…文" && tail("/a/中文", 5) == "…中文"
+    assert hex("Hi\0") == "00000000  48 69 00                                          Hi."
+    lines: [str] = hex("0123456789abcdefXY").split("\n")
+    assert len(lines) == 2 && lines[1].starts("00000010  58 59 ")
+}
+
+fn test_runnable() {
+    d: folder = folder("files-test-run")
+    d.make()
+    defer d.delete()
+    defer d.clear()
+    d.file("go.sh").write("#!/bin/sh\n")
+    d.file("notes.txt").write("x")
+    if env.os() != "windows" {
+        d.file("go.sh").mode("755")
+        assert runnable("files-test-run/go.sh", false) && !runnable("files-test-run/notes.txt", false)
+    }
+    assert runnable("x/setup.EXE", true) && runnable("x/build.bat", true) && !runnable("x/notes.txt", true)
+}
+
+fn order(es: [entry]): str {
+    out: [str] = []
+    es.walk(x) {
+        out[] = x.name
+    }
+    return out.join(" ")
+}
+
+fn test_places() {
+    ps: [str] = places(false, "/home/ann")
+    assert ps[0] == "/" && ps[1] == "/home/ann"
+    if env.os() == "windows" {
+        assert places(true, "C:/Users/ann")[0] == "C:/" || places(true, "C:/Users/ann")[1] == "C:/"
+    }
+    assert windows_path("D:") == "D:/" && windows_path("C:\\Users\\ann") == "C:/Users/ann"
+}
+
+fn test_editor() {
+    assert editor("code -w", "vim", false) == "code -w" && editor("", "vim", false) == "vim"
+    assert editor("", "", true) == "notepad"
+    if env.os() != "windows" {
+        assert on_path("sh", false) && !on_path("no-such-program-here", false)
+        e: str = editor("", "", false)
+        assert e == "nano" || e == "micro" || e == "editor" || e == "vi"
+    }
+}

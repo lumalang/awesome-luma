@@ -1,0 +1,323 @@
+// dump: a database (or a table) into an .sql file, and an .sql file into
+// a database. Both go a piece at a time (step), so that the screen can say
+// how far it is and escape can stop it.
+//
+// The file is plain SQL, as mysqldump writes it: a DROP and CREATE for
+// each table, its rows as INSERTs of up to 1,000 rows, and the views last.
+// It names no database, so it can go into any one. Files from mysqldump
+// and phpMyAdmin are read too: comments, /*!...*/, DELIMITER.
+import "data"
+
+lock CHUNK: int = 1000
+
+// An export, under way.
+pub obj exporter {
+    path: str = ""
+    dbname: str = ""
+    items: [data.item] = []   // the tables, then the views
+    at: int = 0               // the item being written
+    rows_next: bool = false   // its CREATE is written: its rows are next
+    cols: [str] = []
+    key: str = ""             // its primary key, when it is one column: rows are read by it
+    last: {str: json} = {}    // "key": the last key written
+    offset: int = 0           // without such a key: how far
+    rows: int = 0             // rows written, of all tables
+    done: bool = false
+
+    // doing says what it does now
+    fn doing(): str {
+        if self.done || self.at >= len(self.items) {
+            return "done"
+        }
+        return "${self.items[self.at].name}, ${self.rows} rows written"
+    }
+
+    fn add(text: str) {
+        h: handle = file(self.path).open()
+        h.write(h.size(), text)
+        h.close()
+    }
+
+    // step writes a piece: a CREATE, or a chunk of rows. true when all is
+    // written.
+    fn step(conn: db): bool {
+        if self.done {
+            return true
+        }
+        if self.at >= len(self.items) {
+            self.add("\nSET FOREIGN_KEY_CHECKS = 1;\n-- ${self.rows} rows in all\n")
+            conn.exec("SET time_zone = @luma_tz")
+            self.done = true
+            return true
+        }
+        it: data.item = self.items[self.at]
+        name: str = data.quote(it.name)
+        if it.kind == "view" {
+            made: str = convert(conn.query("SHOW CREATE VIEW ${data.whole(self.dbname, it.name)}")[0]["Create View"])
+            self.add("\n-- The view ${it.name}\nDROP VIEW IF EXISTS ${name};\n${portable(made, self.dbname)};\n")
+            self.at = self.at + 1
+            return false
+        }
+        if !self.rows_next {
+            made: str = convert(conn.query("SHOW CREATE TABLE ${data.whole(self.dbname, it.name)}")[0]["Create Table"])
+            self.add("\n-- The table ${it.name}\nDROP TABLE IF EXISTS ${name};\n${made};\n")
+            cols: [data.column] = data.fields(conn, self.dbname, it.name)
+            self.cols = cols.filter(fn(c) => !c.made).map(fn(c) => c.name)
+            keys: [str] = data.primary(cols)
+            self.key = ""
+            if len(keys) == 1 {
+                self.key = keys[0]
+            }
+            self.last = {}
+            self.offset = 0
+            self.rows_next = true
+            return false
+        }
+        // a chunk of rows
+        list: str = self.cols.map(fn(c) => data.quote(c)).join(", ")
+        sql: str = "SELECT ${list} FROM ${data.whole(self.dbname, it.name)}"
+        values: {str: json} = {}
+        if self.key != "" {
+            if has(self.last, "key") {
+                sql = "${sql} WHERE ${data.quote(self.key)} > :last"
+                values["last"] = self.last["key"]
+            }
+            sql = "${sql} ORDER BY ${data.quote(self.key)} LIMIT ${CHUNK}"
+        } else {
+            sql = "${sql} LIMIT ${CHUNK} OFFSET ${self.offset}"
+        }
+        found: json = conn.query(sql, values)
+        if len(found) > 0 {
+            lines: [str] = []
+            found.walk(row) {
+                cells: [str] = []
+                row.walk(k, v) {
+                    cells[] = dumped(v)
+                }
+                lines[] = "(${cells.join(",")})"
+            }
+            self.add("INSERT INTO ${name} (${list}) VALUES\n${lines.join(",\n")};\n")
+            self.rows = self.rows + len(found)
+            self.offset = self.offset + len(found)
+            if self.key != "" {
+                self.last["key"] = found[len(found) - 1][self.key]
+            }
+        }
+        if len(found) < CHUNK {
+            self.rows_next = false
+            self.at = self.at + 1
+        }
+        return false
+    }
+}
+
+// export starts writing a database into a new file at path: all its
+// tables and views, or the one named only
+pub fn export(conn: db, dbname: str, only: str, path: str, from: str): exporter {
+    if file(path).exists() {
+        throw error(100, "${path} is there already: choose another name")
+    }
+    e: exporter = exporter { path: path, dbname: dbname }
+    all: [data.item] = data.tables(conn, dbname).filter(fn(t) => only == "" || t.name == only)
+    all.filter(fn(t) => t.kind != "view").walk(t) {
+        e.items[] = t
+    }
+    all.filter(fn(t) => t.kind == "view").walk(t) {
+        e.items[] = t
+    }
+    version: str = convert(conn.query("SELECT VERSION() AS v")[0]["v"])
+    what: str = "the database ${dbname}"
+    if only != "" {
+        what = "the table ${only} of ${dbname}"
+    }
+    now: datetime = datetime.now()
+    conn.exec("SET @luma_tz = @@session.time_zone, time_zone = '+00:00'") // TIMESTAMPs as they are kept
+    file(path).write("-- Luma MySQL: ${what}, ${now.format("YYYY-MM-DD hh:mm")}\n-- from ${from}, server ${version}\n-- In again: Luma MySQL's i, or mysql NAME < this file\n\nSET NAMES utf8mb4;\nSET time_zone = '+00:00';\nSET FOREIGN_KEY_CHECKS = 0;\n")
+    return e
+}
+
+// portable gives a view's CREATE without its DEFINER (the one who imports
+// it becomes that) and without the database's name, so that it can go
+// into any database
+pub fn portable(made: str, dbname: str): str {
+    out: str = made
+    at: int = out.index("DEFINER=")
+    upto: int = out.index(" SQL SECURITY")
+    if at >= 0 && upto > at {
+        out = "${out.part(0, at)}${out.part(upto + 1, len(out))}"
+    }
+    return out.replace("${data.quote(dbname)}.", "")
+}
+
+// dumped writes a value for an INSERT of the file: as SQL does, with line
+// breaks as \n, so that a row is a line
+pub fn dumped(v: json): str {
+    if v.kind() != "string" {
+        return data.literal(v)
+    }
+    s: str = convert(v)
+    lit: str = data.literal(v)
+    if lit.starts("X'") {
+        return lit
+    }
+    return "'${s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")}'"
+}
+
+// An import, under way.
+pub obj importer {
+    path: str = ""
+    lines: [str] = []
+    at: int = 0               // the next line to read
+    delim: str = ";"
+    quote: str = ""           // inside '...', "..." or `...`
+    comment: bool = false     // inside /* ... */
+    real: bool = false        // the statement so far has more than comments
+    pieces: [str] = []        // the statement so far
+    first: int = 0            // the line it starts on, from 1
+    statements: int = 0       // run so far
+    done: bool = false
+
+    fn doing(): str {
+        return "line ${self.at} of ${len(self.lines)}, ${self.statements} statements run"
+    }
+
+    // step runs the statements of up to 2,000 lines, or 200 statements:
+    // true when the file is read. A statement the server refuses is an
+    // error that says its line.
+    fn step(conn: db): bool {
+        if self.done {
+            return true
+        }
+        ran: int = 0
+        read: int = 0
+        while self.at < len(self.lines) && ran < 200 && read < 2000 {
+            if len(self.pieces) == 0 {
+                self.first = self.at + 1
+            }
+            found: [str] = self.feed(self.lines[self.at])
+            self.at = self.at + 1
+            read = read + 1
+            found.walk(sql) {
+                self.run(conn, sql)
+                ran = ran + 1
+            }
+        }
+        if self.at >= len(self.lines) {
+            if self.real {
+                self.run(conn, self.pieces.join("\n"))
+            }
+            conn.exec("SET time_zone = @luma_tz, FOREIGN_KEY_CHECKS = 1")
+            self.done = true
+        }
+        return self.done
+    }
+
+    fn run(conn: db, sql: str) {
+        err: error = nil
+        try err {
+            conn.exec(sql)
+        }
+        if err != nil {
+            conn.exec("SET time_zone = @luma_tz, FOREIGN_KEY_CHECKS = 1")
+            self.done = true
+            throw error(100, "line ${self.first}: ${err.message}")
+        }
+        self.statements = self.statements + 1
+    }
+
+    // feed reads a line: the statements it ends
+    fn feed(line: str): [str] {
+        out: [str] = []
+        if self.quote == "" && !self.comment && !self.real {
+            t: str = line.trim()
+            if t == "" || t == "--" || t.starts("-- ") || t.starts("--\t") || t.starts("#") {
+                return out
+            }
+            if t.upper().starts("DELIMITER ") {
+                self.delim = t.part(10, len(t)).trim()
+                self.pieces = []
+                return out
+            }
+        }
+        if self.delim != ";" { // procedures and triggers: a statement ends at a line ending with the delimiter
+            t: str = line.trim()
+            self.real = true
+            if t.ends(self.delim) {
+                self.pieces[] = t.part(0, len(t) - len(self.delim))
+                out[] = self.pieces.join("\n")
+                self.pieces = []
+                self.real = false
+            } else {
+                self.pieces[] = line
+            }
+            return out
+        }
+        chs: [str] = line.chars()
+        n: int = len(chs)
+        start: int = 0
+        end: int = n // where the line's SQL ends: before a -- comment
+        k: int = 0
+        while k < n {
+            c: str = chs[k]
+            if self.comment {
+                if c == "*" && k + 1 < n && chs[k + 1] == "/" {
+                    self.comment = false
+                    k = k + 1
+                }
+            } else if self.quote != "" {
+                if c == "\\" && self.quote != "`" {
+                    k = k + 1 // what comes after \ is the text's
+                } else if c == self.quote {
+                    if k + 1 < n && chs[k + 1] == self.quote {
+                        k = k + 1 // '' is a '
+                    } else {
+                        self.quote = ""
+                    }
+                }
+            } else if c == "'" || c == "\"" || c == "`" {
+                self.quote = c
+                self.real = true
+            } else if c == "/" && k + 1 < n && chs[k + 1] == "*" {
+                self.comment = true
+                if k + 2 < n && chs[k + 2] == "!" {
+                    self.real = true // /*!40101 SET ... */: MySQL runs it
+                }
+                k = k + 1
+            } else if c == "#" || c == "-" && k + 1 < n && chs[k + 1] == "-" && (k + 2 == n || chs[k + 2] == " " || chs[k + 2] == "\t") {
+                end = k
+                stop
+            } else if c == ";" {
+                self.pieces[] = line.part(start, k)
+                if self.real {
+                    out[] = self.pieces.join("\n").trim()
+                }
+                self.pieces = []
+                self.real = false
+                start = k + 1
+            } else if c != " " && c != "\t" && c != "\r" {
+                self.real = true
+            }
+            k = k + 1
+        }
+        if start < end {
+            rest: str = line.part(start, end)
+            if rest.trim() != "" || len(self.pieces) > 0 {
+                self.pieces[] = rest
+            }
+        } else if len(self.pieces) > 0 && self.quote != "" {
+            self.pieces[] = "" // a line break inside a text
+        }
+        return out
+    }
+}
+
+// read_in starts reading the file at path into the database dbname
+pub fn read_in(conn: db, dbname: str, path: str): importer {
+    if !file(path).exists() {
+        throw error(100, "There is no file ${path}.")
+    }
+    lines: [str] = file(path).read()
+    conn.exec("USE ${data.quote(dbname)}")
+    conn.exec("SET @luma_tz = @@session.time_zone")
+    return importer { path: path, lines: lines }
+}

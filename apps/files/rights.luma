@@ -1,0 +1,196 @@
+// rights: the box that sets permission bits (F9): read, write and run
+// for the owner, the group and others, as a grid of boxes to tick, and
+// the three digits chmod writes ("755"), which can be typed as well. It
+// knows nothing of files: the app gives it the bits, and takes them back.
+import "tui"
+
+pub obj rights {
+    bits: [bool] = []        // owner rwx, group rwx, others rwx: nine, after set
+    at: int = 0              // the box the cursor is on: 0..8 the grid, 9 "all inside"
+    folders: bool = false    // folders are among what is set: "all inside" can be ticked
+    inside: bool = false     // set what is in the folders too
+    typed: str = ""          // digits typed so far
+
+    // set shows the bits of a mode, "755" ("" or wrong: none ticked)
+    fn set(mode: str) {
+        self.bits = [false, false, false, false, false, false, false, false, false]
+        if len(mode) != 3 || !mode.matches("[0-7][0-7][0-7]") {
+            return
+        }
+        mode.chars().walk(k, d) {
+            v: int = convert(d)
+            self.bits[k * 3] = v & 4 != 0
+            self.bits[k * 3 + 1] = v & 2 != 0
+            self.bits[k * 3 + 2] = v & 1 != 0
+        }
+    }
+
+    // ready: nine boxes, none ticked, before set
+    fn ready() {
+        if len(self.bits) != 9 {
+            self.set("")
+        }
+    }
+
+    // mode gives the bits ticked as three digits
+    fn mode(): str {
+        self.ready()
+        out: str = ""
+        (0..2).walk(k) {
+            v: int = 0
+            if self.bits[k * 3] {
+                v = v + 4
+            }
+            if self.bits[k * 3 + 1] {
+                v = v + 2
+            }
+            if self.bits[k * 3 + 2] {
+                v = v + 1
+            }
+            out = "${out}${v}"
+        }
+        return out
+    }
+
+    // key: arrows move, space (or x) ticks, digits type the mode, enter
+    // gives "enter", escape "escape"; "" for the others
+    fn key(k: str): str {
+        if k == "enter" || k == "escape" {
+            return k
+        }
+        self.ready()
+        last: int = 8
+        if self.folders {
+            last = 9
+        }
+        if len(k) == 1 && "01234567".contains(k) {
+            self.typed = "${self.typed}${k}"
+            if len(self.typed) == 3 {
+                self.set(self.typed)
+                self.typed = ""
+            }
+            return ""
+        }
+        self.typed = ""
+        if k == " " || k == "x" {
+            if self.at == 9 {
+                self.inside = !self.inside
+            } else {
+                self.bits[self.at] = !self.bits[self.at]
+            }
+        } else if k == "right" && self.at < 9 && self.at % 3 < 2 {
+            self.at = self.at + 1
+        } else if k == "left" && self.at < 9 && self.at % 3 > 0 {
+            self.at = self.at - 1
+        } else if k == "down" || k == "tab" {
+            if self.at < 6 {
+                self.at = self.at + 3
+            } else if self.at < 9 && last == 9 {
+                self.at = 9
+            }
+        } else if k == "up" || k == "shift+tab" {
+            if self.at == 9 {
+                self.at = 6
+            } else if self.at >= 3 {
+                self.at = self.at - 3
+            }
+        }
+        return ""
+    }
+
+    // draw draws the box over the middle of the screen; what: what it is for
+    fn draw(s: tui.screen, what: str) {
+        self.ready()
+        w: int = smaller(larger(56, what.width() + 4), s.w - 4)
+        h: int = 14 // the border, what, 5 lines of grid, 2 of hints, the keys, and space between
+        if self.folders {
+            h = 15
+        }
+        r: tui.rect = s.area().center(w, smaller(h, s.h))
+        s.fill(r, " ", s.theme.normal)
+        inside: tui.rect = s.box(r, "Rights", s.theme.accent)
+        x: int = inside.x + 1
+        y: int = inside.y
+        s.at(x, y, files_cut(what, inside.w - 2), s.theme.title)
+        y = y + 2
+        s.at(x + 10, y, "read  write  run", s.theme.dim)
+        ["owner", "group", "others"].walk(row, who) {
+            s.at(x, y + 1 + row, who, s.theme.normal)
+            (0..2).walk(col) {
+                n: int = row * 3 + col
+                mark: str = "[ ]"
+                if self.bits[n] {
+                    mark = "[x]"
+                }
+                st: tui.style = s.theme.normal
+                if n == self.at {
+                    st = s.theme.selected
+                }
+                s.at(x + 10 + [0, 6, 13][col], y + 1 + row, mark, st)
+            }
+        }
+        shown: str = self.mode()
+        if self.typed != "" {
+            shown = "${self.typed}_"
+        }
+        s.at(x + 32, y + 2, shown, s.theme.title)
+        y = y + 5
+        if self.folders {
+            mark: str = "[ ]"
+            if self.inside {
+                mark = "[x]"
+            }
+            st: tui.style = s.theme.normal
+            if self.at == 9 {
+                st = s.theme.selected
+            }
+            s.at(x, y, mark, st)
+            s.at(x + 4, y, files_cut("and all inside: folders too, files without run", inside.w - 6), s.theme.normal)
+            y = y + 1
+        }
+        y = y + 1
+        s.at(x, y, files_cut("644 files   755 folders, programs   600 private", inside.w - 2), s.theme.dim)
+        s.at(x, y + 1, files_cut("775 a folder the group adds to   777 anyone", inside.w - 2), s.theme.dim)
+        s.at(x, y + 3, files_cut("arrows, space: tick   digits: 755   enter: set   esc", inside.w - 2), s.theme.dim)
+    }
+}
+
+// without_run gives a mode without the run bits: "755" -> "644", for the
+// files in a folder whose rights are set all through
+pub fn without_run(mode: str): str {
+    out: str = ""
+    mode.chars().walk(d) {
+        v: int = convert(d)
+        out = "${out}${v & 6}"
+    }
+    return out
+}
+
+fn files_cut(text: str, w: int): str {
+    if text.width() <= w {
+        return text
+    }
+    out: str = ""
+    n: int = 0
+    text.chars().walk(c) {
+        if n + c.width() < w {
+            out = "${out}${c}"
+            n = n + c.width()
+        }
+    }
+    return "${out}…"
+}
+
+fn larger(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn smaller(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}

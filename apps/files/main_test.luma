@@ -1,0 +1,398 @@
+// Tests of the file manager: keys played to it, on folders made for them.
+import "tui"
+import "files"
+import "panel"
+import "jobs"
+
+// fixture makes main-test-tmp: docs/ with readme.md, notes.txt, data.bin
+// (not text), and gives a manager with it on the left, docs on the right
+fn fixture(): commander {
+    d: folder = folder("main-test-tmp")
+    d.make()
+    d.folder("docs").make()
+    d.folder("docs").file("readme.md").write("inside\n")
+    d.file("notes.txt").write("Hello from notes.\nTere, õun!\n")
+    d.file("data.bin").write("ab\0cd")
+    here: str = convert(folder.current())
+    c: commander = commander {}
+    c.left.open("${here}/main-test-tmp", "")
+    c.right.open("${here}/main-test-tmp/docs", "")
+    return c
+}
+
+fn test_two_panels() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete() // runs last: defers run from the last one up
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, [], 80, 10)
+    assert s.lines()[2].contains("│ ..") && s.lines()[3].contains("docs/") && s.lines()[3].contains("readme.md")
+    assert s.lines()[4].contains("data.bin") && s.lines()[5].contains("notes.txt")
+    assert s.lines()[7].starts(" the folder above: ")
+    assert s.lines()[8].starts("main-test-tmp>")
+    assert s.lines()[9].starts("1Help")
+}
+
+fn test_moving_between_folders() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    tui.play(c, ["down", "enter"], 80, 10)                 // into docs
+    assert c.left.path.ends("/main-test-tmp/docs") && c.left.at == 0
+    tui.play(c, ["backspace"], 80, 10)                      // back up: on docs
+    assert c.left.path.ends("/main-test-tmp") && c.left.all[c.left.at].name == "docs"
+    tui.play(c, ["tab", "enter"], 80, 10)                   // the right panel's ..
+    assert c.active == 1 && c.right.path.ends("/main-test-tmp") && c.right.all[c.right.at].name == "docs"
+}
+
+fn test_marks_and_sorting() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, ["down", "down", "insert", "insert"], 80, 10)
+    assert len(c.left.marked()) == 2
+    assert s.lines()[7] == " 2 marked, 35 B in files"
+    assert s.lines()[4].contains("*data.bin")
+    tui.play(c, ["ctrl+a"], 80, 10)                         // some marked: none
+    assert len(c.left.marks) == 0
+    tui.play(c, ["ctrl+a"], 80, 10)                         // none: all files
+    assert len(c.left.marks) == 2
+    tui.play(c, ["f2"], 80, 10)                             // by size: notes.txt first
+    assert c.left.sort == "size" && c.left.all[2].name == "notes.txt"
+    tui.play(c, ["alt+d"], 80, 10)                          // from notes.txt: data.bin, then docs
+    assert c.left.all[c.left.at].name == "data.bin"
+    tui.play(c, ["alt+d"], 80, 10)
+    assert c.left.all[c.left.at].name == "docs"
+}
+
+fn test_viewer_and_help() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, ["end", "f3"], 80, 10)     // notes.txt
+    assert c.viewing && s.lines()[1].starts("Hello from notes.")
+    s = tui.play(c, ["escape", "up", "enter"], 80, 10)      // data.bin: its bytes
+    assert c.viewing && c.binary && s.lines()[0].contains("data.bin") && s.lines()[1].starts("00000000  61 62 00 63 64")
+    s = tui.play(c, ["q", "f1"], 80, 10)
+    assert c.viewing && s.lines()[1].contains("Luma Files: the keys")
+}
+
+fn test_quick_view() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, ["end", "ctrl+q"], 80, 10)
+    assert s.lines()[0].contains("Quick view: notes.txt") && s.lines()[1].contains("Hello from notes.")
+    s = tui.play(c, ["up", "up"], 80, 10)                   // a folder: its names
+    assert s.lines()[0].contains("Quick view: docs") && s.lines()[1].contains("readme.md")
+}
+
+fn test_command_line() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    keys: [str] = "wc -l".chars()
+    keys[] = "end"
+    keys[] = "pagedown"
+    keys[] = "ctrl+f"
+    s: tui.screen = tui.play(c, keys, 80, 10)
+    assert c.line.value == "wc -l notes.txt "
+    assert s.lines()[8].starts("main-test-tmp> wc -l notes.txt")
+    tui.play(c, ["escape", " "], 80, 10)                    // an empty line: space marks
+    assert c.line.value == "" && len(c.left.marks) == 1
+    assert quoted("my file's.txt", false) == "'my file'\\''s.txt'" && quoted("a b", true) == "\"a b\"" && quoted("plain-1.txt", false) == "plain-1.txt"
+}
+
+fn test_quit_asks() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, ["f10"], 80, 10)
+    assert c.asking && s.lines().join("\n").contains("Quit Luma Files?")
+    tui.play(c, ["n"], 80, 10)
+    assert !c.asking
+    tui.play(c, ["f10", "enter", "down"], 80, 10)          // yes: it ends, and down never comes
+    assert c.left.at == 0
+}
+
+// ticks gives n ticks: the job works in them
+fn ticks(n: int): [str] {
+    out: [str] = []
+    (1..n).walk(k) {
+        out[] = ""
+    }
+    return out
+}
+
+fn test_copy_to_the_other_panel() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, ["end", "f5"], 80, 12)
+    assert c.dialog == "copy" && c.where.line.value == c.right.path
+    assert s.lines().join("\n").contains("Copy \"notes.txt\" to:")
+    keys: [str] = ["enter"]
+    ticks(5).walk(t) {
+        keys[] = t
+    }
+    s = tui.play(c, keys, 80, 12)
+    assert c.job == nil && file("main-test-tmp/docs/notes.txt").read() == "Hello from notes.\nTere, õun!\n"
+    assert s.lines()[9] == " Copied 1 file, 30 B"
+    assert c.right.all[1].name == "notes.txt"                 // the other panel read again
+}
+
+fn test_there_already_asks() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    folder("main-test-tmp/docs").file("notes.txt").write("old")
+    c.right.reread()
+    s: tui.screen = tui.play(c, ["end", "f5", "enter"], 80, 12)
+    j: ?jobs.job = c.job
+    q: str = ""
+    if j != nil {
+        q = j.question
+    }
+    assert q.starts("notes.txt is there already")
+    assert s.lines().join("\n").contains("Overwrite   Skip   All   None   Cancel")
+    s = tui.play(c, ["s", "", ""], 80, 12)                     // s: Skip
+    assert c.job == nil && file("main-test-tmp/docs/notes.txt").read() == "old"
+    assert s.lines()[9].contains("1 skipped")
+    tui.play(c, ["f5", "enter", "enter", "", ""], 80, 12)     // Overwrite is chosen first
+    assert file("main-test-tmp/docs/notes.txt").read() == "Hello from notes.\nTere, õun!\n"
+}
+
+fn test_move_and_rename() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    keys: [str] = ["end", "shift+f6", "ctrl+u"]                // shift+F6: the name, to change
+    "renamed.txt".chars().walk(ch) {
+        keys[] = ch
+    }
+    keys[] = "enter"
+    tui.play(c, keys, 80, 12)
+    assert file("main-test-tmp/renamed.txt").exists() && !file("main-test-tmp/notes.txt").exists()
+    tui.play(c, ["down", "down", "f6", "enter", ""], 80, 12)   // data.bin into docs
+    assert file("main-test-tmp/docs/data.bin").exists() && !file("main-test-tmp/data.bin").exists()
+}
+
+fn test_new_folder_and_delete() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    keys: [str] = ["f7"]
+    "new one".chars().walk(ch) {
+        keys[] = ch
+    }
+    keys[] = "enter"
+    tui.play(c, keys, 80, 12)
+    assert folder("main-test-tmp/new one").exists() && c.left.all[c.left.at].name == "new one"
+    s: tui.screen = tui.play(c, ["up", "f8"], 80, 12)          // docs, with readme.md in it
+    assert s.lines().join("\n").contains("Delete \"docs\", a folder, with all in it?")
+    tui.play(c, ["enter"], 80, 12)                             // Cancel is chosen first
+    assert folder("main-test-tmp/docs").exists()
+    s = tui.play(c, ["f8", "d", ""], 80, 12)                   // d: Delete
+    assert !folder("main-test-tmp/docs").exists() && s.lines()[9] == " Deleted \"docs\""
+    assert c.right.path == c.left.path                         // the right panel showed docs: it went up
+}
+
+fn test_progress_and_cancel() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    big: [str] = []
+    (1..60000).walk(n) {
+        big[] = "line ${n} of a file big enough to be copied in pieces"
+    }
+    folder("main-test-tmp").file("big.txt").write(big)
+    c.left.reread()
+    one: files.entry = files.entry { name: "big.txt", path: "${c.left.path}/big.txt" }
+    j: jobs.job = jobs.copying([one], ["${c.right.path}/big.txt"])
+    j.work(0)                                                  // the first MB
+    c.job = j
+    s: tui.screen = tui.play(c, [], 80, 12)
+    all: str = s.lines().join("\n")
+    assert all.contains("Copying: 1 of 1") && all.contains("1.0 MB of ") && all.contains("Esc cancels")
+    s = tui.play(c, ["escape"], 80, 12)
+    assert c.job == nil && s.lines()[9].starts(" Cancelled") && !file("main-test-tmp/docs/big.txt").exists()
+}
+
+fn test_places() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, ["ctrl+d"], 80, 12)
+    assert c.placing && s.lines().join("\n").contains("Go to")
+    tui.play(c, ["escape"], 80, 12)
+    assert !c.placing
+    if env.os() != "windows" {
+        tui.play(c, ["ctrl+d", "/"], 80, 12)                    // a letter: the first place with it
+        assert !c.placing && c.left.path == "/"
+    }
+}
+
+fn test_blue_theme() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    assert c.theme().normal.bg == ""
+    c.blue = true
+    assert c.theme().normal.bg == "blue" && c.theme().selected.bg == "cyan"
+    s: tui.screen = tui.play(c, [], 80, 12)
+    assert s.lines()[2].contains("│ ..")                       // draws the same, in other colors
+}
+
+fn test_function_keys_without_function_keys() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    tui.play(c, ["alt+0"], 80, 12)                             // alt+0: F10
+    assert c.asking
+    tui.play(c, ["n", "escape", "0"], 80, 12)                  // escape, then 0: F10 too
+    assert c.asking
+    tui.play(c, ["n", "end", "escape", "3"], 80, 12)           // escape, 3: F3 views notes.txt
+    assert c.viewing
+    tui.play(c, ["escape", "l", "s", "escape", "1"], 80, 12)   // escape clears a line: then 1 is typed
+    assert !c.viewing && c.line.value == "1"
+    tui.play(c, ["escape", "f7", "escape", "7"], 80, 12)       // in a dialog a digit is a digit
+    assert c.dialog == "" && !c.viewing && c.line.value == "7"
+}
+
+fn test_built_in_editor() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    keys: [str] = ["end", "f4"]
+    "Hi! ".chars().walk(ch) {
+        keys[] = ch
+    }
+    s: tui.screen = tui.play(c, keys, 80, 12)
+    assert c.editing && s.lines()[1] == "Hi! Hello from notes." && s.lines()[0].contains("notes.txt *")
+    s = tui.play(c, ["f2"], 80, 12)                            // saved, still open
+    assert file("main-test-tmp/notes.txt").read() == "Hi! Hello from notes.\nTere, õun!\n"
+    assert c.editing && !c.ed.changed && s.lines()[11] == " Saved notes.txt"
+    tui.play(c, ["ctrl+f", "ctrl+u", "õ", "enter"], 80, 12)    // find: the cursor on it
+    assert c.ed.row == 1 && c.ed.mark_col == 6 && c.ed.col == 7 && c.ed.selected() == "õ"
+    tui.play(c, ["x", "escape"], 80, 12)                       // a change: it asks
+    assert c.editing && c.ed_asking == "close"
+    tui.play(c, ["d"], 80, 12)                                 // Discard
+    assert !c.editing && file("main-test-tmp/notes.txt").read() == "Hi! Hello from notes.\nTere, õun!\n"
+    s = tui.play(c, ["up", "f4"], 80, 12)                      // data.bin isn't text
+    assert !c.editing && s.lines()[9].contains("isn't text")
+}
+
+fn test_editor_selection_in_files() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    s: tui.screen = tui.play(c, ["end", "f4", "shift+end", "ctrl+c", "ctrl+c", "down", "ctrl+v"], 80, 12)
+    assert c.editing && c.keeps_ctrl_c()                       // ctrl+c copied, twice; it didn't quit
+    assert c.ed.lines[1] == "Tere, õun!Hello from notes."
+    tui.play(c, ["shift+left", "escape"], 80, 12)              // escape drops the selection first
+    assert c.editing && !c.ed.selecting()
+    tui.play(c, ["escape", "d"], 80, 12)                       // then closes: Discard
+    assert !c.editing && !c.keeps_ctrl_c()
+    tui.play(c, ["ctrl+c", "down"], 80, 12)                    // in the panels ctrl+c quits: down never comes
+    assert c.left.all[c.left.at].name == "notes.txt"
+}
+
+fn test_server_without_a_user() {
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    c.user = "ann"
+    keys: [str] = ["ctrl+d", "end", "enter"]                   // the last place: Connect to a server…
+    "ftp://robot.local".chars().walk(ch) {
+        keys[] = ch
+    }
+    keys[] = "enter"
+    s: tui.screen = tui.play(c, keys, 100, 16)
+    assert c.dialog == "user" && c.where.line.value == "anonymous" // FTP's guess, to change or take
+    assert s.lines().join("\n").contains("User name on robot.local")
+    tui.play(c, ["ctrl+u", "enter"], 100, 16)                  // empty: asked again
+    assert c.dialog == "user"
+    tui.play(c, ["escape"], 100, 16)
+    assert c.dialog == "" && c.left.on.local()
+    keys = ["ctrl+d", "end", "enter"]
+    "example.com".chars().walk(ch) {
+        keys[] = ch
+    }
+    keys[] = "enter"
+    tui.play(c, keys, 100, 16)
+    assert c.dialog == "user" && c.where.line.value == "ann"    // SFTP: your name here
+    tui.play(c, ["escape"], 100, 16)
+}
+
+fn test_rights() {
+    if env.os() == "windows" {
+        return
+    }
+    c: commander = fixture()
+    defer folder("main-test-tmp").delete()
+    defer folder("main-test-tmp").clear()
+    file("main-test-tmp/notes.txt").mode("644")
+    s: tui.screen = tui.play(c, ["end", "f9"], 80, 24)            // notes.txt
+    all: str = s.lines().join("\n")
+    assert c.dialog == "rights" && all.contains("Rights") && all.contains("644") && all.contains("owner     [x]   [x]    [ ]")
+    assert !all.contains("and all inside")                         // a file: nothing inside
+    tui.play(c, ["6", "0", "0", "enter"], 80, 24)
+    assert c.dialog == "" && file("main-test-tmp/notes.txt").mode() == "600"
+    assert c.message == "Set the rights of \"notes.txt\" to 600"
+    tui.play(c, ["f9", "right", "right", " ", "enter"], 80, 24)  // tick the owner's run
+    assert file("main-test-tmp/notes.txt").mode() == "700"
+    tui.play(c, ["f9", "escape"], 80, 24)                         // escape: nothing
+    assert c.dialog == "" && file("main-test-tmp/notes.txt").mode() == "700"
+    folder("main-test-tmp/docs").mode("755")
+    file("main-test-tmp/docs/readme.md").mode("644")
+    s = tui.play(c, ["home", "down", "f9"], 80, 24)              // docs/
+    assert s.lines().join("\n").contains("and all inside") && s.lines().join("\n").contains("\"docs\", a folder")
+    tui.play(c, ["7", "7", "5", "down", "down", "down", " ", "enter", ""], 80, 24)
+    assert folder("main-test-tmp/docs").mode() == "775" && file("main-test-tmp/docs/readme.md").mode() == "664"
+    assert c.message.contains("Set the rights of 2 things (775; files inside 664)")
+}
+
+// The picture of the README: two panels on folders made for it, as a
+// terminal shows them. With SCREENSHOT=1 it is written into screenshot.svg:
+//   SCREENSHOT=1 luma test main_test.luma
+fn test_screenshot() {
+    d: folder = folder("shot-tmp")
+    defer folder("shot-tmp").delete()
+    defer folder("shot-tmp").clear()
+    work: folder = d.folder("home/work")
+    work.make()
+    ["src", "docs", "tests"].walk(n) {
+        work.folder(n).make()
+    }
+    work.file("README.md").write("# Shop\n\nThe shop's site and its API.\n")
+    work.file("build.sh").write("#!/bin/sh\nluma build main.luma -o shop\n")
+    work.file("build.sh").mode("755")
+    work.file("main.luma").write("".rpad(4210, "// x\n"))
+    work.file("orders.csv").write("".rpad(184320, "10412,Ann,3,24.50\n"))
+    h: handle = work.file("photo.jpg").open()
+    h.write(2930000, "x")
+    h.close()
+    backup: folder = d.folder("home/backup")
+    backup.make()
+    ["2026-11", "2026-12"].walk(n) {
+        backup.folder(n).make()
+    }
+    z: handle = backup.file("shop-2026-12-01.zip").open()
+    z.write(38400000, "x")
+    z.close()
+    backup.file("notes.txt").write("Tere! Backups go here each night.\n")
+    here: str = convert(folder.current())
+    c: commander = commander {}
+    c.user = "ann"
+    c.left.home = "${here}/shot-tmp/home"
+    c.right.home = c.left.home
+    c.left.open("${here}/shot-tmp/home/work", "")
+    c.right.open("${here}/shot-tmp/home/backup", "")
+    s: tui.screen = tui.play(c, ["down", "down", "down", "down", "insert", "insert"], 100, 17) // two marked
+    shown: str = s.lines().join("\n")
+    assert shown.contains("2 marked") && shown.contains("~/backup")
+    picture: str = s.svg("Luma Files")
+    assert picture.contains("<svg") && picture.contains(">~/work<")
+    if env.get("SCREENSHOT") == "1" {
+        file("screenshot.svg").write(picture)
+    }
+}

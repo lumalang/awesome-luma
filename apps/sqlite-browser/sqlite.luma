@@ -1,0 +1,137 @@
+// sqlite: SQLite databases, in Luma, for Luma's db layer: the file format
+// of SQLite 3, read and written by Luma itself (the folder sqlite/), with
+// no other program or library.
+//
+//   import "sqlite"
+//   conn: db = db.open(sqlite.connect("app.db"))
+//
+// connect takes a file's path (made if it isn't there), or ":memory:" for
+// a database that lives only while the program runs; options after ?:
+// timeout=seconds (how long to wait while another program writes; 5).
+//
+// Rows: INTEGER and REAL are numbers, TEXT is a str, a BLOB is a str of
+// its bytes, NULL is null. Values: str as TEXT, int as INTEGER, float as
+// REAL, bool as 1 or 0, null as NULL, an array or object as its JSON
+// text. exec gives the rows changed; inserted() is last_insert_rowid().
+//
+// The SQL is SQLite's: CREATE/DROP TABLE, INDEX (also on expressions,
+// and partial), VIEW and TRIGGER, ALTER TABLE, INSERT (OR REPLACE, OR
+// IGNORE, ON CONFLICT DO UPDATE / DO NOTHING), UPDATE (also FROM), DELETE,
+// RETURNING, SELECT with joins (LEFT, RIGHT, FULL), GROUP BY, ORDER BY,
+// LIMIT, window functions, UNION, INTERSECT, EXCEPT, VALUES, WITH
+// (RECURSIVE), subqueries (also correlated), foreign keys (PRAGMA
+// foreign_keys = ON), the date and time, JSON and printf functions,
+// json_each and json_tree, PRAGMA, transactions; see
+// https://www.sqlite.org/lang.html. The database may be in WAL mode (PRAGMA
+// journal_mode = wal), as SQLite keeps it. Not yet: jsonb_*.
+
+import "sqlite/store"
+import "sqlite/run"
+import "sqlite/record"
+
+pub obj conn: db.driver {
+    e: run.engine
+
+    fn query(sql: str, params: [json]): [json] {
+        a: run.answer = self.e.run(sql, values(params))
+        rows: [json] = []
+        a.rows.walk(r) {
+            row: json = {}
+            i: int = 0
+            while i < len(r) {
+                row[a.names[i]] = tojson(r[i])
+                i = i + 1
+            }
+            rows[] = row
+        }
+        return rows
+    }
+
+    fn exec(sql: str, params: [json]): db.result {
+        a: run.answer = self.e.run(sql, values(params))
+        return db.result { changed: a.changed, id: self.e.lastid }
+    }
+
+    fn mark(n: int): str {
+        return "?"
+    }
+
+    fn close() {
+        self.e.d.close()
+    }
+}
+
+// connect opens a database: path?options
+pub fn connect(address: str): conn {
+    path: str = address
+    timeout: float = 5.0
+    q: int = address.index("?")
+    if q >= 0 {
+        path = address.part(0, q)
+        address.part(q + 1, len(address)).split("&").walk(o) {
+            eq: int = o.index("=")
+            k: str = o
+            v: str = ""
+            if eq >= 0 {
+                k = o.part(0, eq)
+                v = o.part(eq + 1, len(o))
+            }
+            if k == "timeout" {
+                err: error = nil
+                try err {
+                    timeout = convert(v)
+                }
+                if err != nil || timeout < 0.0 {
+                    db.fail("sqlite: the timeout is seconds, not ${v}")
+                }
+            } else {
+                db.fail("sqlite: no option ${k} (there is timeout)")
+            }
+        }
+    }
+    if path == "" {
+        db.fail("sqlite: connect needs a file's path, or :memory:")
+    }
+    d: store.database = store.open(path)
+    d.p.timeout = timeout
+    return conn { e: run.open(d) }
+}
+
+fn values(params: [json]): [record.value] {
+    out: [record.value] = []
+    params.walk(p) {
+        if p is null {
+            out[] = record.none()
+        } else if p is bool {
+            yes: bool = convert(p)
+            if yes {
+                out[] = record.integer(1)
+            } else {
+                out[] = record.integer(0)
+            }
+        } else if p is int {
+            n: int = convert(p)
+            out[] = record.integer(n)
+        } else if p is float {
+            f: float = convert(p)
+            out[] = record.real(f)
+        } else {
+            s: str = convert(p) // a str; an array or object as its JSON
+            out[] = record.text(s)
+        }
+    }
+    return out
+}
+
+fn tojson(v: record.value): json {
+    if v.kind == record.INTEGER {
+        return v.i
+    }
+    if v.kind == record.REAL {
+        return v.f
+    }
+    if v.kind == record.NULL {
+        return null
+    }
+    return v.s
+}

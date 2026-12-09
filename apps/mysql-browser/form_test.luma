@@ -1,0 +1,136 @@
+// Tests of form.luma: keys played to a form, no server needed.
+import "tui"
+import "data"
+
+fn cols(): [data.column] {
+    return [
+        data.column { name: "id", kind: "int", key: true, auto: true, has_default: true },
+        data.column { name: "name", kind: "varchar(60)" },
+        data.column { name: "city", kind: "varchar(40)", nulls: true, has_default: true },
+        data.column { name: "notes", kind: "text", nulls: true, has_default: true },
+        data.column { name: "stock", kind: "int", dflt: "0", has_default: true },
+        data.column { name: "photo", kind: "blob", nulls: true, bytes: true, has_default: true },
+        data.column { name: "flags", kind: "bit(4)", nulls: true, has_default: true },
+    ]
+}
+
+fn row(): json {
+    return convert("{\"id\": 4, \"name\": \"Jüri\", \"city\": null, \"notes\": \"line one\\nline two\", \"stock\": 3, \"photo\": \"\\u0000PNG\", \"flags\": 5}")
+}
+
+fn play(f: form, keys: [str]) {
+    keys.walk(k) {
+        f.key(k)
+    }
+}
+
+fn typed(text: str): [str] {
+    return text.chars()
+}
+
+fn names_of(f: form): str {
+    n: [str] = []
+    v: [json] = []
+    n, v = f.changes()
+    return n.join(",")
+}
+
+fn test_starts_on_the_first_column_to_type() {
+    f: form = of_row("customers, row 4", cols(), row())
+    assert f.at == 1 && f.fields[1].line.value == "Jüri"
+    assert f.fields[2].null && f.fields[3].many
+    assert f.fields[5].size == 4 && f.fields[5].shown() == "(4 bytes: not changed here)"
+    assert !f.any()
+}
+
+fn test_changing() {
+    f: form = of_row("customers, row 4", cols(), row())
+    keys: [str] = ["ctrl+u"]
+    typed("Jüri Tamm").walk(c) {
+        keys[] = c
+    }
+    keys[] = "down"
+    typed("Tartu").walk(c) {
+        keys[] = c
+    }
+    play(f, keys)
+    assert !f.fields[2].null && f.fields[2].value() == "Tartu"   // typing ends NULL
+    assert names_of(f) == "name,city"
+    n: [str] = []
+    v: [json] = []
+    n, v = f.changes()
+    assert data.literal(v[0]) == "'Jüri Tamm'"
+    play(f, ["ctrl+n"])                                          // NULL again: as it was
+    assert names_of(f) == "name"
+}
+
+fn test_null_and_fixed() {
+    f: form = of_row("t", cols(), row())
+    play(f, ["ctrl+n"])                                          // name: NOT NULL
+    assert f.message == "name can't be NULL."
+    play(f, ["down", "down", "down", "down", "x"])               // photo
+    assert f.at == 5 && f.message == "photo isn't changed here."
+    play(f, ["up", "up"])                                        // stock
+    play(f, ["ctrl+d"])
+    assert f.message.starts("ctrl+d is for a new row")
+}
+
+fn test_text_in_lines() {
+    f: form = of_row("t", cols(), row())
+    play(f, ["down", "down", "a"])                               // notes
+    assert f.message == "This text has lines: ctrl+e changes it."
+    play(f, ["ctrl+e", "ctrl+end", "!", "enter", "t", "h", "r", "e", "e"])
+    assert f.lines
+    play(f, ["escape"])
+    assert !f.lines && f.fields[3].value() == "line one\nline two!\nthree"
+    assert names_of(f) == "notes"
+    s: tui.screen = tui.play(drawn { f: f }, [], 70, 12)
+    assert s.lines().join("\n").contains("•notes") && s.lines().join("\n").contains("line two!↵three")
+}
+
+fn test_bits_go_as_numbers() {
+    f: form = of_row("t", cols(), row())
+    f.at = 6
+    play(f, ["ctrl+u", "9"])
+    n: [str] = []
+    v: [json] = []
+    n, v = f.changes()
+    assert n.join(",") == "flags" && v[0].kind() == "number"
+}
+
+fn test_adding() {
+    f: form = new_row("customers: a new row", cols())
+    assert f.at == 1                                             // name: no default
+    assert f.fields[0].shown() == "(default: the next number)"
+    assert f.fields[4].shown() == "(default: 0)"
+    assert names_of(f) == "name"                                 // name must be given, even empty
+    play(f, typed("Anne"))
+    play(f, ["down", "down", "down", "5"])                       // stock
+    assert names_of(f) == "name,stock"
+    play(f, ["ctrl+d"])                                          // back to its default
+    assert names_of(f) == "name"
+    play(f, ["up", "up", "ctrl+n"])                              // city: NULL itself
+    assert names_of(f) == "name,city"
+}
+
+fn test_leaving() {
+    f: form = of_row("t", cols(), row())
+    assert f.key("escape") == "leave"                            // nothing changed
+    g: form = of_row("t", cols(), row())
+    play(g, ["x"])
+    assert g.key("escape") == "" && g.message.starts("Something is changed")
+    assert g.key("escape") == "leave"
+    h: form = of_row("t", cols(), row())
+    assert h.key("ctrl+s") == "save"
+}
+
+// drawn shows a form on a screen, for the test of what it draws
+obj drawn: tui.app {
+    f: form = form {}
+    fn view(s: tui.screen) {
+        self.f.draw(s, s.area())
+    }
+    fn key(k: str): bool {
+        return true
+    }
+}

@@ -1,0 +1,1398 @@
+// Luma Files: a file manager for the terminal, with two panels. Each shows
+// a folder; tab goes from one to the other, and a command line under them
+// runs commands in the folder of the panel you are in. A panel can show
+// a server's files too, over SFTP or FTP (ctrl+d).
+//
+//   luma run main.luma [--dir=PATH] [--other=PATH]
+import "tui"
+import "files"
+import "panel"
+import "jobs"
+import "site"
+import "rights"
+import "ssh"
+import "ftp"
+
+obj commander: tui.app {
+    left: panel.panel = panel.panel {}
+    right: panel.panel = panel.panel {}
+    active: int = 0               // 0: the left panel, 1: the right
+    line: tui.input = tui.input {}
+    history: [str] = []
+    back: int = 0                 // how far back in the history ctrl+p went
+    quick: bool = false           // the other panel shows the chosen file
+    glance: tui.view = tui.view { wrap: true }
+    viewing: bool = false         // F3: the viewer has the screen
+    reader: tui.view = tui.view { wrap: false }
+    viewed: str = ""              // the path the viewer or the quick view shows
+    text: str = ""
+    binary: bool = false
+    message: str = ""
+    failed: bool = false
+    asking: bool = false          // F10: are you sure?
+    sure: tui.confirm = tui.confirm {}
+    windows: bool = false
+    dialog: str = ""              // "copy", "move", "folder" (asking a path), "delete" (are you sure?)
+    where: tui.ask = tui.ask {}
+    pick: tui.choice = tui.choice {}
+    picked: [files.entry] = []    // what F5, F6 or F8 works on
+    job: ?jobs.job = nil          // a copy, move or delete under way
+    placing: bool = false         // ctrl+d: where to go, a drive or a disk
+    spots: [str] = []
+    spot_list: tui.list = tui.list {}
+    blue: bool = false            // --theme=blue
+    escaped: bool = false         // escape on an empty line: a digit next is a function key
+    editing: bool = false         // F4: the built-in editor is open
+    ed: tui.editor = tui.editor {}
+    edited: str = ""              // the file being edited
+    ed_asking: str = ""           // "find", or "close" (save the changes?)
+    finder: tui.ask = tui.ask {}
+    found: str = ""               // what was found last
+    closer: tui.choice = tui.choice {}
+    edited_on: site.site = site.site {}  // where the edited file is
+    to_on: site.site = site.site {}      // where F5 and F6 go
+    pending: site.site = site.site {}    // the server being connected to
+    pending_panel: int = 0               // the panel it is for
+    user: str = ""                       // the user's name here: the one for servers, unless one is given
+    cert_why: str = ""                   // why an FTPS server's certificate isn't trusted
+    box: rights.rights = rights.rights {} // F9: the rights to set
+
+    // keeps_ctrl_c: in the editor ctrl+c copies; elsewhere it quits
+    fn keeps_ctrl_c(): bool {
+        return self.editing
+    }
+
+    // theme: the terminal's own colors, or --theme=blue, white and cyan on
+    // blue, the look of the file managers of old
+    fn theme(): tui.theme {
+        if !self.blue {
+            return tui.theme {}
+        }
+        return tui.theme {
+            normal: tui.style { fg: "bright cyan", bg: "blue" },
+            title: tui.style { fg: "bright yellow", bg: "blue", bold: true },
+            dim: tui.style { fg: "cyan", bg: "blue" },
+            border: tui.style { fg: "bright cyan", bg: "blue" },
+            accent: tui.style { fg: "bright white", bg: "blue", bold: true },
+            selected: tui.style { fg: "black", bg: "cyan" },
+            alert: tui.style { fg: "bright white", bg: "red", bold: true },
+            cursor: tui.style { fg: "black", bg: "cyan" }
+        }
+    }
+
+    // here gives the panel you are in; there the other one
+    fn here(): panel.panel {
+        if self.active == 0 {
+            return self.left
+        }
+        return self.right
+    }
+
+    fn there(): panel.panel {
+        if self.active == 0 {
+            return self.right
+        }
+        return self.left
+    }
+
+    fn say(text: str, failed: bool) {
+        self.message = text
+        self.failed = failed
+    }
+
+    fn view(s: tui.screen) {
+        s.fill(s.area(), " ", s.theme.normal) // the theme's background, everywhere
+        if self.editing {
+            self.draw_editor(s)
+            return
+        }
+        if self.viewing {
+            self.view_file(s)
+            return
+        }
+        parts: [tui.rect] = s.area().rows([0, 1, 1, 1])
+        sides: [tui.rect] = parts[0].cols([0, 0])
+        if self.quick {
+            self.here().draw(s, sides[self.active], true)
+            self.draw_glance(s, sides[1 - self.active])
+        } else {
+            self.left.draw(s, sides[0], self.active == 0)
+            self.right.draw(s, sides[1], self.active == 1)
+        }
+        if self.message != "" {
+            st: tui.style = s.theme.dim
+            if self.failed {
+                st = s.theme.alert
+            }
+            s.text(parts[1], " ${self.message}", st)
+        } else {
+            s.text(parts[1], " ${self.here().summary()}", s.theme.dim)
+        }
+        self.line.draw(s, parts[2], "${files.last(self.here().path)}> ")
+        self.draw_keys(s, parts[3])
+        if self.placing {
+            self.draw_places(s, sides[self.active])
+        }
+        if self.asking {
+            self.sure.draw(s, "Quit Luma Files?")
+        }
+        if self.dialog == "copy" || self.dialog == "move" {
+            verb: str = "Copy"
+            if self.dialog == "move" {
+                verb = "Move or rename"
+            }
+            self.where.draw(s, "${verb} ${things(self.picked)} to:")
+        } else if self.dialog == "folder" {
+            self.where.draw(s, "A new folder in ${files.homely(self.here().path, self.here().home)}:")
+        } else if self.dialog == "delete" {
+            self.pick.draw(s, "Delete ${things(self.picked)}${with_all(self.picked)}?", ["Delete", "Cancel"])
+        } else if self.dialog == "server" {
+            self.where.draw(s, "Connect to a server: sftp://user@host, ftp://user@host, ftps://... or user@host (SFTP)")
+        } else if self.dialog == "hostkey" {
+            self.pick.draw(s, "${self.pending.host} is new to you. Its key:\n${self.pending.fingerprint()}\nTrust it, if that is the server's key? (It is remembered in ~/.ssh/known_hosts.)", ["Trust", "Cancel"])
+        } else if self.dialog == "plain" {
+            self.pick.draw(s, "${self.pending.host} has no TLS: the password and the files would go over the network unencrypted. Connect anyway?", ["Connect", "Cancel"])
+        } else if self.dialog == "password" {
+            self.where.draw(s, "Password for ${self.pending.name}:")
+        } else if self.dialog == "rights" {
+            what: str = things(self.picked)
+            if len(self.picked) == 1 && self.picked[0].folder {
+                what = "${what}, a folder"
+            }
+            self.box.draw(s, what)
+        } else if self.dialog == "cert" {
+            self.pick.draw(s, "${self.cert_why}\n\nIts key:\n${self.pending.pin()}\n\nTrust this key for ${self.pending.host}? (It is remembered in ~/.config/luma-files/pins.)", ["Trust", "Cancel"])
+        } else if self.dialog == "user" {
+            self.where.draw(s, "User name on ${self.pending.host} (anonymous: a public FTP server):")
+        }
+        j: ?jobs.job = self.job
+        if j != nil {
+            self.draw_job(s, j)
+        }
+    }
+
+    // draw_job draws how far the job got, or its question
+    fn draw_job(s: tui.screen, j: jobs.job) {
+        if j.question != "" {
+            self.pick.draw(s, j.question, ["Overwrite", "Skip", "All", "None", "Cancel"])
+            return
+        }
+        w: int = smaller(60, s.w - 4)
+        r: tui.rect = s.area().center(w, 7)
+        s.fill(r, " ", s.theme.normal)
+        inside: tui.rect = s.box(r, "", s.theme.accent)
+        verb: str = {"copy": "Copying", "move": "Moving", "delete": "Deleting", "mode": "Setting rights"}[j.what]
+        n: int = smaller(j.at + 1, len(j.steps))
+        s.at(inside.x + 1, inside.y, "${verb}: ${n} of ${len(j.steps)}", s.theme.title)
+        c: ?jobs.step = j.current()
+        if c != nil {
+            s.at(inside.x + 1, inside.y + 1, files.tail(files.homely(c.from, self.here().home), inside.w - 2), s.theme.normal)
+        }
+        part: float = convert(j.at)
+        out_of: float = convert(larger(len(j.steps), 1))
+        amount: str = ""
+        if j.total > 0 {
+            part = convert(j.done)
+            out_of = convert(j.total)
+            amount = "${files.size_text(j.done)} of ${files.size_text(j.total)}"
+        }
+        s.bar(tui.rect { x: inside.x + 1, y: inside.y + 2, w: inside.w - 2, h: 1 }, part / out_of, "")
+        s.at(inside.x + 1, inside.y + 4, amount, s.theme.dim)
+        s.at(inside.x + inside.w - 12, inside.y + 4, "Esc cancels", s.theme.dim)
+    }
+
+    // draw_places draws the places to go to, over the panel they are for
+    fn draw_places(s: tui.screen, over: tui.rect) {
+        labels: [str] = []
+        w: int = 12
+        self.spots.walk(p) {
+            l: str = files.homely(p, self.here().home)
+            if p.contains("://") {
+                l = p
+            }
+            labels[] = l
+            w = larger(w, l.width() + 4)
+        }
+        r: tui.rect = over.center(smaller(w, over.w), smaller(len(labels) + 2, over.h))
+        s.fill(r, " ", s.theme.normal)
+        inside: tui.rect = s.box(r, "Go to", s.theme.accent)
+        self.spot_list.draw(s, inside, labels)
+    }
+
+    // key_places: the keys while the places are shown; a letter goes to
+    // the first place that starts with it (a drive on Windows)
+    fn key_places(k: str) {
+        if k == "escape" || k == "ctrl+d" {
+            self.placing = false
+            return
+        }
+        chosen: int = -1
+        if k == "enter" && len(self.spots) > 0 {
+            chosen = self.spot_list.at
+        } else if len(k.chars()) == 1 {
+            self.spots.walk(n, p) {
+                if chosen < 0 && files.homely(p, self.here().home).lower().starts(k.lower()) {
+                    chosen = n
+                }
+            }
+        } else {
+            self.spot_list.key(k, len(self.spots))
+        }
+        if chosen < 0 {
+            return
+        }
+        self.placing = false
+        spot: str = self.spots[chosen]
+        if spot == CONNECT {
+            self.dialog = "server"
+            self.where = tui.ask {}
+            return
+        }
+        if spot.contains("://") {
+            self.connect(spot)
+            return
+        }
+        p: panel.panel = self.here()
+        leave(p)
+        why: str = p.open(spot, "")
+        if why != "" {
+            self.say(why, true)
+        }
+        self.viewed = ""
+    }
+
+    // ---- servers: connect asks what it must, a dialog at a time ----
+
+    // connect connects to a server, typed or saved, for the panel you are in
+    fn connect(address: str) {
+        err: error = nil
+        s: site.site = site.site {}
+        try err {
+            s = site.parse(address, self.user)
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        self.pending = s
+        self.pending_panel = self.active
+        if !s.user_given {
+            self.dialog = "user"
+            self.where = tui.ask {}
+            self.where.line.set(s.user) // the guess: enter takes it
+            return
+        }
+        self.start_pending()
+    }
+
+    // start_pending connects to the server being connected to, and asks
+    // what it must next
+    fn start_pending() {
+        s: site.site = self.pending
+        err: error = nil
+        try err {
+            s.start(self.here().home)
+        }
+        if err != nil {
+            changed: bool = s.trust != "" && err.message.contains("not the pinned")
+            if err.code == ftp.UNSAFE {
+                self.dialog = "plain"
+                self.pick = tui.choice { at: 1 }
+            } else if err.code == ftp.CERTIFICATE || changed {
+                self.cert_why = err.message.replace("ftp: ", "")
+                if changed {
+                    self.cert_why = "Its certificate's key isn't the one you trusted before. A renewed certificate can have a new key, but another machine pretending to be ${s.host} would too."
+                }
+                fault: error = nil
+                try fault {
+                    s.start_any() // to see its key
+                }
+                if fault != nil {
+                    self.say("${s.name}: ${fault.message}", true)
+                    return
+                }
+                self.dialog = "cert"
+                self.pick = tui.choice { at: 1 }
+            } else {
+                self.say("${s.name}: ${err.message}", true)
+            }
+            return
+        }
+        known: str = s.known()
+        if known == "changed" {
+            s.close()
+            self.say("${s.host}'s key has CHANGED since you were there (${s.fingerprint()}): it may be another machine, not connecting. If the server was set up anew, take its line out of ~/.ssh/known_hosts.", true)
+            return
+        }
+        if known == "new" {
+            self.dialog = "hostkey"
+            self.pick = tui.choice { at: 1 }
+            return
+        }
+        self.log_in()
+    }
+
+    // log_in: SFTP with a key in ~/.ssh that has no password, if one is
+    // taken; anonymous FTP; else the password is asked
+    fn log_in() {
+        s: site.site = self.pending
+        err: error = nil
+        taken: bool = false
+        try err {
+            if s.kind == "sftp" {
+                taken = s.try_keys(self.here().home)
+            } else if s.user == "anonymous" {
+                s.login("luma@", "")
+                taken = true
+            }
+        }
+        if taken {
+            self.connected()
+            return
+        }
+        self.dialog = "password"
+        self.where = tui.ask {}
+        self.where.line.secret = true
+    }
+
+    // with_password logs in with the password typed; a wrong one is asked again
+    fn with_password(password: str) {
+        s: site.site = self.pending
+        err: error = nil
+        try err {
+            s.login(password, self.here().home)
+        }
+        if err == nil {
+            self.connected()
+            return
+        }
+        if err.code == ssh.LOGIN || err.code == ftp.LOGIN {
+            self.say("${s.name}: the password isn't right", true)
+            self.dialog = "password"
+            self.where = tui.ask {}
+            self.where.line.secret = true
+            return
+        }
+        s.close()
+        self.say("${s.name}: ${err.message}", true)
+    }
+
+    // connected: the panel shows the server's home folder, and the server
+    // is remembered for ctrl+d (without the password)
+    fn connected() {
+        s: site.site = self.pending
+        p: panel.panel = self.left
+        if self.pending_panel == 1 {
+            p = self.right
+        }
+        leave(p)
+        p.on = s
+        p.marks = {}
+        why: str = p.open(s.home, "")
+        if why != "" {
+            self.say(why, true)
+            return
+        }
+        site.save_server(p.home, s.address)
+        self.say("Connected to ${s.name} (${s.kind}${secure(s)})", false)
+        self.viewed = ""
+    }
+
+    // draw_keys draws the bar of function keys: the number, then what it does
+    fn draw_keys(s: tui.screen, r: tui.rect) {
+        keys: [str] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+        names: [str] = ["Help", "Sort", "View", "Edit", "Copy", "Move", "Folder", "Delete", "Rights", "Quit"]
+        each: int = r.w / len(keys)
+        keys.walk(k, n) {
+            x: int = r.x + k * each
+            room: int = each - len(n) - 1 // the name fills the rest of its cell but a space, cut if it must be
+            s.at(x, r.y, n, s.theme.normal)
+            if room > 0 {
+                s.at(x + len(n), r.y, names[k].rpad(room).part(0, room), s.theme.selected)
+            }
+        }
+    }
+
+    // draw_glance draws the quick view: the chosen file's text, or a
+    // folder's names
+    fn draw_glance(s: tui.screen, r: tui.rect) {
+        c: ?files.entry = self.here().chosen()
+        if c == nil {
+            s.box(r, "")
+            return
+        }
+        inside: tui.rect = s.box(r, "Quick view: ${c.name}", s.theme.border)
+        self.load(c, 32768)
+        if self.binary {
+            self.glance.draw(s, inside, "(not text: ${files.size_text(c.size)}; F3 shows its bytes)", s.theme.dim)
+        } else {
+            self.glance.draw(s, inside, self.text)
+        }
+    }
+
+    // view_file draws the viewer: the whole screen for one file
+    fn view_file(s: tui.screen) {
+        parts: [tui.rect] = s.area().rows([1, 0, 1])
+        what: str = ""
+        if self.binary {
+            what = "  (bytes, the first 64 KB)"
+        }
+        s.text(parts[0], " ${files.tail(self.viewed, s.w - what.width() - 2)}${what}", s.theme.title)
+        self.reader.draw(s, parts[1], self.text)
+        s.text(parts[2], " ↑↓ pageup pagedown home end  w wrap  esc, F3 or q back", s.theme.dim)
+    }
+
+    // load reads what the viewer or the quick view shows, once for each
+    // entry: a file's start (at most max bytes, as hex if it isn't text),
+    // or the names in a folder
+    fn load(e: files.entry, max: int) {
+        if e.path == self.viewed {
+            return
+        }
+        self.viewed = e.path
+        self.glance.top = 0
+        self.reader.top = 0
+        self.binary = false
+        err: error = nil
+        if e.folder {
+            inner: [files.entry] = []
+            try err {
+                inner = self.here().on.list(e.path, self.here().hidden)
+            }
+            names: [str] = []
+            inner.walk(x) {
+                if x.folder {
+                    names[] = "${x.name}/"
+                } else {
+                    names[] = x.name
+                }
+            }
+            self.text = names.join("\n")
+            if len(names) == 0 {
+                self.text = "(empty)"
+            }
+        } else {
+            text: str = ""
+            binary: bool = false
+            on: site.site = self.here().on
+            try err {
+                text, binary = peek(on, e, max)
+            }
+            self.text = text
+            if binary {
+                self.binary = true
+                try err {
+                    self.text = files.hex(on.head(e.path, 65536))
+                }
+            }
+        }
+        if err != nil {
+            self.text = "(${err.message})"
+        }
+    }
+
+    fn key(k: str): bool {
+        k = self.function_key(k)
+        self.message = ""
+        if self.asking {
+            answer: str = self.sure.key(k)
+            self.asking = answer == ""
+            if answer == "yes" {
+                leave(self.left)
+                leave(self.right)
+            }
+            return answer != "yes"
+        }
+        j: ?jobs.job = self.job
+        if j != nil {
+            if j.question != "" {
+                answer: str = self.pick.key(k, ["Overwrite", "Skip", "All", "None", "Cancel"])
+                if answer == "escape" {
+                    answer = "Cancel"
+                }
+                if answer != "" {
+                    j.answer(answer)
+                    self.pick = tui.choice {}
+                }
+            } else if k == "escape" {
+                j.cancel()
+            }
+            if j.finished() {
+                self.finish(j)
+            }
+            return true
+        }
+        if self.editing {
+            self.key_editor(k)
+            return true
+        }
+        if self.dialog != "" {
+            self.key_dialog(k)
+            return true
+        }
+        if self.placing {
+            self.key_places(k)
+            return true
+        }
+        if self.viewing {
+            if k == "escape" || k == "f3" || k == "q" || k == "f10" {
+                self.viewing = false
+            } else if k == "w" {
+                self.reader.wrap = !self.reader.wrap
+            } else {
+                self.reader.key(k)
+            }
+            return true
+        }
+        p: panel.panel = self.here()
+        typed: bool = self.line.value != ""
+        if k == "f10" {
+            self.sure.yes = true
+            self.asking = true
+        } else if k == "tab" {
+            self.active = 1 - self.active
+        } else if k == "enter" {
+            if typed {
+                self.run(self.line.value.trim())
+            } else {
+                self.enter()
+            }
+        } else if k == "f1" {
+            self.viewed = "Keys"
+            self.text = HELP
+            self.binary = false
+            self.reader.top = 0
+            self.viewing = true
+        } else if k == "f3" {
+            self.show()
+        } else if k == "f4" {
+            self.edit_here()
+        } else if k == "shift+f4" {
+            self.edit()
+        } else if k == "f5" || k == "f6" || k == "shift+f6" {
+            self.start_dialog(k)
+        } else if k == "f7" {
+            self.dialog = "folder"
+            self.where = tui.ask {}
+        } else if k == "f8" || (k == "delete" && !typed) {
+            self.picked = p.marked()
+            if len(self.picked) > 0 {
+                self.dialog = "delete"
+                self.pick = tui.choice { at: 1 } // Cancel: the safe answer
+            }
+        } else if k == "f9" {
+            self.start_rights()
+        } else if k == "f2" || k == "ctrl+s" {
+            p.sort = {"name": "size", "size": "time", "time": "name"}[p.sort]
+            p.reread()
+            self.say("sorted by ${p.sort}", false)
+        } else if k == "ctrl+d" {
+            self.spots = files.places(self.windows, self.here().home)
+            site.saved_servers(self.here().home).walk(a) {
+                self.spots[] = a
+            }
+            self.spots[] = CONNECT
+            self.spot_list = tui.list {}
+            self.spots.walk(n, sp) {
+                if self.here().path.starts(sp) && sp.width() > self.spots[self.spot_list.at].width() {
+                    self.spot_list.at = n // the place this panel is in
+                }
+            }
+            self.placing = true
+        } else if k == "ctrl+q" {
+            self.quick = !self.quick
+            self.viewed = ""
+        } else if k == "ctrl+r" {
+            self.reread()
+        } else if k == "ctrl+u" {
+            swap: panel.panel = self.left
+            self.left = self.right
+            self.right = swap
+        } else if k == "ctrl+t" {
+            p.hidden = !p.hidden
+            p.reread()
+        } else if k == "ctrl+a" {
+            p.mark_all()
+        } else if k == "insert" || (k == " " && !typed) {
+            p.mark()
+        } else if k.starts("alt+") && len(k.chars()) == 5 {
+            p.jump(k.part(4, len(k)))
+        } else if (k == "backspace" && !typed) || k == "ctrl+pageup" {
+            self.up()
+        } else if k == "ctrl+p" || k == "ctrl+n" {
+            self.recall(k == "ctrl+p")
+        } else if k == "ctrl+f" {
+            c: ?files.entry = p.chosen()
+            if c != nil && c.name != ".." {
+                before: str = self.line.value
+                if before != "" && !before.ends(" ") {
+                    before = "${before} "
+                }
+                self.line.set("${before}${quoted(c.name, self.windows)} ")
+            }
+        } else if k == "escape" {
+            self.escaped = !typed // escape, then 1 to 0: F1 to F10
+            self.line.clear()
+        } else if (k == "home" || k == "end" || k == "left" || k == "right") && typed {
+            self.line.key(k)
+        } else if !p.key(k) {
+            self.line.key(k)
+        }
+        return true
+    }
+
+    // function_key: alt+1 to alt+0, and escape then 1 to 0 on an empty
+    // command line, are F1 to F10, for terminals that keep some function
+    // keys for themselves (GNOME Terminal opens its menu with F10, and its
+    // help with F1)
+    fn function_key(k: str): str {
+        was: bool = self.escaped
+        self.escaped = false
+        digit: str = k
+        if k.starts("alt+") {
+            digit = k.part(4, len(k))
+        } else if !was || self.dialog != "" || self.job != nil || self.placing || self.asking {
+            return k
+        }
+        if len(digit) != 1 || !"0123456789".contains(digit) {
+            return k
+        }
+        if digit == "0" {
+            return "f10"
+        }
+        return "f${digit}"
+    }
+
+    // start_dialog asks where F5 copies to, or F6 moves to: the other
+    // panel's folder; the name, when both show the same folder (F6
+    // renames then), or for shift+F6
+    fn start_dialog(k: str) {
+        self.picked = self.here().marked()
+        if len(self.picked) == 0 {
+            return
+        }
+        self.dialog = "copy"
+        if k != "f5" {
+            self.dialog = "move"
+        }
+        dest: str = self.there().path
+        self.to_on = self.there().on
+        same: bool = site.same_place(self.here().on, self.there().on)
+        if len(self.picked) == 1 && (k == "shift+f6" || (dest == self.here().path && same)) {
+            dest = files.into(self.here().path, self.picked[0].name)
+            self.to_on = self.here().on
+        }
+        self.where = tui.ask {}
+        self.where.line.set(dest)
+    }
+
+    // start_rights opens the rights box (F9) on the marked entries, with
+    // the bits of the first
+    fn start_rights() {
+        p: panel.panel = self.here()
+        self.picked = p.marked()
+        if len(self.picked) == 0 {
+            return
+        }
+        if p.on.local() && self.windows {
+            self.say("Windows has no such rights (read, write, run for owner, group, others); on a server, F9 sets them", true)
+            return
+        }
+        first: files.entry = self.picked[0]
+        mode: str = ""
+        err: error = nil
+        try err {
+            mode = p.on.mode_of(first.path, first.folder)
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        if mode == "" { // the server doesn't say: the usual ones
+            mode = "644"
+            if first.folder {
+                mode = "755"
+            }
+        }
+        folders: bool = false
+        self.picked.walk(e) {
+            if e.folder {
+                folders = true
+            }
+        }
+        self.box = rights.rights { folders: folders }
+        self.box.set(mode)
+        self.dialog = "rights"
+    }
+
+    // key_dialog: the keys while a dialog asks
+    fn key_dialog(k: str) {
+        if self.dialog == "rights" {
+            done: str = self.box.key(k)
+            if done == "escape" {
+                self.dialog = ""
+            } else if done == "enter" {
+                self.dialog = ""
+                err: error = nil
+                try err {
+                    self.begin(jobs.moding(self.picked, self.box.mode(), self.box.inside, self.here().on))
+                }
+                if err != nil {
+                    self.say(err.message, true)
+                }
+            }
+            return
+        }
+        if self.dialog == "delete" {
+            answer: str = self.pick.key(k, ["Delete", "Cancel"])
+            if answer == "Delete" {
+                self.dialog = ""
+                err: error = nil
+                try err {
+                    self.begin(jobs.deleting(self.picked, self.here().on))
+                }
+                if err != nil {
+                    self.say(err.message, true)
+                }
+            } else if answer != "" {
+                self.dialog = ""
+            }
+            return
+        }
+        if self.dialog == "hostkey" || self.dialog == "plain" || self.dialog == "cert" {
+            yes: str = {"hostkey": "Trust", "plain": "Connect", "cert": "Trust"}[self.dialog]
+            answer: str = self.pick.key(k, [yes, "Cancel"])
+            if answer == "" {
+                return
+            }
+            what: str = self.dialog
+            self.dialog = ""
+            if answer != yes {
+                self.pending.close()
+                return
+            }
+            err: error = nil
+            try err {
+                if what == "hostkey" {
+                    self.pending.remember()
+                } else if what == "cert" {
+                    self.pending.save_pin(self.here().home)
+                } else {
+                    self.pending.start_plain()
+                }
+            }
+            if err != nil && what == "plain" {
+                self.say("${self.pending.name}: ${err.message}", true)
+                return
+            }
+            self.log_in()
+            return
+        }
+        done: str = self.where.key(k)
+        if done == "escape" {
+            self.dialog = ""
+            return
+        }
+        if done != "enter" {
+            return
+        }
+        answer: str = self.where.line.value.trim()
+        what: str = self.dialog
+        self.dialog = ""
+        if what == "folder" {
+            self.make_folder(answer)
+            return
+        }
+        if what == "server" {
+            if answer != "" {
+                self.connect(answer)
+            }
+            return
+        }
+        if what == "password" {
+            self.with_password(self.where.line.value)
+            return
+        }
+        if what == "user" {
+            if answer == "" {
+                self.dialog = "user" // a name is needed: ask again (escape cancels)
+                return
+            }
+            self.pending.named(answer)
+            self.pending.user_given = true
+            self.start_pending()
+            return
+        }
+        a: site.site = self.here().on
+        b: site.site = self.to_on
+        same: bool = site.same_place(a, b)
+        if !a.local() && !b.local() && (!same || what == "copy") {
+            self.say("from a server to a server: copy to this computer first", true)
+            return
+        }
+        here: str = self.here().path
+        dest: str = whole(here, answer)
+        if !b.local() {
+            dest = remote_path(here, answer)
+        }
+        to: [str] = []
+        why: str = ""
+        err: error = nil
+        try err {
+            to, why = jobs.targets(self.picked, dest, b, same)
+            if why == "" {
+                if what == "copy" {
+                    self.begin(jobs.copying(self.picked, to, a, b))
+                } else {
+                    self.begin(jobs.moving(self.picked, to, a, b))
+                }
+            }
+        }
+        if err != nil {
+            why = err.message
+        }
+        if why != "" {
+            self.say(why, true)
+        }
+    }
+
+    // make_folder makes a folder of that name in the panel's folder, and
+    // puts the cursor on it
+    fn make_folder(name: str) {
+        if name == "" {
+            return
+        }
+        p: panel.panel = self.here()
+        path: str = whole(p.path, name)
+        if !p.on.local() {
+            path = remote_path(p.path, name)
+        }
+        err: error = nil
+        there: bool = false
+        try err {
+            there = p.on.exists(path)
+        }
+        if there {
+            self.say("${name} is there already", true)
+            return
+        }
+        try err {
+            p.on.make(path)
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        first: str = name.split("/")[0]
+        p.open(p.path, first)
+        self.there().reread()
+    }
+
+    // begin starts a job: it works in the ticks, a little at a time
+    fn begin(j: jobs.job) {
+        self.job = j
+        self.pick = tui.choice {}
+        j.work(40)
+        if j.finished() {
+            self.finish(j)
+        }
+    }
+
+    // finish ends a job: says what was done, and reads both folders again
+    fn finish(j: jobs.job) {
+        self.job = nil
+        verb: str = {"copy": "Copied", "move": "Moved", "delete": "Deleted", "mode": "Set the rights of"}[j.what]
+        said: str = "${verb} ${things(self.picked)}"
+        if j.what == "mode" {
+            said = "${said} to ${self.box.mode()}"
+            if len(j.steps) > len(self.picked) {
+                said = "Set the rights of ${len(j.steps)} things (${self.box.mode()}; files inside ${rights.without_run(self.box.mode())})"
+            }
+        }
+        if j.what == "copy" {
+            said = "Copied ${j.copied} files, ${files.size_text(j.copied_bytes)}"
+            if j.copied == 1 {
+                said = "Copied 1 file, ${files.size_text(j.copied_bytes)}"
+            }
+        }
+        if j.skipped > 0 {
+            said = "${said}; ${j.skipped} skipped, as they were there already"
+        }
+        if j.cancelled {
+            said = "Cancelled: ${j.at} of ${len(j.steps)} steps were done"
+        }
+        if len(j.failed) > 0 {
+            said = "${said}; ${len(j.failed)} left out: ${j.failed[0]}"
+        }
+        self.say(said, len(j.failed) > 0 || j.cancelled)
+        self.here().marks = {}
+        self.reread()
+    }
+
+    fn tick(): bool {
+        j: ?jobs.job = self.job
+        if j != nil && j.question == "" {
+            j.work(40)
+            if j.finished() {
+                self.finish(j)
+            }
+        }
+        return true
+    }
+
+    // tick_seconds: ticks only while a job works
+    fn tick_seconds(): float {
+        j: ?jobs.job = self.job
+        if j != nil && j.question == "" {
+            return 0.01
+        }
+        return 0.0
+    }
+
+    // enter opens the chosen folder; a program is run, any other file
+    // shown in the viewer
+    fn enter() {
+        p: panel.panel = self.here()
+        c: ?files.entry = p.chosen()
+        if c == nil {
+            return
+        }
+        if c.name == ".." {
+            self.up()
+        } else if c.folder {
+            self.go(p, c.path, "")
+        } else if p.on.local() && files.runnable(c.path, self.windows) {
+            if self.windows {
+                self.run(quoted(c.name, true))
+            } else {
+                self.run("./${quoted(c.name, false)}")
+            }
+        } else {
+            self.show()
+        }
+    }
+
+    fn up() {
+        p: panel.panel = self.here()
+        if !files.root(p.path) {
+            self.go(p, files.up(p.path), files.last(p.path))
+        }
+    }
+
+    fn go(p: panel.panel, path: str, chosen: str) {
+        why: str = p.open(path, chosen)
+        if why != "" {
+            self.say(why, true)
+        }
+        self.viewed = ""
+    }
+
+    // show opens the viewer on the chosen file (enters a folder)
+    fn show() {
+        c: ?files.entry = self.here().chosen()
+        if c == nil {
+            return
+        }
+        if c.folder {
+            self.enter()
+            return
+        }
+        self.viewed = ""
+        self.load(c, 1048576)
+        self.viewing = true
+    }
+
+    // edit opens the chosen file in the editor ($VISUAL, $EDITOR, else vi,
+    // or Notepad on Windows), on the terminal
+    // edit_here opens the chosen file in the built-in editor
+    fn edit_here() {
+        c: ?files.entry = self.here().chosen()
+        if c == nil || c.folder {
+            return
+        }
+        if c.size > EDIT_MAX {
+            self.say("${c.name} is too big for this editor (${files.size_text(c.size)}); shift+F4 opens yours", true)
+            return
+        }
+        text: str = ""
+        binary: bool = false
+        err: error = nil
+        on: site.site = self.here().on
+        try err {
+            text, binary = peek(on, c, EDIT_MAX)
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return
+        }
+        if binary {
+            self.say("${c.name} isn't text: F3 shows its bytes", true)
+            return
+        }
+        self.ed = tui.editor {}
+        self.ed.set(text)
+        self.edited = c.path
+        self.edited_on = on
+        self.ed_asking = ""
+        self.editing = true
+    }
+
+    // draw_editor: the name and where the cursor is, the text, the keys
+    fn draw_editor(s: tui.screen) {
+        parts: [tui.rect] = s.area().rows([1, 0, 1])
+        mark: str = ""
+        if self.ed.changed {
+            mark = " *"
+        }
+        where: str = "line ${self.ed.row + 1}/${len(self.ed.lines)}, column ${self.ed.col + 1} "
+        shown: str = files.homely(self.edited, self.here().home)
+        if !self.edited_on.local() {
+            shown = "${self.edited_on.name}:${self.edited}"
+        }
+        name: str = files.tail(shown, s.w - where.width() - 4)
+        s.fill(parts[0], " ", s.theme.selected)
+        s.at(0, 0, " ${name}${mark}", s.theme.selected)
+        s.at(s.w - where.width(), 0, where, s.theme.selected)
+        self.ed.draw(s, parts[1])
+        if self.message != "" {
+            st: tui.style = s.theme.dim
+            if self.failed {
+                st = s.theme.alert
+            }
+            s.text(parts[2], " ${self.message}", st)
+        } else {
+            s.text(parts[2], " F2 save  Esc close  shift+arrows select  ctrl+c/x/v copy/cut/paste  ctrl+z undo", s.theme.dim)
+        }
+        if self.ed_asking == "find" {
+            self.finder.draw(s, "Find:")
+        } else if self.ed_asking == "close" {
+            self.closer.draw(s, "Save the changes to ${files.last(self.edited)}?", ["Save", "Discard", "Cancel"])
+        }
+    }
+
+    // key_editor: the keys while the editor is open
+    fn key_editor(k: str) {
+        if self.ed_asking == "find" {
+            done: str = self.finder.key(k)
+            if done == "enter" {
+                self.found = self.finder.line.value
+                if !self.ed.find(self.found) {
+                    self.say("\"${self.found}\" isn't there", true)
+                }
+            }
+            if done != "" {
+                self.ed_asking = ""
+            }
+            return
+        }
+        if self.ed_asking == "close" {
+            answer: str = self.closer.key(k, ["Save", "Discard", "Cancel"])
+            if answer == "Save" {
+                self.ed_asking = ""
+                if self.save_edit() {
+                    self.close_editor()
+                }
+            } else if answer == "Discard" {
+                self.close_editor()
+            } else if answer != "" {
+                self.ed_asking = ""
+            }
+            return
+        }
+        if k == "f2" || k == "ctrl+s" {
+            self.save_edit()
+        } else if k == "escape" && self.ed.selecting() {
+            self.ed.unselect()
+        } else if k == "escape" || k == "f10" || k == "f4" {
+            if self.ed.changed {
+                self.closer = tui.choice {}
+                self.ed_asking = "close"
+            } else {
+                self.close_editor()
+            }
+        } else if k == "ctrl+f" || k == "f7" {
+            self.finder = tui.ask {}
+            self.finder.line.set(self.found)
+            self.ed_asking = "find"
+        } else {
+            self.ed.key(k)
+        }
+    }
+
+    // save_edit writes the text back; false if it couldn't
+    fn save_edit(): bool {
+        err: error = nil
+        try err {
+            self.edited_on.write(self.edited, self.ed.text())
+        }
+        if err != nil {
+            self.say(err.message, true)
+            return false
+        }
+        self.ed.saved()
+        self.say("Saved ${files.last(self.edited)}", false)
+        return true
+    }
+
+    fn close_editor() {
+        self.editing = false
+        self.ed_asking = ""
+        self.message = ""
+        self.reread()
+    }
+
+    // edit opens the chosen file in your own editor (shift+F4)
+    fn edit() {
+        c: ?files.entry = self.here().chosen()
+        if c == nil || c.folder {
+            return
+        }
+        if !self.here().on.local() {
+            self.say("your own editor works on files here: F4 edits on the server", true)
+            return
+        }
+        editor: str = files.editor(env.get("VISUAL"), env.get("EDITOR"), self.windows)
+        args: [str] = []
+        editor.split(" ").walk(a) {
+            if a != "" {
+                args[] = a
+            }
+        }
+        args[] = c.path
+        err: error = nil
+        try err {
+            tui.program(args)
+        }
+        if err != nil {
+            self.say("${err.message} (VISUAL or EDITOR says which editor to use)", true)
+        }
+        self.viewed = ""
+        self.reread()
+    }
+
+    // run runs a command line in the folder of the panel you are in, on
+    // the terminal, and waits for Enter before coming back
+    fn run(command: str) {
+        if command == "" {
+            return
+        }
+        self.history[] = command
+        self.back = 0
+        self.line.clear()
+        dir: str = self.here().path
+        on: site.site = self.here().on
+        if !on.local() {
+            out: str = ""
+            fault: error = nil
+            try fault {
+                out = on.run(dir, command)
+            }
+            if fault != nil {
+                self.say(fault.message, true)
+                return
+            }
+            self.viewed = "${on.name}:${dir}> ${command}"
+            self.text = out
+            self.binary = false
+            self.reader.top = 0
+            self.viewing = true
+            self.reread()
+            self.viewed = "${on.name}:${dir}> ${command}"
+            return
+        }
+        err: error = nil
+        try err {
+            if self.windows {
+                tui.command("cd /d \"${dir}\" && ${command} & echo. & pause")
+            } else {
+                tui.command("cd ${quoted(dir, false)} || exit 1\n${command}\nprintf '\\n(exit %s) Enter goes back to Luma Files ' \"$?\"; read x")
+            }
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+        self.reread()
+    }
+
+    // recall puts earlier commands on the line (ctrl+p), or later (ctrl+n)
+    fn recall(earlier: bool) {
+        if earlier && self.back < len(self.history) {
+            self.back = self.back + 1
+        } else if !earlier && self.back > 0 {
+            self.back = self.back - 1
+        }
+        if self.back == 0 {
+            self.line.clear()
+        } else {
+            self.line.set(self.history[len(self.history) - self.back])
+        }
+    }
+
+    // reread reads both folders again: after a command, they may have changed
+    fn reread() {
+        why: str = self.left.reread()
+        if why == "" {
+            why = self.right.reread()
+        }
+        if why != "" {
+            self.say(why, true)
+        }
+        self.viewed = ""
+    }
+}
+
+lock HELP: str = "  Luma Files: the keys\n\n  Moving around\n  ↑ ↓ pageup pagedown home end   move\n  enter                          open a folder; run a program; view a file\n  backspace, ctrl+pageup         the folder above\n  tab                            the other panel\n  alt+letter                     the next name with that letter\n  ctrl+d                         go to a drive, your home, a disk, a server (a letter picks one)\n\n  Marking\n  insert, space                  mark, and move down\n  ctrl+a                         mark all files, or none\n  F5 to F8 work on the marked files, or on the chosen one when none are marked.\n\n  The function keys\n  F1                             these keys\n  F2, ctrl+s                     sort: by name, size, time\n  F3                             view the file (bytes as hex); w wraps lines\n  F4                             edit the file here: F2 saves, Esc closes\n  shift+F4                       edit it in your editor ($VISUAL, $EDITOR, else nano)\n  F5                             copy to the other panel (or where you say)\n  F6, shift+F6                   move; rename\n  F7                             a new folder (a/b/c makes all three)\n  F8, delete                     delete, folders with all in them (asks first)\n  F9                             rights: read, write, run for owner, group, others (755, 644 ...)\n  F10, ctrl+c                    quit\n  alt+1 ... alt+0                F1 ... F10, for a terminal that keeps some for itself\n  escape, then 1 ... 0           the same (GNOME Terminal opens its menu with F10)\n\n  In a question: ← → choose, enter answers, a button's first letter too,\n  escape cancels. While copying, escape stops (no half file stays).\n\n  More\n  ctrl+q                         quick view in the other panel\n  ctrl+t                         hidden files (names with a . first)\n  ctrl+r                         read both folders again\n  ctrl+u                         swap the panels\n\n  The command line\n  typing                         enter runs it in the panel's folder\n  ctrl+f                         the chosen name onto the command line\n  ctrl+p, ctrl+n                 earlier commands, and back\n  escape                         clear the command line\n\n  Servers\n  ctrl+d, Connect to a server…   sftp://user@host, user@host, ftp://user@host, ftps://...\n  then                           the keys work there too; a command runs over SSH (SFTP)\n  ctrl+d, a place here           ends the connection\n\n  Starting it: --dir=PATH and --other=PATH open those folders, --theme=blue colors it"
+
+lock CONNECT: str = "Connect to a server…"
+
+lock EDIT_MAX: int = 16777216 // 16 MB: bigger files go to your own editor
+
+lock SAFE: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/+-"
+
+// leave ends a panel's connection, if it has one: it shows this computer next
+fn leave(p: panel.panel) {
+    if !p.on.local() {
+        p.on.close()
+        p.on = site.site {}
+    }
+}
+
+// secure: how a connection is kept from others' eyes
+fn secure(s: site.site): str {
+    if s.kind == "sftp" {
+        return ", encrypted"
+    }
+    f: ?ftp.client = s.fc
+    if f != nil && f.tls {
+        return "s, encrypted"
+    }
+    return ", NOT encrypted"
+}
+
+// peek gives the start of a file on a site, at most max bytes, and
+// whether it is binary (a 0 byte in it): then the text is ""
+fn peek(on: site.site, e: files.entry, max: int): (str, bool) {
+    if on.local() {
+        return files.peek(e.path, e.size, max)
+    }
+    if e.size <= 0 {
+        return "", false
+    }
+    text: str = on.head(e.path, max)
+    if text.contains("\0") {
+        return "", true
+    }
+    return text, false
+}
+
+// remote_path: a path on a server, typed in the folder here: as it is if
+// it starts with /
+fn remote_path(here: str, path: str): str {
+    while path.starts("./") {
+        path = path.part(2, len(path))
+    }
+    if path == "" || path == "." {
+        return here
+    }
+    if path.starts("/") {
+        return path
+    }
+    return files.into(here, path)
+}
+
+// things says how many: "notes.txt", "3 things"
+fn things(es: [files.entry]): str {
+    if len(es) == 1 {
+        return "\"${es[0].name}\""
+    }
+    return "${len(es)} things"
+}
+
+// with_all says that folders go with all in them
+fn with_all(es: [files.entry]): str {
+    n: int = 0
+    es.walk(e) {
+        if e.folder {
+            n = n + 1
+        }
+    }
+    if n == 0 {
+        return ""
+    }
+    if n == 1 && len(es) == 1 {
+        return ", a folder, with all in it"
+    }
+    return " (${n} folders with all in them)"
+}
+
+fn larger(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn smaller(a: int, b: int): int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// quoted writes a name for the shell: as it is if it is plain, else in
+// quotes ('it''s' for sh, "a b" for cmd)
+fn quoted(name: str, windows: bool): str {
+    plain: bool = true
+    name.chars().walk(c) {
+        if !SAFE.contains(c) {
+            plain = false
+        }
+    }
+    if plain && name != "" {
+        return name
+    }
+    if windows {
+        return "\"${name}\""
+    }
+    return "'${name.replace("'", "'\\''")}'"
+}
+
+// whole gives a path from --dir: as a whole path from the folder it runs in
+fn whole(here: str, path: str): str {
+    if env.os() == "windows" {
+        path = files.windows_path(path)
+    }
+    while path.starts("./") {
+        path = path.part(2, len(path))
+    }
+    if path == "" || path == "." {
+        return here
+    }
+    if path.starts("/") || path.contains(":") {
+        return path
+    }
+    return files.into(here, path)
+}
+
+here: str = convert(folder.current())
+c: commander = commander { windows: env.os() == "windows", blue: flag("theme", "") == "blue" }
+home: str = env.get("HOME")
+if c.windows {
+    home = env.get("USERPROFILE").replace("\\", "/")
+}
+c.left.home = home
+c.right.home = home
+c.user = env.get("USER")
+if c.user == "" {
+    c.user = env.get("USERNAME")
+}
+why: str = c.left.open(whole(here, flag("dir", "")), "")
+if why == "" {
+    why = c.right.open(whole(here, flag("other", "")), "")
+}
+if why != "" {
+    print("cannot open the folder: ${why}")
+} else {
+    c.message = "Tip: if the terminal keeps F-keys for itself (F10, F1), alt+1 … alt+0 do the same" // until the first key
+    tui.run(c)
+}

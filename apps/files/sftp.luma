@@ -1,0 +1,812 @@
+// sftp: files on another computer, over SSH (the ssh mod). Reads, writes,
+// lists, downloads and uploads, with the names Luma's own files have.
+//
+//   import "ssh"
+//   import "sftp"
+//   conn: ssh.conn = ssh.connect("example.com")
+//   conn.login_key("mari", file("/home/mari/.ssh/id_ed25519").read())
+//   s: sftp.client = sftp.open(conn)
+//   s.list("/var/log").walk(e) {
+//       print("${e.name} ${e.size}")
+//   }
+//   s.download("/var/log/syslog", "syslog.txt")
+//   s.upload("report.pdf", "reports/report.pdf")
+//   s.close()
+//   conn.close()
+//
+// Speaks SFTP version 3 (draft-ietf-secsh-filexfer-02), which OpenSSH and
+// most servers use. Reads and writes keep many requests on the way at
+// once, as OpenSSH's sftp does, so large files go about as fast as the
+// connection.
+
+import "ssh"
+
+pub lock NOT_FOUND: int = 110 // no such file or folder
+pub lock DENIED: int = 111    // the server doesn't allow it
+pub lock FAILED: int = 112    // anything else the server refused
+
+lock CHUNK: int = 32768 // bytes in one READ or WRITE
+lock AHEAD: int = 32    // requests on the way at once
+
+// packets
+lock INIT: int = 1
+lock VERSION: int = 2
+lock OPEN: int = 3
+lock CLOSE: int = 4
+lock READ: int = 5
+lock WRITE: int = 6
+lock LSTAT: int = 7
+lock SETSTAT: int = 9
+lock OPENDIR: int = 11
+lock READDIR: int = 12
+lock REMOVE: int = 13
+lock MKDIR: int = 14
+lock RMDIR: int = 15
+lock REALPATH: int = 16
+lock STAT: int = 17
+lock RENAME: int = 18
+lock READLINK: int = 19
+lock SYMLINK: int = 20
+lock STATUS: int = 101
+lock HANDLE: int = 102
+lock DATA: int = 103
+lock NAME: int = 104
+lock ATTRS: int = 105
+lock EXTENDED: int = 200
+
+// STATUS codes
+lock OK: int = 0
+lock END: int = 1
+lock NO_SUCH_FILE: int = 2
+lock PERMISSION_DENIED: int = 3
+
+// OPEN flags
+lock F_READ: int = 1
+lock F_WRITE: int = 2
+lock F_APPEND: int = 4
+lock F_CREATE: int = 8
+lock F_TRUNCATE: int = 16
+
+// attribute flags
+lock A_SIZE: int = 1
+lock A_OWNER: int = 2
+lock A_MODE: int = 4
+lock A_TIMES: int = 8
+lock A_EXTENDED: int = 2147483648
+
+// One file, folder or link.
+pub obj entry {
+    name: str = ""          // its last part: "syslog"
+    path: str = ""          // as asked for, with the name: "/var/log/syslog"
+    kind: str = ""          // "file", "folder", "link" or "other" (a device, a socket ...)
+    size: int = 0           // in bytes
+    modified: datetime = datetime(1970, 1, 1, 0, 0) // when it last changed, on the local clock
+    mode: str = ""          // its permission bits as chmod writes them: "644"
+}
+
+// An answer from the server.
+obj answer {
+    t: int = 0
+    id: int = 0
+    m: buffer = buffer()
+}
+
+// A request on the way, in download and upload.
+obj asked {
+    at: int = 0
+    n: int = 0
+}
+
+pub obj client {
+    conn: ssh.conn = ssh.conn {}
+    ch: int = -1
+    version: int = 0
+    extensions: [str] = []   // the server's extensions: "posix-rename@openssh.com" ...
+    next_id: int = 1
+    done: bool = false
+
+    // home is the folder a path that doesn't start with / is in: usually
+    // the user's home folder.
+    fn home(): str {
+        return self.real(".")
+    }
+
+    // real gives the server's full path for a path: "." is the home
+    // folder, ".." and links are followed.
+    fn real(path: str): str {
+        a: answer = self.ask(REALPATH, with_str(path))
+        self.fails(a, path)
+        if a.t != NAME {
+            self.wrong(a)
+        }
+        count: int = a.m.read(4)
+        return take(a.m)
+    }
+
+    // info gives a file's or folder's entry; links are followed (see
+    // link_info). Error NOT_FOUND if it isn't there.
+    fn info(path: str): entry {
+        return self.stat(STAT, path)
+    }
+
+    // link_info is info for a link itself, not what it points to.
+    fn link_info(path: str): entry {
+        return self.stat(LSTAT, path)
+    }
+
+    // exists: whether there is a file, folder or link at path.
+    fn exists(path: str): bool {
+        err: error = nil
+        try err {
+            e: entry = self.stat(LSTAT, path)
+        }
+        if err == nil {
+            return true
+        }
+        if err.code == NOT_FOUND {
+            return false
+        }
+        throw err
+    }
+
+    // list gives what is in a folder, sorted by name, without . and ..
+    fn list(path: str): [entry] {
+        h: str = self.handle_of(self.ask(OPENDIR, with_str(path)), path)
+        out: [entry] = []
+        base: str = path
+        if !base.ends("/") {
+            base = "${base}/"
+        }
+        while true {
+            a: answer = self.ask(READDIR, with_str(h))
+            if a.t == STATUS {
+                code: int = a.m.read(4)
+                if code == END {
+                    stop
+                }
+                a.m.reset()
+                a.m.skip(5)
+                self.drop(h)
+                self.fails(a, path)
+            }
+            if a.t != NAME {
+                self.wrong(a)
+            }
+            count: int = a.m.read(4)
+            i: int = 0
+            while i < count {
+                name: str = take(a.m)
+                long: str = take(a.m)
+                e: entry = attrs_of(a.m)
+                i = i + 1
+                if name == "." || name == ".." {
+                    skip
+                }
+                e.name = name
+                e.path = "${base}${name}"
+                out[] = e
+            }
+        }
+        self.drop(h)
+        return out.sort(fn(a, b) => a.name < b.name)
+    }
+
+    // read gives a file's contents (any bytes: a str holds them all).
+    fn read(path: str): str {
+        return self.head(path, -1)
+    }
+
+    // head gives the first n bytes of a file (fewer if it is shorter): the
+    // start of a big one, without reading it all. n -1: all of it.
+    fn head(path: str, n: int): str {
+        t: transfer = transfer { c: self, path: path, limit: n }
+        t.h = self.open_file(path, F_READ)
+        t.finish_all()
+        t.into.reset()
+        return t.into.read()
+    }
+
+    // write makes a file with these contents, or replaces one.
+    fn write(path: str, data: str) {
+        t: transfer = transfer { c: self, path: path, up: true, into: buffer(data) }
+        t.size = len(t.into)
+        t.h = self.open_file(path, F_WRITE + F_CREATE + F_TRUNCATE)
+        t.finish_all()
+    }
+
+    // add adds a line (and a new line character) at the end of a file,
+    // making it if it isn't there.
+    fn add(path: str, line: str) {
+        size: int = 0
+        if self.exists(path) {
+            size = self.info(path).size
+        }
+        h: str = self.open_file(path, F_WRITE + F_CREATE)
+        body: buffer = with_str(h)
+        body.write(size, 8)
+        put(body, "${line}\n")
+        self.done_ok(self.ask(WRITE, body), path)
+        self.drop(h)
+    }
+
+    // download copies a file of the server's to a file here (made, or
+    // replaced): its size.
+    fn download(remote: str, local: str): int {
+        t: transfer = self.downloading(remote, local)
+        t.finish_all()
+        return t.moved
+    }
+
+    // upload copies a file here to the server (made, or replaced): its size.
+    fn upload(local: str, remote: str): int {
+        t: transfer = self.uploading(local, remote)
+        t.finish_all()
+        return t.moved
+    }
+
+    // downloading starts a download: t.more(n) moves about n bytes more,
+    // and gives false when it is done; t.cancel() stops it.
+    fn downloading(remote: str, local: str): transfer {
+        t: transfer = transfer { c: self, path: remote }
+        t.size = self.info(remote).size
+        t.h = self.open_file(remote, F_READ)
+        f: handle = file(local).open()
+        t.f = f
+        return t
+    }
+
+    // uploading starts an upload, as downloading does.
+    fn uploading(local: str, remote: str): transfer {
+        if !file(local).exists() {
+            throw error(NOT_FOUND, "sftp: ${local}: no such file here")
+        }
+        t: transfer = transfer { c: self, path: remote, up: true }
+        t.h = self.open_file(remote, F_WRITE + F_CREATE + F_TRUNCATE)
+        f: handle = file(local).open()
+        t.f = f
+        t.size = f.size()
+        return t
+    }
+
+    // delete deletes a file (or a link).
+    fn delete(path: str) {
+        self.done_ok(self.ask(REMOVE, with_str(path)), path)
+    }
+
+    // delete_folder deletes a folder, which must be empty.
+    fn delete_folder(path: str) {
+        self.done_ok(self.ask(RMDIR, with_str(path)), path)
+    }
+
+    // make makes a folder, and the folders above it that aren't there;
+    // nothing if it is there already.
+    fn make(path: str) {
+        if self.exists(path) {
+            if self.info(path).kind != "folder" {
+                throw error(FAILED, "sftp: ${path} is there, and isn't a folder")
+            }
+            return
+        }
+        up: str = parent(path)
+        if up != "" {
+            self.make(up)
+        }
+        body: buffer = with_str(path)
+        body.write(0, 4) // no attributes: the server's default mode
+        self.done_ok(self.ask(MKDIR, body), path)
+    }
+
+    // move moves or renames a file or folder; one at to is replaced
+    // where the server can (OpenSSH can).
+    fn move(from: str, to: str) {
+        if self.extensions.has("posix-rename@openssh.com") {
+            body: buffer = with_str("posix-rename@openssh.com")
+            put(body, from)
+            put(body, to)
+            self.done_ok(self.ask(EXTENDED, body), from)
+            return
+        }
+        body: buffer = with_str(from)
+        put(body, to)
+        self.done_ok(self.ask(RENAME, body), from)
+    }
+
+    // mode sets the permission bits: three digits from 0 to 7, as chmod.
+    fn mode(path: str, bits: str) {
+        v: int = 0
+        if len(bits) != 3 {
+            throw error(FAILED, "sftp: a mode is three digits from 0 to 7 (\"644\"), not \"${bits}\"")
+        }
+        bits.chars().walk(d) {
+            if d < "0" || d > "7" {
+                throw error(FAILED, "sftp: a mode is three digits from 0 to 7 (\"644\"), not \"${bits}\"")
+            }
+            k: int = convert(d)
+            v = v * 8 + k
+        }
+        body: buffer = with_str(path)
+        body.write(A_MODE, 4)
+        body.write(v, 4)
+        self.done_ok(self.ask(SETSTAT, body), path)
+    }
+
+    // link makes a link at path that points to target.
+    fn link(path: str, target: str) {
+        // OpenSSH has the arguments the other way round from the draft;
+        // most servers follow OpenSSH.
+        body: buffer = with_str(target)
+        put(body, path)
+        self.done_ok(self.ask(SYMLINK, body), path)
+    }
+
+    // target gives what a link points to.
+    fn target(path: str): str {
+        a: answer = self.ask(READLINK, with_str(path))
+        self.fails(a, path)
+        if a.t != NAME {
+            self.wrong(a)
+        }
+        count: int = a.m.read(4)
+        return take(a.m)
+    }
+
+    // close ends SFTP; the SSH connection stays open.
+    fn close() {
+        if self.done {
+            return
+        }
+        self.done = true
+        self.conn.finish(self.ch)
+    }
+
+    // ---- inside ----
+
+    fn send(t: int, body: buffer): int {
+        if self.done {
+            throw error(FAILED, "sftp: closed")
+        }
+        id: int = self.next_id
+        self.next_id = self.next_id + 1
+        p: buffer = buffer()
+        p.big()
+        p.write(len(body) + 5, 4)
+        p.write(t, 1)
+        p.write(id, 4)
+        p.write(body)
+        self.conn.write(self.ch, p)
+        return id
+    }
+
+    fn reply(): answer {
+        size: buffer = self.conn.read(self.ch, 4)
+        size.big()
+        n: int = size.read(4)
+        m: buffer = self.conn.read(self.ch, n)
+        m.big()
+        a: answer = answer { m: m }
+        a.t = m.read(1)
+        a.id = m.read(4)
+        return a
+    }
+
+    // ask sends a request and waits for its answer.
+    fn ask(t: int, body: buffer): answer {
+        id: int = self.send(t, body)
+        a: answer = self.reply()
+        if a.id != id {
+            throw error(FAILED, "sftp: the answer to request ${id} came as ${a.id}")
+        }
+        return a
+    }
+
+    // fails throws the error a STATUS answer that isn't OK says.
+    fn fails(a: answer, path: str) {
+        if a.t != STATUS {
+            return
+        }
+        code: int = a.m.read(4)
+        message: str = ""
+        if a.m.remaining() >= 4 {
+            message = take(a.m)
+        }
+        if code == OK {
+            return
+        }
+        if code == NO_SUCH_FILE {
+            throw error(NOT_FOUND, "sftp: ${path}: no such file or folder")
+        }
+        if code == PERMISSION_DENIED {
+            throw error(DENIED, "sftp: ${path}: permission denied")
+        }
+        if code == END {
+            throw error(FAILED, "sftp: ${path}: past the end")
+        }
+        if message == "" {
+            message = "failed (code ${code})"
+        }
+        throw error(FAILED, "sftp: ${path}: ${message}")
+    }
+
+    // done_ok: the answer must be STATUS OK.
+    fn done_ok(a: answer, path: str) {
+        if a.t != STATUS {
+            self.wrong(a)
+        }
+        self.fails(a, path)
+    }
+
+    fn wrong(a: answer) {
+        throw error(FAILED, "sftp: the server answered with packet ${a.t}, not what was asked")
+    }
+
+    fn stat(t: int, path: str): entry {
+        a: answer = self.ask(t, with_str(path))
+        self.fails(a, path)
+        if a.t != ATTRS {
+            self.wrong(a)
+        }
+        e: entry = attrs_of(a.m)
+        e.path = path
+        parts: [str] = no_slash(path).split("/")
+        e.name = parts[len(parts) - 1]
+        return e
+    }
+
+    fn handle_of(a: answer, path: str): str {
+        self.fails(a, path)
+        if a.t != HANDLE {
+            self.wrong(a)
+        }
+        return take(a.m)
+    }
+
+    fn open_file(path: str, flags: int): str {
+        body: buffer = with_str(path)
+        body.write(flags, 4)
+        body.write(0, 4) // no attributes
+        return self.handle_of(self.ask(OPEN, body), path)
+    }
+
+    // drop closes a handle.
+    fn drop(h: str) {
+        a: answer = self.ask(CLOSE, with_str(h))
+    }
+}
+
+// A download or upload under way. more(n) moves about n more bytes, with
+// AHEAD requests on the way, so a program can show how far it got
+// between the calls; cancel() stops it (what was moved stays).
+pub obj transfer {
+    size: int = 0           // the bytes in all (as the server said, for a download)
+    moved: int = 0          // the bytes moved so far
+    done: bool = false      // all moved, or cancelled
+    c: client = client {}
+    path: str = ""          // the server's file
+    h: str = ""             // its SFTP handle
+    up: bool = false        // an upload
+    f: ?handle = nil        // the file here; nil: into, in memory
+    into: buffer = buffer()
+    limit: int = -1         // no more than this many bytes (head); -1: all
+    on_way: {int: asked} = {}
+    count: int = 0          // requests on the way
+    next: int = 0           // where the next request reads or writes
+    ended: bool = false     // the server said the file ends
+    pieces: {int: str} = {} // a download into memory: the pieces by place
+    failed: str = ""        // what went wrong: the transfer stops
+    failed_code: int = 0
+
+    // more moves about n more bytes; false when the transfer is done
+    fn more(n: int): bool {
+        if self.done {
+            return false
+        }
+        if self.up {
+            self.push(self.moved + n)
+        } else {
+            self.pull(self.moved + n)
+        }
+        return !self.done
+    }
+
+    // finish_all moves all that is left
+    fn finish_all() {
+        while self.more(1073741824) {
+        }
+    }
+
+    // cancel stops the transfer: the requests on the way are answered
+    // first, then the file is closed (as far as it got)
+    fn cancel() {
+        if self.done {
+            return
+        }
+        self.ended = true
+        self.next = self.size
+        while self.count > 0 {
+            a: answer = self.c.reply()
+            self.count = self.count - 1
+        }
+        if !self.up {
+            self.size = self.moved // the file here: no longer than what came
+        }
+        self.close_all()
+    }
+
+    fn close_all() {
+        self.done = true
+        err: error = nil
+        try err {
+            self.c.drop(self.h)
+        }
+        f: ?handle = self.f
+        if f != nil {
+            if !self.up {
+                f.cut(self.size)
+            }
+            f.close()
+        }
+    }
+
+    fn fail_from(a: answer) {
+        a.m.reset()
+        a.m.skip(5)
+        err: error = nil
+        try err {
+            self.c.fails(a, self.path)
+        }
+        if err != nil && self.failed == "" {
+            self.failed = err.message
+            self.failed_code = err.code
+        }
+    }
+
+    // pull: a download, until target bytes came or the file ended
+    fn pull(target: int) {
+        got_all: int = 0
+        while true {
+            while !self.ended && self.count < AHEAD && self.failed == "" && (self.limit < 0 || self.next < self.limit) {
+                n: int = CHUNK
+                if self.limit >= 0 && self.next + n > self.limit {
+                    n = self.limit - self.next
+                }
+                id: int = self.c.send(READ, read_body(self.h, self.next, n))
+                self.on_way[id] = asked { at: self.next, n: n }
+                self.next = self.next + n
+                self.count = self.count + 1
+            }
+            if self.count == 0 {
+                self.end_pull()
+                return
+            }
+            if self.moved >= target {
+                return
+            }
+            a: answer = self.c.reply()
+            r: asked = self.on_way[a.id]
+            remove(self.on_way, a.id)
+            self.count = self.count - 1
+            if a.t == DATA {
+                got_n: int = a.m.read(4)
+                got: str = a.m.read(got_n)
+                f: ?handle = self.f
+                if f != nil {
+                    f.write(r.at, got)
+                } else {
+                    self.pieces[r.at] = got
+                }
+                self.moved = self.moved + got_n
+                if r.at + got_n > got_all {
+                    got_all = r.at + got_n
+                }
+                if r.at + got_n > self.size {
+                    self.size = r.at + got_n
+                }
+                if got_n < r.n && got_n > 0 && self.failed == "" && !self.ended {
+                    // a short read: ask for the rest of that piece
+                    id: int = self.c.send(READ, read_body(self.h, r.at + got_n, r.n - got_n))
+                    self.on_way[id] = asked { at: r.at + got_n, n: r.n - got_n }
+                    self.count = self.count + 1
+                }
+            } else if a.t == STATUS {
+                code: int = a.m.read(4)
+                if code == END {
+                    self.ended = true
+                    if r.at < self.size { // it ended before what the server said first
+                        self.size = r.at
+                    }
+                } else {
+                    self.fail_from(a)
+                }
+            } else {
+                self.c.wrong(a)
+            }
+        }
+    }
+
+    fn end_pull() {
+        if self.size > self.moved && self.failed == "" { // shorter than it was
+            self.size = self.moved
+        }
+        self.close_all()
+        if self.failed != "" {
+            throw error(self.failed_code, self.failed)
+        }
+        if self.f == nil {
+            at: int = 0
+            while has(self.pieces, at) {
+                p: str = self.pieces[at]
+                self.into.write(p)
+                at = at + len(buffer(p))
+            }
+        }
+    }
+
+    // push: an upload, until target bytes went
+    fn push(target: int) {
+        while true {
+            while self.next < self.size && self.count < AHEAD && self.failed == "" {
+                n: int = CHUNK
+                if self.size - self.next < n {
+                    n = self.size - self.next
+                }
+                piece: str = ""
+                f: ?handle = self.f
+                if f != nil {
+                    piece = f.read(self.next, n)
+                } else {
+                    piece = self.into.read(n)
+                }
+                body: buffer = with_str(self.h)
+                body.write(self.next, 8)
+                put(body, piece)
+                id: int = self.c.send(WRITE, body)
+                self.on_way[id] = asked { at: self.next, n: n }
+                self.next = self.next + n
+                self.count = self.count + 1
+            }
+            if self.count == 0 {
+                self.close_all()
+                if self.failed != "" {
+                    throw error(self.failed_code, self.failed)
+                }
+                return
+            }
+            if self.moved >= target {
+                return
+            }
+            a: answer = self.c.reply()
+            self.count = self.count - 1
+            if a.t != STATUS {
+                self.c.wrong(a)
+            }
+            r: asked = self.on_way[a.id]
+            remove(self.on_way, a.id)
+            code: int = a.m.read(4)
+            if code == OK {
+                self.moved = self.moved + r.n
+            } else {
+                self.fail_from(a)
+                self.next = self.size // send no more; wait for the rest
+            }
+        }
+    }
+}
+
+// open starts SFTP on a connection that has logged in.
+pub fn open(conn: ssh.conn): client {
+    c: client = client { conn: conn }
+    c.ch = conn.subsystem("sftp")
+    p: buffer = buffer()
+    p.big()
+    p.write(5, 4)
+    p.write(INIT, 1)
+    p.write(3, 4)
+    conn.write(c.ch, p)
+    size: buffer = conn.read(c.ch, 4)
+    size.big()
+    n: int = size.read(4)
+    m: buffer = conn.read(c.ch, n)
+    m.big()
+    t: int = m.read(1)
+    if t != VERSION {
+        throw error(FAILED, "sftp: the server answered with packet ${t}, not its version")
+    }
+    c.version = m.read(4)
+    while m.remaining() >= 8 {
+        name: str = take(m)
+        value: str = take(m)
+        c.extensions[] = name
+    }
+    return c
+}
+
+// ---- paths ----
+
+// no_slash is the path without / at its end ("/" stays).
+fn no_slash(path: str): str {
+    p: str = path
+    while len(p) > 1 && p.ends("/") {
+        p = p.part(0, len(p) - 1)
+    }
+    return p
+}
+
+// parent is the folder a path is in: "" for a name alone, or "/".
+fn parent(path: str): str {
+    parts: [str] = no_slash(path).split("/")
+    if len(parts) <= 1 {
+        return ""
+    }
+    up: str = parts.part(0, len(parts) - 1).join("/")
+    if up == "" {
+        return ""          // "/a": / is always there
+    }
+    return up
+}
+
+// ---- the wire ----
+
+fn put(b: buffer, s: str) {
+    raw: buffer = buffer(s)
+    b.write(len(raw), 4)
+    b.write(raw)
+}
+
+fn take(b: buffer): str {
+    n: int = b.read(4)
+    s: str = b.read(n)
+    return s
+}
+
+fn with_str(s: str): buffer {
+    b: buffer = buffer()
+    b.big()
+    put(b, s)
+    return b
+}
+
+fn read_body(h: str, at: int, n: int): buffer {
+    b: buffer = with_str(h)
+    b.write(at, 8)
+    b.write(n, 4)
+    return b
+}
+
+fn attrs_of(m: buffer): entry {
+    e: entry = entry { kind: "other" }
+    flags: int = m.read(4)
+    if flags & A_SIZE != 0 {
+        e.size = m.read(8)
+    }
+    if flags & A_OWNER != 0 {
+        uid: int = m.read(4)
+        gid: int = m.read(4)
+    }
+    if flags & A_MODE != 0 {
+        bits: int = m.read(4)
+        t: int = bits & 61440 // 0o170000
+        if t == 16384 {       // 0o040000
+            e.kind = "folder"
+        } else if t == 32768 { // 0o100000
+            e.kind = "file"
+        } else if t == 40960 { // 0o120000
+            e.kind = "link"
+        }
+        e.mode = "${(bits >> 6) & 7}${(bits >> 3) & 7}${bits & 7}"
+    }
+    if flags & A_TIMES != 0 {
+        atime: int = m.read(4)
+        mtime: int = m.read(4)
+        e.modified = convert(mtime)
+    }
+    if flags & A_EXTENDED != 0 {
+        count: int = m.read(4)
+        i: int = 0
+        while i < count {
+            k: str = take(m)
+            v: str = take(m)
+            i = i + 1
+        }
+    }
+    return e
+}

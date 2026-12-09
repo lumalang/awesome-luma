@@ -1,0 +1,103 @@
+// saved: the connections people use, kept between runs, without their
+// passwords: those are asked each time. One a line, its parts between
+// tabs: name, user, host, port, TLS.
+
+// A connection to a server.
+pub obj server {
+    name: str = ""
+    user: str = "root"
+    host: str = "127.0.0.1"
+    port: int = 3306
+    tls: str = "on" // "on": encrypted and checked; "insecure": encrypted, the certificate not checked; "off"
+
+    // where gives user@host:port
+    fn where(): str {
+        return "${self.user}@${self.host}:${self.port}"
+    }
+
+    // address gives what mysql.connect takes, with the password
+    fn address(password: str): str {
+        out: str = "${self.user}:${password}@${self.host}:${self.port}/"
+        if self.tls == "on" {
+            out = "${out}?tls=true&timeout=10"
+        } else if self.tls == "insecure" {
+            out = "${out}?tls=insecure&timeout=10"
+        } else {
+            out = "${out}?timeout=10"
+        }
+        return out
+    }
+}
+
+// read gives the connections kept in the file at path, by name
+pub fn read(path: str): [server] {
+    out: [server] = []
+    if !file(path).exists() {
+        return out
+    }
+    lines: [str] = file(path).read()
+    lines.walk(line) {
+        parts: [str] = line.split("\t")
+        if len(parts) == 5 {
+            port: int = 3306
+            err: error = nil
+            try err {
+                port = convert(parts[3])
+            }
+            out[] = server { name: parts[0], user: parts[1], host: parts[2], port: port, tls: parts[4] }
+        }
+    }
+    return out.sort(fn(a, b) => a.name.lower() < b.name.lower())
+}
+
+// keep adds a connection to the file at path, or changes the one of that
+// name
+pub fn keep(path: str, s: server) {
+    all: [server] = read(path).filter(fn(x) => x.name != s.name)
+    all[] = s
+    write(path, all)
+}
+
+// drop takes the connection of that name out of the file at path
+pub fn drop(path: str, name: str) {
+    write(path, read(path).filter(fn(x) => x.name != name))
+}
+
+fn write(path: str, all: [server]) {
+    lines: [str] = all.map(fn(s) => "${s.name}\t${s.user}\t${s.host}\t${s.port}\t${s.tls}")
+    at: int = -1
+    path.chars().walk(k, ch) {
+        if ch == "/" {
+            at = k
+        }
+    }
+    if at > 0 {
+        folder(path.part(0, at)).make()
+    }
+    file(path).write(lines)
+}
+
+// parse reads "user@host:port" (each part may be left out) into a
+// server, named so
+pub fn parse(text: str): server {
+    s: server = server {}
+    t: str = text.trim()
+    at: int = t.index("@")
+    if at > 0 {
+        s.user = t.part(0, at)
+        t = t.part(at + 1, len(t))
+    }
+    colon: int = t.index(":")
+    if colon >= 0 {
+        err: error = nil
+        try err {
+            s.port = convert(t.part(colon + 1, len(t)))
+        }
+        t = t.part(0, colon)
+    }
+    if t != "" {
+        s.host = t
+    }
+    s.name = s.where()
+    return s
+}

@@ -1,0 +1,1898 @@
+// parse: SQL statements as trees (https://www.sqlite.org/lang.html), by
+// recursive descent, with SQLite's precedence of operators.
+
+import "lex"
+import "record"
+import "fp"
+
+// the kinds of expressions
+pub lock E_LIT: int = 1      // v
+pub lock E_PARAM: int = 2    // n: its number, from 1
+pub lock E_COL: int = 3      // table.name (table "" if not given)
+pub lock E_UNARY: int = 4    // name: "-", "+", "~", "NOT"; kids[0]
+pub lock E_BIN: int = 5      // name: the operator; kids[0], kids[1]
+pub lock E_FUNC: int = 6     // name(kids); flag: DISTINCT; star: name(*)
+pub lock E_CASE: int = 7     // kids: [operand], when, then, ..., [else]; n: 1 with an operand; flag: with else
+pub lock E_CAST: int = 8     // CAST(kids[0] AS name)
+pub lock E_IN: int = 9       // kids[0] IN (kids[1..]) or IN (sub); flag: NOT
+pub lock E_BETWEEN: int = 10 // kids[0] BETWEEN kids[1] AND kids[2]; flag: NOT
+pub lock E_LIKE: int = 11    // name: LIKE or GLOB; kids: x, pattern, [escape]; flag: NOT
+pub lock E_NULL: int = 12    // kids[0] IS NULL; flag: NOT (IS NOT NULL)
+pub lock E_SUB: int = 13     // (sub): its first value
+pub lock E_EXISTS: int = 14  // EXISTS (sub)
+pub lock E_COLLATE: int = 15 // kids[0] COLLATE name
+pub lock E_KEY: int = 16     // (the planner's) the n-th GROUP BY value of the group
+
+pub obj expr {
+    op: int = 0
+    v: record.value = record.value {}
+    name: str = ""
+    table: str = ""
+    kids: [expr] = []
+    flag: bool = false
+    star: bool = false
+    n: int = 0
+    sub: ?query = nil
+    win: ?window = nil   // a window function's window (OVER (...))
+    over: str = ""       // or OVER name
+    filter: ?expr = nil  // FILTER (WHERE ...)
+    wslot: int = -1      // (the planner's) its place among the query's window functions
+    at: int = 0      // where it is in the SQL (for column names)
+    end: int = 0
+    // filled in by the planner
+    up: int = 0      // a column of a query this many levels out (a correlated subquery)
+    src: int = -1    // a column's FROM source
+    col: int = -1    // its column (-1: the rowid)
+    slot: int = -1   // an aggregate's place; a subquery's
+    aff: int = 0     // a column's affinity (eval.luma's A_...)
+    coll: int = 0    // its collation: 0 BINARY, 1 NOCASE, 2 RTRIM
+}
+
+// window is a window of window functions (OVER, or WINDOW name AS)
+pub obj window {
+    name: str = ""
+    base: str = ""          // a window it builds on
+    part: [expr] = []       // PARTITION BY
+    order: [term] = []      // ORDER BY
+    kind: str = ""          // ROWS, RANGE, GROUPS ("": none given)
+    start: str = "UNBOUNDED PRECEDING" // UNBOUNDED PRECEDING, PRECEDING, CURRENT ROW, FOLLOWING
+    end: str = "CURRENT ROW"           // PRECEDING, CURRENT ROW, FOLLOWING, UNBOUNDED FOLLOWING
+    soff: ?expr = nil       // N PRECEDING or FOLLOWING
+    eoff: ?expr = nil
+    exclude: str = ""       // CURRENT ROW, GROUP, TIES
+}
+
+// result is a column of a SELECT: an expression, *, or table.*
+pub obj result {
+    e: expr = expr {}
+    alias: str = ""
+    star: bool = false
+    table: str = ""  // table.*
+}
+
+// source is a table (or a subquery) in FROM, and how it is joined
+pub obj source {
+    table: str = ""
+    alias: str = ""
+    sub: ?query = nil
+    left: bool = false  // LEFT JOIN (FULL JOIN: both)
+    right: bool = false // RIGHT JOIN
+    func: str = ""      // a table-valued function (json_each, json_tree)
+    args: [expr] = []   // and its arguments
+    on: ?expr = nil
+    using: [str] = []
+    natural: bool = false
+}
+
+// term is an ORDER BY term, or an indexed column
+pub obj term {
+    e: expr = expr {}
+    desc: bool = false
+    nulls: int = 0       // 0 as SQLite does (NULL first going up), 1 FIRST, 2 LAST
+    collate: str = ""
+}
+
+pub obj query {
+    ctes: [cte] = []     // WITH
+    more: [query] = []   // the other SELECTs of a compound (UNION, ...)
+    ops: [str] = []      // UNION, UNION ALL, INTERSECT, EXCEPT before each of them
+    distinct: bool = false
+    cols: [result] = []
+    from: [source] = []
+    where: ?expr = nil
+    group: [expr] = []
+    having: ?expr = nil
+    windows: [window] = []  // WINDOW name AS (...)
+    order: [term] = []
+    limit: ?expr = nil
+    offset: ?expr = nil
+}
+
+// cte is a common table expression of WITH
+pub obj cte {
+    name: str = ""
+    cols: [str] = []
+    sub: query = query {}
+}
+
+// upsert is an ON CONFLICT clause of INSERT
+pub obj upsert {
+    target: [str] = []    // the columns of the constraint (none: any)
+    nothing: bool = false // DO NOTHING
+    names: [str] = []     // DO UPDATE SET's columns
+    vals: [expr] = []     // and values
+    where: ?expr = nil
+}
+
+// ref is a name in a statement, where ALTER TABLE renames: a table
+// ("table"; "qual" before a column: a table or an alias), a column ("col",
+// qual: its table if known), or a table of FROM ("from", qual: its alias)
+pub obj ref {
+    kind: str = ""
+    at: int = 0
+    end: int = 0
+    name: str = ""
+    qual: str = ""
+}
+
+// fkey is a foreign key of CREATE TABLE
+pub obj fkey {
+    cols: [str] = []
+    parent: str = ""
+    pcols: [str] = []          // none: the parent's primary key
+    ondelete: str = "NO ACTION"
+    onupdate: str = "NO ACTION"
+    deferred: bool = false     // DEFERRABLE INITIALLY DEFERRED
+}
+
+// coldef is a column of CREATE TABLE
+pub obj coldef {
+    at: int = 0          // where its name starts
+    name: str = ""
+    type: str = ""
+    notnull: bool = false
+    pk: bool = false
+    desc: bool = false
+    unique: bool = false
+    autoinc: bool = false
+    dflt: ?expr = nil
+    collate: str = ""
+    check: [expr] = []
+}
+
+// the kinds of statements
+pub lock S_SELECT: int = 1
+pub lock S_INSERT: int = 2
+pub lock S_UPDATE: int = 3
+pub lock S_DELETE: int = 4
+pub lock S_TABLE: int = 5    // CREATE TABLE
+pub lock S_INDEX: int = 6    // CREATE INDEX
+pub lock S_DROP_TABLE: int = 7
+pub lock S_DROP_INDEX: int = 8
+pub lock S_BEGIN: int = 9    // name: DEFERRED, IMMEDIATE or EXCLUSIVE
+pub lock S_COMMIT: int = 10
+pub lock S_ROLLBACK: int = 11
+pub lock S_VIEW: int = 12      // CREATE VIEW: sel; names: its columns
+pub lock S_DROP_VIEW: int = 13
+pub lock S_ALTER: int = 14     // ALTER TABLE: name, then op: RENAME, RENAME COLUMN, ADD COLUMN, DROP COLUMN
+pub lock S_PRAGMA: int = 15    // name; value: the text of its value ("" if none)
+pub lock S_TRIGGER: int = 16   // CREATE TRIGGER: name, table, timing, event, cols, where (WHEN), body
+pub lock S_DROP_TRIGGER: int = 17
+
+// how a conflict is resolved
+pub lock C_ABORT: int = 0
+pub lock C_REPLACE: int = 1
+pub lock C_IGNORE: int = 2
+pub lock C_UPSERT: int = 3   // INSERT with ON CONFLICT: a conflict its clauses cover is reported
+
+pub obj stmt {
+    kind: int = 0
+    name: str = ""         // the table or index
+    table: str = ""        // an index's table
+    ifx: bool = false      // IF [NOT] EXISTS
+    autoinc: bool = false  // CREATE TABLE: its PRIMARY KEY is AUTOINCREMENT
+    unique: bool = false
+    defs: [coldef] = []    // CREATE TABLE's columns
+    keys: [[str]] = []     // its PRIMARY KEY (first, "" if none) and UNIQUE column lists
+    pkdesc: bool = false
+    checks: [expr] = []
+    icols: [term] = []     // CREATE INDEX's columns
+    names: [str] = []      // INSERT's columns, UPDATE's
+    rows: [[expr]] = []    // INSERT's VALUES; UPDATE's values in rows[0]
+    sel: ?query = nil
+    where: ?expr = nil
+    conflict: int = 0
+    params: int = 0        // how many ? it has
+    sql: str = ""
+    head: int = 0          // CREATE: where the name starts in sql; ADD COLUMN: where the column starts
+    ctes: [cte] = []       // WITH before INSERT, UPDATE, DELETE
+    upserts: [upsert] = []
+    ret: [result] = []     // RETURNING
+    op: str = ""           // ALTER TABLE's
+    to: str = ""           // its new name
+    value: str = ""        // PRAGMA's
+    refs: [ref] = []       // where tables and columns are named
+    colend: int = 0        // CREATE TABLE: where its columns end (the "," before its constraints, or ")")
+    quoted: bool = false   // ALTER TABLE: the new name was quoted
+    fkeys: [fkey] = []     // CREATE TABLE's foreign keys
+    timing: str = ""       // CREATE TRIGGER: BEFORE, AFTER, INSTEAD OF
+    event: str = ""        // INSERT, UPDATE, DELETE
+    body: [stmt] = []      // its statements
+}
+
+// words that can't be a name where a name is optional (an alias)
+lock RESERVED: str = " SELECT FROM WHERE GROUP HAVING ORDER LIMIT OFFSET UNION EXCEPT INTERSECT JOIN LEFT RIGHT FULL INNER CROSS NATURAL OUTER ON USING AND OR NOT IN IS NULL LIKE GLOB BETWEEN CASE WHEN THEN ELSE END AS ASC DESC VALUES SET INTO DEFAULT PRIMARY UNIQUE CHECK REFERENCES CONSTRAINT COLLATE ESCAPE EXISTS INDEXED WINDOW RETURNING ISNULL NOTNULL ALL DISTINCT "
+
+// reserved: word (in upper case) can't be an alias
+fn reserved(word: str): bool {
+    return RESERVED.contains(" ${word} ")
+}
+
+pub obj parser {
+    toks: [lex.token] = []
+    i: int = 0
+    sql: str = ""
+    params: int = 0
+    refs: [ref] = []
+
+    // mark notes where a name was (the token before)
+    fn mark(kind: str, qual: str) {
+        t: lex.token = self.toks[self.i - 1]
+        self.refs[] = ref { kind: kind, at: t.at, end: t.end, name: t.text, qual: qual }
+    }
+
+    fn peek(): lex.token {
+        return self.toks[self.i]
+    }
+
+    fn take(): lex.token {
+        t: lex.token = self.toks[self.i]
+        if t.kind != lex.T_END {
+            self.i = self.i + 1
+        }
+        return t
+    }
+
+    // sees: the token is the keyword word
+    fn sees(word: str): bool {
+        t: lex.token = self.toks[self.i]
+        return t.kind == lex.T_NAME && t.text.upper() == word
+    }
+
+    fn eat(word: str): bool {
+        if self.sees(word) {
+            self.i = self.i + 1
+            return true
+        }
+        return false
+    }
+
+    fn op(text: str): bool {
+        t: lex.token = self.toks[self.i]
+        return t.kind == lex.T_OP && t.text == text
+    }
+
+    fn eatop(text: str): bool {
+        if self.op(text) {
+            self.i = self.i + 1
+            return true
+        }
+        return false
+    }
+
+    fn want(word: str) {
+        if !self.eat(word) {
+            self.fail()
+        }
+    }
+
+    fn wantop(text: str) {
+        if !self.eatop(text) {
+            self.fail()
+        }
+    }
+
+    // fail: a syntax error near the token
+    fn fail() {
+        t: lex.token = self.toks[self.i]
+        if t.kind == lex.T_END {
+            db.fail("sqlite: incomplete input")
+        }
+        b: [byte] = convert(self.sql)
+        near: str = convert(b.part(t.at, t.end))
+        db.fail("sqlite: near \"${near}\": syntax error")
+    }
+
+    // name is an identifier
+    fn name(): str {
+        t: lex.token = self.toks[self.i]
+        if t.kind == lex.T_QUOTED || t.kind == lex.T_STR || (t.kind == lex.T_NAME && !reserved(t.text.upper())) {
+            self.i = self.i + 1
+            return t.text
+        }
+        self.fail()
+        return ""
+    }
+
+    // table is a table's name, perhaps as main.name
+    fn table(): str {
+        n: str = self.name()
+        if self.op(".") && n.lower() == "main" {
+            self.i = self.i + 1
+            n = self.name()
+        }
+        self.mark("table", "")
+        return n
+    }
+
+    // alias is an optional alias: AS name, or a name that isn't a keyword
+    fn alias(): str {
+        if self.eat("AS") {
+            return self.name()
+        }
+        t: lex.token = self.toks[self.i]
+        if t.kind == lex.T_QUOTED || t.kind == lex.T_STR || (t.kind == lex.T_NAME && !reserved(t.text.upper())) {
+            self.i = self.i + 1
+            return t.text
+        }
+        return ""
+    }
+
+    fn text(from: int, to: int): str {
+        b: [byte] = convert(self.sql)
+        s: str = convert(b.part(from, to))
+        return s
+    }
+
+    // ---- statements ----
+
+    // query: a query starts here (SELECT, VALUES or WITH)
+    fn query(): bool {
+        return self.sees("SELECT") || self.sees("VALUES") || self.sees("WITH")
+    }
+
+    fn statement(): stmt {
+        s: stmt = stmt {}
+        ctes: [cte] = []
+        if self.eat("WITH") {
+            ctes = self.with()
+            if !self.sees("SELECT") && !self.sees("VALUES") && !self.sees("INSERT") && !self.sees("REPLACE") && !self.sees("UPDATE") && !self.sees("DELETE") {
+                self.fail()
+            }
+        }
+        s.ctes = ctes
+        if self.sees("SELECT") || self.sees("VALUES") {
+            s.kind = S_SELECT
+            s.sel = self.compound(ctes)
+            s.ctes = []
+        } else if self.sees("INSERT") || self.sees("REPLACE") {
+            self.insert(s)
+        } else if self.eat("UPDATE") {
+            self.update(s)
+        } else if self.eat("DELETE") {
+            s.kind = S_DELETE
+            self.want("FROM")
+            s.name = self.table()
+            if self.eat("WHERE") {
+                s.where = self.expr()
+            }
+            self.returning(s)
+        } else if self.eat("CREATE") {
+            unique: bool = self.eat("UNIQUE")
+            if self.eat("INDEX") {
+                s.unique = unique
+                self.index(s)
+            } else if !unique && (self.eat("TABLE")) {
+                self.create(s)
+            } else if !unique && self.eat("VIEW") {
+                self.view(s)
+            } else if !unique && self.eat("TRIGGER") {
+                self.trigger(s)
+            } else if self.sees("TEMP") || self.sees("TEMPORARY") || self.sees("VIRTUAL") {
+                word: str = self.take().text.upper()
+                db.fail("sqlite: CREATE ${word} isn't supported yet")
+            } else {
+                self.fail()
+            }
+        } else if self.eat("DROP") {
+            if self.eat("TABLE") {
+                s.kind = S_DROP_TABLE
+            } else if self.eat("INDEX") {
+                s.kind = S_DROP_INDEX
+            } else if self.eat("VIEW") {
+                s.kind = S_DROP_VIEW
+            } else if self.eat("TRIGGER") {
+                s.kind = S_DROP_TRIGGER
+            } else {
+                self.fail()
+            }
+            if self.eat("IF") {
+                self.want("EXISTS")
+                s.ifx = true
+            }
+            s.name = self.table()
+        } else if self.eat("BEGIN") {
+            s.kind = S_BEGIN
+            s.name = "DEFERRED"
+            if self.sees("DEFERRED") || self.sees("IMMEDIATE") || self.sees("EXCLUSIVE") {
+                s.name = self.take().text.upper()
+            }
+            self.eat("TRANSACTION")
+        } else if self.eat("COMMIT") || self.eat("END") {
+            s.kind = S_COMMIT
+            self.eat("TRANSACTION")
+        } else if self.eat("ROLLBACK") {
+            s.kind = S_ROLLBACK
+            self.eat("TRANSACTION")
+        } else if self.eat("ALTER") {
+            self.alter(s)
+        } else if self.eat("PRAGMA") {
+            s.kind = S_PRAGMA
+            s.name = self.name()
+            if self.op(".") {
+                self.take()
+                s.name = self.name()
+            }
+            if self.eatop("=") {
+                s.value = self.pragmavalue()
+            } else if self.eatop("(") {
+                s.value = self.pragmavalue()
+                self.wantop(")")
+            }
+        } else {
+            t: lex.token = self.peek()
+            if t.kind == lex.T_NAME && ( t.text.upper() == "VACUUM" || t.text.upper() == "ATTACH" || t.text.upper() == "WITH" || t.text.upper() == "SAVEPOINT" || t.text.upper() == "RELEASE" || t.text.upper() == "EXPLAIN" || t.text.upper() == "ANALYZE" || t.text.upper() == "REINDEX") {
+                db.fail("sqlite: ${t.text.upper()} isn't supported yet")
+            }
+            self.fail()
+        }
+        s.params = self.params
+        return s
+    }
+
+    fn conflict(): int {
+        if self.eat("OR") {
+            if self.eat("REPLACE") {
+                return C_REPLACE
+            }
+            if self.eat("IGNORE") {
+                return C_IGNORE
+            }
+            if self.eat("ABORT") || self.eat("FAIL") || self.eat("ROLLBACK") {
+                return C_ABORT
+            }
+            self.fail()
+        }
+        return C_ABORT
+    }
+
+    fn insert(s: stmt) {
+        s.kind = S_INSERT
+        if self.eat("REPLACE") {
+            s.conflict = C_REPLACE
+        } else {
+            self.want("INSERT")
+            s.conflict = self.conflict()
+        }
+        self.want("INTO")
+        s.name = self.table()
+        if self.eat("AS") {
+            self.name()
+        }
+        if self.eatop("(") {
+            s.names[] = self.name()
+            while self.eatop(",") {
+                s.names[] = self.name()
+            }
+            self.wantop(")")
+        }
+        if self.eat("VALUES") {
+            while true {
+                self.wantop("(")
+                row: [expr] = [self.expr()]
+                while self.eatop(",") {
+                    row[] = self.expr()
+                }
+                self.wantop(")")
+                s.rows[] = row
+                if !self.eatop(",") {
+                    stop
+                }
+            }
+        } else if self.eat("DEFAULT") {
+            self.want("VALUES")
+            s.rows[] = []
+        } else if self.query() {
+            s.sel = self.select()
+        } else {
+            self.fail()
+        }
+        while self.eat("ON") {
+            self.want("CONFLICT")
+            u: upsert = upsert {}
+            if self.eatop("(") {
+                while true {
+                    x: expr = self.expr()
+                    if x.op == E_COLLATE {
+                        x = x.kids[0]
+                    }
+                    if x.op != E_COL {
+                        db.fail("sqlite: ON CONFLICT on an expression isn't supported yet")
+                    }
+                    u.target[] = x.name
+                    if !self.eat("ASC") {
+                        self.eat("DESC")
+                    }
+                    if !self.eatop(",") {
+                        stop
+                    }
+                }
+                self.wantop(")")
+                if self.eat("WHERE") {
+                    db.fail("sqlite: ON CONFLICT on a partial index isn't supported yet")
+                }
+            }
+            self.want("DO")
+            if self.eat("NOTHING") {
+                u.nothing = true
+            } else {
+                self.want("UPDATE")
+                self.want("SET")
+                self.sets(u.names, u.vals)
+                if self.eat("WHERE") {
+                    u.where = self.expr()
+                }
+            }
+            s.upserts[] = u
+        }
+        self.returning(s)
+    }
+
+    // sets is UPDATE's SET list: col = value, ...
+    fn sets(names: [str], vals: [expr]) {
+        while true {
+            if self.op("(") {
+                db.fail("sqlite: SET (a, b) = ... isn't supported yet")
+            }
+            names[] = self.name()
+            self.wantop("=")
+            vals[] = self.expr()
+            if !self.eatop(",") {
+                stop
+            }
+        }
+    }
+
+    // returning is an optional RETURNING list
+    fn returning(s: stmt) {
+        if !self.eat("RETURNING") {
+            return
+        }
+        s.ret = self.results()
+    }
+
+    fn update(s: stmt) {
+        s.kind = S_UPDATE
+        s.conflict = self.conflict()
+        s.name = self.table()
+        self.want("SET")
+        vals: [expr] = []
+        self.sets(s.names, vals)
+        s.rows[] = vals
+        if self.eat("FROM") {
+            q: query = query {}
+            self.from(q)
+            s.sel = q
+        }
+        if self.eat("WHERE") {
+            s.where = self.expr()
+        }
+        self.returning(s)
+    }
+
+    // view is CREATE VIEW
+    fn view(s: stmt) {
+        s.kind = S_VIEW
+        if self.eat("IF") {
+            self.want("NOT")
+            self.want("EXISTS")
+            s.ifx = true
+        }
+        s.head = self.peek().at
+        s.name = self.table()
+        if self.eatop("(") {
+            s.names[] = self.name()
+            while self.eatop(",") {
+                s.names[] = self.name()
+            }
+            self.wantop(")")
+        }
+        self.want("AS")
+        s.sel = self.select()
+    }
+
+    // trigger is CREATE TRIGGER
+    fn trigger(s: stmt) {
+        s.kind = S_TRIGGER
+        if self.eat("IF") {
+            self.want("NOT")
+            self.want("EXISTS")
+            s.ifx = true
+        }
+        s.head = self.peek().at
+        s.name = self.table()
+        s.timing = "BEFORE"
+        if self.eat("BEFORE") {
+        } else if self.eat("AFTER") {
+            s.timing = "AFTER"
+        } else if self.eat("INSTEAD") {
+            self.want("OF")
+            s.timing = "INSTEAD OF"
+        }
+        if self.eat("DELETE") {
+            s.event = "DELETE"
+        } else if self.eat("INSERT") {
+            s.event = "INSERT"
+        } else {
+            self.want("UPDATE")
+            s.event = "UPDATE"
+            if self.eat("OF") {
+                s.names[] = self.name()
+                self.mark("col", "")
+                while self.eatop(",") {
+                    s.names[] = self.name()
+                    self.mark("col", "")
+                }
+            }
+        }
+        self.want("ON")
+        s.table = self.name()
+        self.mark("table", "")
+        if self.eat("FOR") {
+            self.want("EACH")
+            self.want("ROW")
+        }
+        if self.eat("WHEN") {
+            s.where = self.expr()
+        }
+        self.want("BEGIN")
+        while !self.eat("END") {
+            b: stmt = self.statement()
+            if b.kind != S_SELECT && b.kind != S_INSERT && b.kind != S_UPDATE && b.kind != S_DELETE {
+                self.fail()
+            }
+            s.body[] = b
+            self.wantop(";")
+        }
+    }
+
+    // alter is ALTER TABLE
+    fn alter(s: stmt) {
+        s.kind = S_ALTER
+        self.want("TABLE")
+        s.name = self.table()
+        if self.eat("RENAME") {
+            if self.eat("TO") {
+                s.op = "RENAME"
+                s.quoted = self.peek().kind != lex.T_NAME
+                s.to = self.name()
+                return
+            }
+            self.eat("COLUMN")
+            s.op = "RENAME COLUMN"
+            s.names[] = self.name()
+            self.want("TO")
+            s.quoted = self.peek().kind != lex.T_NAME
+            s.to = self.name()
+            return
+        }
+        if self.eat("ADD") {
+            self.eat("COLUMN")
+            s.op = "ADD COLUMN"
+            s.head = self.peek().at
+            s.keys[] = []
+            s.defs[] = self.coldef(s)
+            return
+        }
+        if self.eat("DROP") {
+            self.eat("COLUMN")
+            s.op = "DROP COLUMN"
+            s.names[] = self.name()
+            return
+        }
+        self.fail()
+    }
+
+    // pragmavalue is a PRAGMA's value: a name, a number (with its sign) or text
+    fn pragmavalue(): str {
+        sign: str = ""
+        if self.op("-") || self.op("+") {
+            sign = self.take().text
+        }
+        t: lex.token = self.take()
+        if t.kind == lex.T_END || t.kind == lex.T_OP {
+            self.fail()
+        }
+        if sign == "-" {
+            return "-${t.text}"
+        }
+        return t.text
+    }
+
+    fn index(s: stmt) {
+        s.kind = S_INDEX
+        if self.eat("IF") {
+            self.want("NOT")
+            self.want("EXISTS")
+            s.ifx = true
+        }
+        s.head = self.peek().at
+        s.name = self.table()
+        self.want("ON")
+        s.table = self.name()
+        self.mark("table", "")
+        from: int = len(self.refs)
+        self.wantop("(")
+        while true {
+            t: term = term { e: self.expr() }
+            if t.e.op == E_COLLATE {
+                t.collate = t.e.name
+                t.e = t.e.kids[0]
+            }
+            if self.eat("DESC") {
+                t.desc = true
+            } else {
+                self.eat("ASC")
+            }
+            s.icols[] = t
+            if !self.eatop(",") {
+                stop
+            }
+        }
+        self.wantop(")")
+        i: int = from
+        while i < len(self.refs) {
+            if self.refs[i].kind == "col" && self.refs[i].qual == "" {
+                self.refs[i].qual = s.table
+            }
+            i = i + 1
+        }
+        if self.eat("WHERE") { // a partial index
+            s.where = self.expr()
+            i = from
+            while i < len(self.refs) {
+                if self.refs[i].kind == "col" && self.refs[i].qual == "" {
+                    self.refs[i].qual = s.table
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    fn create(s: stmt) {
+        s.kind = S_TABLE
+        if self.eat("IF") {
+            self.want("NOT")
+            self.want("EXISTS")
+            s.ifx = true
+        }
+        s.head = self.peek().at
+        s.name = self.table()
+        if self.eat("AS") {
+            db.fail("sqlite: CREATE TABLE AS isn't supported yet")
+        }
+        self.wantop("(")
+        s.keys[] = []
+        from: int = len(self.refs)
+        s.colend = -1
+        while true {
+            if self.sees("CONSTRAINT") || self.sees("PRIMARY") || self.sees("UNIQUE") || self.sees("CHECK") || self.sees("FOREIGN") {
+                if s.colend < 0 {
+                    s.colend = self.toks[self.i - 1].at
+                }
+                self.constraint(s)
+            } else {
+                s.defs[] = self.coldef(s)
+            }
+            if !self.eatop(",") {
+                stop
+            }
+        }
+        if s.colend < 0 {
+            s.colend = self.peek().at
+        }
+        self.wantop(")")
+        i: int = from
+        while i < len(self.refs) {
+            if self.refs[i].kind == "col" && self.refs[i].qual == "" {
+                self.refs[i].qual = s.name
+            }
+            i = i + 1
+        }
+        if self.eat("WITHOUT") {
+            db.fail("sqlite: WITHOUT ROWID tables aren't supported yet")
+        }
+        self.eat("STRICT")
+    }
+
+    // constraint is a table constraint
+    fn constraint(s: stmt) {
+        if self.eat("CONSTRAINT") {
+            self.name()
+        }
+        if self.eat("PRIMARY") {
+            self.want("KEY")
+            if len(s.keys[0]) > 0 {
+                db.fail("sqlite: table \"${s.name}\" has more than one primary key")
+            }
+            cols: [str] = self.collist(s, true)
+            s.keys[0] = cols
+            self.onconflict()
+        } else if self.eat("UNIQUE") {
+            s.keys[] = self.collist(s, false)
+            self.onconflict()
+        } else if self.eat("CHECK") {
+            self.wantop("(")
+            s.checks[] = self.expr()
+            self.wantop(")")
+        } else if self.eat("FOREIGN") {
+            self.want("KEY")
+            cols: [str] = self.collist(s, false)
+            s.fkeys[] = self.references(cols)
+        } else {
+            self.fail()
+        }
+    }
+
+    // collist is a constraint's columns; a PRIMARY KEY's may end with
+    // AUTOINCREMENT, as DB Browser for SQLite writes it: PRIMARY KEY("id"
+    // AUTOINCREMENT)
+    fn collist(s: stmt, pk: bool): [str] {
+        self.wantop("(")
+        cols: [str] = []
+        while true {
+            cols[] = self.name()
+            self.mark("col", s.name)
+            if self.eat("COLLATE") {
+                self.name()
+            }
+            if self.eat("DESC") {
+                if len(cols) == 1 {
+                    s.pkdesc = true
+                }
+            } else {
+                self.eat("ASC")
+            }
+            if pk && self.eat("AUTOINCREMENT") {
+                s.autoinc = true
+                stop
+            }
+            if !self.eatop(",") {
+                stop
+            }
+        }
+        self.wantop(")")
+        return cols
+    }
+
+    fn onconflict() {
+        if self.eat("ON") {
+            self.want("CONFLICT")
+            self.take()
+        }
+    }
+
+    fn references(cols: [str]): fkey {
+        self.want("REFERENCES")
+        f: fkey = fkey { cols: cols, parent: self.name() }
+        other: str = f.parent
+        self.mark("table", "")
+        if self.eatop("(") {
+            f.pcols[] = self.name()
+            self.mark("col", other)
+            while self.eatop(",") {
+                f.pcols[] = self.name()
+                self.mark("col", other)
+            }
+            self.wantop(")")
+        }
+        while self.sees("ON") || self.sees("MATCH") || self.sees("DEFERRABLE") || (self.sees("NOT") && self.toks[self.i + 1].text.upper() == "DEFERRABLE") {
+            if self.eat("ON") {
+                del: bool = self.eat("DELETE")
+                if !del {
+                    self.want("UPDATE")
+                }
+                action: str = ""
+                if self.eat("SET") {
+                    if self.eat("NULL") {
+                        action = "SET NULL"
+                    } else {
+                        self.want("DEFAULT")
+                        action = "SET DEFAULT"
+                    }
+                } else if self.eat("NO") {
+                    self.want("ACTION")
+                    action = "NO ACTION"
+                } else if self.eat("CASCADE") {
+                    action = "CASCADE"
+                } else {
+                    self.want("RESTRICT")
+                    action = "RESTRICT"
+                }
+                if del {
+                    f.ondelete = action
+                } else {
+                    f.onupdate = action
+                }
+            } else if self.eat("MATCH") {
+                self.name()
+            } else {
+                not: bool = self.eat("NOT")
+                self.want("DEFERRABLE")
+                if self.eat("INITIALLY") {
+                    if self.eat("DEFERRED") {
+                        f.deferred = !not
+                    } else {
+                        self.want("IMMEDIATE")
+                    }
+                }
+            }
+        }
+        return f
+    }
+
+    fn coldef(s: stmt): coldef {
+        c: coldef = coldef { at: self.peek().at, name: self.name() }
+        self.mark("col", s.name)
+        words: [str] = []
+        tstart: int = self.peek().at
+        tend: int = tstart
+        while self.peek().kind == lex.T_NAME && !self.sees("CONSTRAINT") && !self.sees("PRIMARY") && !self.sees("NOT") && !self.sees("NULL") && !self.sees("UNIQUE") && !self.sees("CHECK") && !self.sees("DEFAULT") && !self.sees("COLLATE") && !self.sees("REFERENCES") && !self.sees("GENERATED") && !self.sees("AS") {
+            words[] = self.take().text
+            tend = self.toks[self.i - 1].end
+        }
+        if len(words) > 0 && self.eatop("(") { // VARCHAR(20), DECIMAL(10, 2)
+            depth: int = 1
+            while depth > 0 {
+                t: lex.token = self.take()
+                if t.kind == lex.T_END {
+                    self.fail()
+                }
+                if t.kind == lex.T_OP && t.text == "(" {
+                    depth = depth + 1
+                } else if t.kind == lex.T_OP && t.text == ")" {
+                    depth = depth - 1
+                }
+            }
+            tend = self.toks[self.i - 1].end
+        }
+        if len(words) > 0 {
+            c.type = self.text(tstart, tend) // as written
+        }
+        while true {
+            if self.eat("CONSTRAINT") {
+                self.name()
+            }
+            if self.eat("PRIMARY") {
+                self.want("KEY")
+                if len(s.keys[0]) > 0 {
+                    db.fail("sqlite: table \"${s.name}\" has more than one primary key")
+                }
+                c.pk = true
+                if self.eat("DESC") {
+                    c.desc = true
+                    s.pkdesc = true
+                } else {
+                    self.eat("ASC")
+                }
+                self.onconflict()
+                if self.eat("AUTOINCREMENT") {
+                    c.autoinc = true
+                    s.autoinc = true
+                }
+                s.keys[0] = [c.name]
+            } else if self.eat("NOT") {
+                self.want("NULL")
+                c.notnull = true
+                self.onconflict()
+            } else if self.eat("NULL") {
+            } else if self.eat("UNIQUE") {
+                s.keys[] = [c.name]
+                c.unique = true
+                self.onconflict()
+            } else if self.eat("CHECK") {
+                self.wantop("(")
+                x: expr = self.expr()
+                s.checks[] = x
+                c.check[] = x
+                self.wantop(")")
+            } else if self.eat("DEFAULT") {
+                if self.eatop("(") {
+                    c.dflt = self.expr()
+                    self.wantop(")")
+                } else if self.op("-") || self.op("+") {
+                    c.dflt = self.unary()
+                } else {
+                    c.dflt = self.primary()
+                }
+            } else if self.eat("COLLATE") {
+                c.collate = self.name()
+            } else if self.sees("REFERENCES") {
+                s.fkeys[] = self.references([c.name])
+            } else if self.sees("GENERATED") || self.sees("AS") {
+                db.fail("sqlite: generated columns aren't supported yet")
+            } else {
+                stop
+            }
+        }
+        return c
+    }
+
+    // ---- SELECT ----
+
+    // select is a query: [WITH ...] SELECT or VALUES, compounds of them,
+    // ORDER BY, LIMIT
+    fn select(): query {
+        ctes: [cte] = []
+        if self.eat("WITH") {
+            ctes = self.with()
+        }
+        return self.compound(ctes)
+    }
+
+    // with is WITH's list of common table expressions
+    fn with(): [cte] {
+        self.eat("RECURSIVE")
+        list: [cte] = []
+        while true {
+            c: cte = cte { name: self.name() }
+            if self.eatop("(") {
+                c.cols[] = self.name()
+                while self.eatop(",") {
+                    c.cols[] = self.name()
+                }
+                self.wantop(")")
+            }
+            self.want("AS")
+            if self.eat("NOT") {
+                self.want("MATERIALIZED")
+            } else {
+                self.eat("MATERIALIZED")
+            }
+            self.wantop("(")
+            c.sub = self.select()
+            self.wantop(")")
+            list[] = c
+            if !self.eatop(",") {
+                stop
+            }
+        }
+        return list
+    }
+
+    fn compound(ctes: [cte]): query {
+        q: query = self.core()
+        q.ctes = ctes
+        while self.sees("UNION") || self.sees("EXCEPT") || self.sees("INTERSECT") {
+            op: str = self.take().text.upper()
+            if op == "UNION" && self.eat("ALL") {
+                op = "UNION ALL"
+            }
+            c: query = self.core()
+            q.ops[] = op
+            q.more[] = c
+            i: int = 0
+            while i < len(c.more) { // VALUES of several rows: their SELECTs
+                q.ops[] = c.ops[i]
+                q.more[] = c.more[i]
+                i = i + 1
+            }
+            c.more = []
+            c.ops = []
+        }
+        if self.eat("ORDER") {
+            self.want("BY")
+            q.order = self.terms()
+        }
+        if self.eat("LIMIT") {
+            q.limit = self.expr()
+            if self.eat("OFFSET") {
+                q.offset = self.expr()
+            } else if self.eatop(",") { // LIMIT offset, count
+                q.offset = q.limit
+                q.limit = self.expr()
+            }
+        }
+        if self.sees("UNION") || self.sees("EXCEPT") || self.sees("INTERSECT") {
+            if len(q.order) > 0 {
+                db.fail("sqlite: ORDER BY clause should come after ${self.peek().text.upper()} not before")
+            }
+            if q.limit != nil {
+                db.fail("sqlite: LIMIT clause should come after ${self.peek().text.upper()} not before")
+            }
+        }
+        return q
+    }
+
+    // results is a list of result columns (of SELECT or RETURNING)
+    fn results(): [result] {
+        list: [result] = []
+        while true {
+            r: result = result {}
+            t: lex.token = self.peek()
+            if self.eatop("*") {
+                r.star = true
+            } else if (t.kind == lex.T_NAME || t.kind == lex.T_QUOTED) && self.toks[self.i + 1].kind == lex.T_OP && self.toks[self.i + 1].text == "." && self.toks[self.i + 2].kind == lex.T_OP && self.toks[self.i + 2].text == "*" {
+                r.star = true
+                r.table = t.text
+                self.i = self.i + 3
+            } else {
+                r.e = self.expr()
+                r.alias = self.alias()
+            }
+            list[] = r
+            if !self.eatop(",") {
+                stop
+            }
+        }
+        return list
+    }
+
+    // core is one SELECT of a compound (without ORDER BY and LIMIT), or
+    // VALUES: a SELECT of each row, joined by UNION ALL
+    fn core(): query {
+        if self.eat("VALUES") {
+            rows: [[expr]] = []
+            while true {
+                self.wantop("(")
+                row: [expr] = [self.expr()]
+                while self.eatop(",") {
+                    row[] = self.expr()
+                }
+                self.wantop(")")
+                if len(rows) > 0 && len(row) != len(rows[0]) {
+                    db.fail("sqlite: all VALUES must have the same number of terms")
+                }
+                rows[] = row
+                if !self.eatop(",") {
+                    stop
+                }
+            }
+            cores: [query] = rows.map(fn(r: [expr]): query {
+                c: query = query {}
+                i: int = 0
+                while i < len(r) {
+                    c.cols[] = result { e: r[i], alias: "column${i + 1}" }
+                    i = i + 1
+                }
+                return c
+            })
+            first: query = cores[0]
+            i: int = 1
+            while i < len(cores) {
+                first.ops[] = "UNION ALL"
+                first.more[] = cores[i]
+                i = i + 1
+            }
+            return first
+        }
+        self.want("SELECT")
+        q: query = query {}
+        if self.eat("DISTINCT") {
+            q.distinct = true
+        } else {
+            self.eat("ALL")
+        }
+        q.cols = self.results()
+        if self.eat("FROM") {
+            self.from(q)
+        }
+        if self.eat("WHERE") {
+            q.where = self.expr()
+        }
+        if self.eat("GROUP") {
+            self.want("BY")
+            q.group[] = self.expr()
+            while self.eatop(",") {
+                q.group[] = self.expr()
+            }
+        }
+        if self.eat("HAVING") {
+            q.having = self.expr()
+        }
+        if self.eat("WINDOW") {
+            while true {
+                name: str = self.name()
+                self.want("AS")
+                self.wantop("(")
+                w: window = self.windowdef()
+                w.name = name
+                self.wantop(")")
+                q.windows[] = w
+                if !self.eatop(",") {
+                    stop
+                }
+            }
+        }
+        return q
+    }
+
+    // windowdef is a window's definition, inside its parentheses
+    fn windowdef(): window {
+        w: window = window {}
+        t: lex.token = self.peek()
+        if (t.kind == lex.T_NAME || t.kind == lex.T_QUOTED) && !self.sees("PARTITION") && !self.sees("ORDER") && !self.sees("RANGE") && !self.sees("ROWS") && !self.sees("GROUPS") {
+            w.base = self.name()
+        }
+        if self.eat("PARTITION") {
+            self.want("BY")
+            w.part[] = self.expr()
+            while self.eatop(",") {
+                w.part[] = self.expr()
+            }
+        }
+        if self.eat("ORDER") {
+            self.want("BY")
+            w.order = self.terms()
+        }
+        if self.sees("RANGE") || self.sees("ROWS") || self.sees("GROUPS") {
+            w.kind = self.take().text.upper()
+            if self.eat("BETWEEN") {
+                self.bound(w, true)
+                self.want("AND")
+                self.bound(w, false)
+            } else {
+                self.bound(w, true)
+                w.end = "CURRENT ROW"
+            }
+            if self.eat("EXCLUDE") {
+                if self.eat("NO") {
+                    self.want("OTHERS")
+                    w.exclude = "NO OTHERS" // (excludes nothing, but SQLite then computes each frame anew)
+                } else if self.eat("CURRENT") {
+                    self.want("ROW")
+                    w.exclude = "CURRENT ROW"
+                } else if self.eat("GROUP") {
+                    w.exclude = "GROUP"
+                } else {
+                    self.want("TIES")
+                    w.exclude = "TIES"
+                }
+            }
+            if (w.start == "CURRENT ROW" && w.end == "PRECEDING") || (w.start == "FOLLOWING" && (w.end == "PRECEDING" || w.end == "CURRENT ROW")) {
+                db.fail("sqlite: unsupported frame specification")
+            }
+        }
+        return w
+    }
+
+    // bound is a frame's start or end
+    fn bound(w: window, start: bool) {
+        kind: str = ""
+        off: ?expr = nil
+        if self.eat("UNBOUNDED") {
+            if self.eat("PRECEDING") {
+                kind = "UNBOUNDED PRECEDING"
+            } else {
+                self.want("FOLLOWING")
+                kind = "UNBOUNDED FOLLOWING"
+            }
+        } else if self.eat("CURRENT") {
+            self.want("ROW")
+            kind = "CURRENT ROW"
+        } else {
+            off = self.expr()
+            if self.eat("PRECEDING") {
+                kind = "PRECEDING"
+            } else {
+                self.want("FOLLOWING")
+                kind = "FOLLOWING"
+            }
+        }
+        if (start && kind == "UNBOUNDED FOLLOWING") || (!start && kind == "UNBOUNDED PRECEDING") {
+            self.fail()
+        }
+        if start {
+            w.start = kind
+            w.soff = off
+        } else {
+            w.end = kind
+            w.eoff = off
+        }
+    }
+
+    // terms are ORDER BY's terms
+    fn terms(): [term] {
+        list: [term] = []
+        while true {
+            t: term = term { e: self.expr() }
+            if t.e.op == E_COLLATE {
+                t.collate = t.e.name
+            }
+            if self.eat("DESC") {
+                t.desc = true
+            } else {
+                self.eat("ASC")
+            }
+            if self.eat("NULLS") {
+                if self.eat("FIRST") {
+                    t.nulls = 1
+                } else {
+                    self.want("LAST")
+                    t.nulls = 2
+                }
+            }
+            list[] = t
+            if !self.eatop(",") {
+                stop
+            }
+        }
+        return list
+    }
+
+    // from is FROM's tables and joins
+    fn from(q: query) {
+        q.from[] = self.source()
+        while true {
+            natural: bool = self.eat("NATURAL")
+            left: bool = false
+            right: bool = false
+            if self.eatop(",") {
+                q.from[] = self.source()
+                skip
+            }
+            if self.eat("LEFT") {
+                self.eat("OUTER")
+                left = true
+            } else if self.eat("RIGHT") {
+                self.eat("OUTER")
+                right = true
+            } else if self.eat("FULL") {
+                self.eat("OUTER")
+                left = true
+                right = true
+            } else if self.eat("INNER") || self.eat("CROSS") {
+            }
+            if !self.eat("JOIN") {
+                if natural || left || right {
+                    self.fail()
+                }
+                stop
+            }
+            src: source = self.source()
+            src.left = left
+            src.right = right
+            src.natural = natural
+            if self.eat("ON") {
+                src.on = self.expr()
+            } else if self.eat("USING") {
+                self.wantop("(")
+                src.using[] = self.name()
+                while self.eatop(",") {
+                    src.using[] = self.name()
+                }
+                self.wantop(")")
+            }
+            q.from[] = src
+        }
+    }
+
+    fn source(): source {
+        s: source = source {}
+        if self.eatop("(") {
+            if !self.query() {
+                db.fail("sqlite: a join in parentheses isn't supported yet")
+            }
+            s.sub = self.select()
+            self.wantop(")")
+            s.alias = self.alias()
+            return s
+        }
+        s.table = self.table()
+        if self.eatop("(") { // a table-valued function: json_each(...)
+            s.func = s.table.lower()
+            if !self.op(")") {
+                s.args[] = self.expr()
+                while self.eatop(",") {
+                    s.args[] = self.expr()
+                }
+            }
+            self.wantop(")")
+        }
+        s.alias = self.alias()
+        self.refs[] = ref { kind: "from", name: s.table, qual: s.alias }
+        if self.eat("INDEXED") {
+            self.want("BY")
+            self.name()
+        } else if self.eat("NOT") {
+            self.want("INDEXED")
+        }
+        return s
+    }
+
+    // ---- expressions, from the lowest precedence ----
+
+    fn expr(): expr {
+        return self.or()
+    }
+
+    fn bin(name: str, a: expr, b: expr): expr {
+        return expr { op: E_BIN, name: name, kids: [a, b], at: a.at, end: b.end }
+    }
+
+    fn or(): expr {
+        e: expr = self.and()
+        while self.eat("OR") {
+            e = self.bin("OR", e, self.and())
+        }
+        return e
+    }
+
+    fn and(): expr {
+        e: expr = self.not()
+        while self.eat("AND") {
+            e = self.bin("AND", e, self.not())
+        }
+        return e
+    }
+
+    fn not(): expr {
+        at: int = self.peek().at
+        if self.eat("NOT") {
+            x: expr = self.not()
+            return expr { op: E_UNARY, name: "NOT", kids: [x], at: at, end: x.end }
+        }
+        return self.equality()
+    }
+
+    fn equality(): expr {
+        e: expr = self.compare()
+        while true {
+            t: lex.token = self.peek()
+            if t.kind == lex.T_OP && (t.text == "=" || t.text == "==" || t.text == "!=" || t.text == "<>") {
+                self.take()
+                op: str = t.text
+                if op == "==" {
+                    op = "="
+                } else if op == "<>" {
+                    op = "!="
+                }
+                e = self.bin(op, e, self.compare())
+                skip
+            }
+            if self.eat("IS") {
+                op: str = "IS"
+                if self.eat("NOT") {
+                    op = "IS NOT"
+                }
+                if self.eat("DISTINCT") {
+                    self.want("FROM")
+                    if op == "IS" {
+                        op = "IS NOT"
+                    } else {
+                        op = "IS"
+                    }
+                }
+                e = self.bin(op, e, self.compare())
+                skip
+            }
+            if self.sees("ISNULL") || self.sees("NOTNULL") {
+                not: bool = self.sees("NOTNULL")
+                end: int = self.take().end
+                e = expr { op: E_NULL, kids: [e], flag: not, at: e.at, end: end }
+                skip
+            }
+            not: bool = false
+            if self.sees("NOT") {
+                after: lex.token = self.toks[self.i + 1]
+                word: str = after.text.upper()
+                if after.kind == lex.T_NAME && (word == "IN" || word == "LIKE" || word == "GLOB" || word == "BETWEEN" || word == "NULL") {
+                    self.take()
+                    not = true
+                } else {
+                    stop
+                }
+            }
+            if self.eat("NULL") { // NOT NULL
+                e = expr { op: E_NULL, kids: [e], flag: true, at: e.at, end: self.toks[self.i - 1].end }
+                skip
+            }
+            if self.eat("IN") {
+                x: expr = expr { op: E_IN, kids: [e], flag: not, at: e.at }
+                self.wantop("(")
+                if self.query() {
+                    x.sub = self.select()
+                } else if !self.op(")") {
+                    x.kids[] = self.expr()
+                    while self.eatop(",") {
+                        x.kids[] = self.expr()
+                    }
+                }
+                x.end = self.peek().end
+                self.wantop(")")
+                e = x
+                skip
+            }
+            if self.sees("LIKE") || self.sees("GLOB") {
+                word: str = self.take().text.upper()
+                x: expr = expr { op: E_LIKE, name: word, kids: [e, self.compare()], flag: not, at: e.at }
+                if self.eat("ESCAPE") {
+                    x.kids[] = self.compare()
+                }
+                x.end = x.kids[len(x.kids) - 1].end
+                e = x
+                skip
+            }
+            if self.eat("BETWEEN") {
+                lo: expr = self.compare()
+                self.want("AND")
+                hi: expr = self.compare()
+                e = expr { op: E_BETWEEN, kids: [e, lo, hi], flag: not, at: e.at, end: hi.end }
+                skip
+            }
+            if not {
+                self.fail()
+            }
+            stop
+        }
+        return e
+    }
+
+    fn compare(): expr {
+        e: expr = self.bits()
+        while true {
+            t: lex.token = self.peek()
+            if t.kind == lex.T_OP && (t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=") {
+                self.take()
+                e = self.bin(t.text, e, self.bits())
+                skip
+            }
+            stop
+        }
+        return e
+    }
+
+    fn bits(): expr {
+        e: expr = self.add()
+        while true {
+            t: lex.token = self.peek()
+            if t.kind == lex.T_OP && (t.text == "&" || t.text == "|" || t.text == "<<" || t.text == ">>") {
+                self.take()
+                e = self.bin(t.text, e, self.add())
+                skip
+            }
+            stop
+        }
+        return e
+    }
+
+    fn add(): expr {
+        e: expr = self.mul()
+        while true {
+            t: lex.token = self.peek()
+            if t.kind == lex.T_OP && (t.text == "+" || t.text == "-") {
+                self.take()
+                e = self.bin(t.text, e, self.mul())
+                skip
+            }
+            stop
+        }
+        return e
+    }
+
+    fn mul(): expr {
+        e: expr = self.concat()
+        while true {
+            t: lex.token = self.peek()
+            if t.kind == lex.T_OP && (t.text == "*" || t.text == "/" || t.text == "%") {
+                self.take()
+                e = self.bin(t.text, e, self.concat())
+                skip
+            }
+            stop
+        }
+        return e
+    }
+
+    fn concat(): expr {
+        e: expr = self.unary()
+        while self.op("||") || self.op("->") || self.op("->>") {
+            o: str = self.take().text
+            e = self.bin(o, e, self.unary())
+        }
+        return e
+    }
+
+    fn unary(): expr {
+        t: lex.token = self.peek()
+        if t.kind == lex.T_OP && (t.text == "-" || t.text == "+" || t.text == "~") {
+            self.take()
+            after: lex.token = self.peek()
+            if t.text == "-" && after.kind == lex.T_INT && after.text == "9223372036854775808" { // the smallest integer
+                self.take()
+                return self.collations(expr { op: E_LIT, v: record.integer(-9223372036854775807 - 1), at: t.at, end: after.end })
+            }
+            x: expr = self.unary()
+            if t.text == "-" && x.op == E_LIT && x.v.kind == record.INTEGER && x.v.i >= 0 { // a negative literal
+                return expr { op: E_LIT, v: record.integer(0 - x.v.i), at: t.at, end: x.end }
+            }
+            if t.text == "-" && x.op == E_LIT && x.v.kind == record.REAL {
+                return expr { op: E_LIT, v: record.real(0.0 - x.v.f), at: t.at, end: x.end }
+            }
+            return expr { op: E_UNARY, name: t.text, kids: [x], at: t.at, end: x.end }
+        }
+        return self.collate()
+    }
+
+    fn collate(): expr {
+        return self.collations(self.primary())
+    }
+
+    // collations reads the COLLATE clauses after an expression
+    fn collations(e: expr): expr {
+        while self.eat("COLLATE") {
+            name: str = self.name()
+            e = expr { op: E_COLLATE, name: name.upper(), kids: [e], at: e.at, end: self.toks[self.i - 1].end }
+        }
+        return e
+    }
+
+    fn primary(): expr {
+        t: lex.token = self.peek()
+        e: expr = expr { at: t.at, end: t.end }
+        if t.kind == lex.T_INT {
+            self.take()
+            e.op = E_LIT
+            e.v = number(t.text)
+            return e
+        }
+        if t.kind == lex.T_REAL {
+            self.take()
+            e.op = E_LIT
+            e.v = record.real(fp.atof(t.text))
+            return e
+        }
+        if t.kind == lex.T_STR {
+            self.take()
+            e.op = E_LIT
+            e.v = record.text(t.text)
+            return e
+        }
+        if t.kind == lex.T_BLOB {
+            self.take()
+            e.op = E_LIT
+            e.v = record.blob(t.text)
+            return e
+        }
+        if t.kind == lex.T_PARAM {
+            self.take()
+            e.op = E_PARAM
+            if t.text != "?" && t.text.starts("?") {
+                n: int = convert(t.text.part(1, len(t.text)))
+                e.n = n
+            } else {
+                e.n = self.params + 1
+            }
+            if e.n > self.params {
+                self.params = e.n
+            }
+            return e
+        }
+        if self.eatop("(") {
+            if self.query() {
+                e.op = E_SUB
+                e.sub = self.select()
+            } else {
+                e = self.expr()
+                if self.op(",") {
+                    db.fail("sqlite: row values aren't supported yet")
+                }
+            }
+            e.at = t.at
+            e.end = self.peek().end
+            self.wantop(")")
+            return e
+        }
+        if t.kind == lex.T_NAME {
+            word: str = t.text.upper()
+            if word == "NULL" {
+                self.take()
+                e.op = E_LIT
+                return e
+            }
+            if word == "TRUE" || word == "FALSE" {
+                self.take()
+                e.op = E_LIT
+                if word == "TRUE" {
+                    e.v = record.integer(1)
+                } else {
+                    e.v = record.integer(0)
+                }
+                return e
+            }
+            if word == "CURRENT_TIME" || word == "CURRENT_DATE" || word == "CURRENT_TIMESTAMP" {
+                self.take()
+                e.op = E_FUNC
+                e.name = word.lower()
+                return e
+            }
+            if word == "RAISE" && self.toks[self.i + 1].kind == lex.T_OP && self.toks[self.i + 1].text == "(" {
+                self.take()
+                self.take()
+                e.op = E_FUNC
+                e.name = "raise"
+                if self.eat("IGNORE") {
+                    e.kids[] = expr { op: E_LIT, v: record.text("IGNORE") }
+                } else {
+                    how: str = ""
+                    if self.sees("ROLLBACK") || self.sees("ABORT") || self.sees("FAIL") {
+                        how = self.take().text.upper()
+                    } else {
+                        self.fail()
+                    }
+                    self.wantop(",")
+                    e.kids[] = expr { op: E_LIT, v: record.text(how) }
+                    e.kids[] = self.expr()
+                }
+                e.end = self.peek().end
+                self.wantop(")")
+                return e
+            }
+            if word == "CAST" {
+                self.take()
+                self.wantop("(")
+                x: expr = self.expr()
+                self.want("AS")
+                words: [str] = []
+                while self.peek().kind == lex.T_NAME {
+                    words[] = self.take().text
+                }
+                if self.eatop("(") {
+                    while !self.eatop(")") {
+                        if self.take().kind == lex.T_END {
+                            self.fail()
+                        }
+                    }
+                }
+                e.op = E_CAST
+                e.name = words.join(" ")
+                e.kids = [x]
+                e.end = self.peek().end
+                self.wantop(")")
+                return e
+            }
+            if word == "CASE" {
+                self.take()
+                e.op = E_CASE
+                if !self.sees("WHEN") {
+                    e.kids[] = self.expr()
+                    e.n = 1
+                }
+                if !self.sees("WHEN") {
+                    self.fail()
+                }
+                while self.eat("WHEN") {
+                    e.kids[] = self.expr()
+                    self.want("THEN")
+                    e.kids[] = self.expr()
+                }
+                if self.eat("ELSE") {
+                    e.kids[] = self.expr()
+                    e.flag = true
+                }
+                e.end = self.peek().end
+                self.want("END")
+                return e
+            }
+            if word == "EXISTS" {
+                self.take()
+                self.wantop("(")
+                e.op = E_EXISTS
+                e.sub = self.select()
+                e.end = self.peek().end
+                self.wantop(")")
+                return e
+            }
+            if reserved(word) && !(self.toks[self.i + 1].kind == lex.T_OP && self.toks[self.i + 1].text == "(") {
+                self.fail()
+            }
+        }
+        if t.kind == lex.T_NAME || t.kind == lex.T_QUOTED {
+            self.take()
+            if t.kind == lex.T_NAME && self.op("(") { // a function
+                self.take()
+                e.op = E_FUNC
+                e.name = t.text.lower()
+                if self.eatop("*") {
+                    e.star = true
+                } else if !self.op(")") {
+                    if self.eat("DISTINCT") {
+                        e.flag = true
+                    }
+                    e.kids[] = self.expr()
+                    while self.eatop(",") {
+                        e.kids[] = self.expr()
+                    }
+                }
+                e.end = self.peek().end
+                self.wantop(")")
+                if self.eat("FILTER") {
+                    self.wantop("(")
+                    self.want("WHERE")
+                    e.filter = self.expr()
+                    self.wantop(")")
+                    e.end = self.toks[self.i - 1].end
+                }
+                if self.eat("OVER") {
+                    if self.eatop("(") {
+                        e.win = self.windowdef()
+                        self.wantop(")")
+                    } else {
+                        e.over = self.name()
+                    }
+                    e.end = self.toks[self.i - 1].end
+                }
+                return e
+            }
+            e.op = E_COL
+            e.name = t.text
+            if self.op(".") {
+                self.take()
+                e.table = e.name
+                qt: lex.token = self.toks[self.i - 2]
+                e.name = self.name()
+                if self.op(".") { // main.table.column
+                    self.take()
+                    e.table = e.name
+                    qt = self.toks[self.i - 2]
+                    e.name = self.name()
+                }
+                self.refs[] = ref { kind: "qual", at: qt.at, end: qt.end, name: qt.text }
+                self.mark("col", e.table)
+                e.end = self.toks[self.i - 1].end
+            } else {
+                self.refs[] = ref { kind: "col", at: t.at, end: t.end, name: t.text }
+            }
+            return e
+        }
+        self.fail()
+        return e
+    }
+}
+
+// number is an integer literal's value: a real if it doesn't fit
+pub fn number(text: str): record.value {
+    if text.starts("0x") || text.starts("0X") {
+        n: int = 0
+        digits: [str] = text.part(2, len(text)).lower().chars()
+        if len(digits) > 16 {
+            db.fail("sqlite: hex literal too big: ${text}")
+        }
+        digits.walk(d) {
+            n = (n << 4) | "0123456789abcdef".index(d)
+        }
+        return record.integer(n)
+    }
+    err: error = nil
+    n: int = 0
+    try err {
+        n = convert(text)
+    }
+    if err == nil {
+        return record.integer(n)
+    }
+    return record.real(fp.atof(text))
+}
+
+// parse parses one statement (a ; after it is allowed)
+pub fn parse(sql: str): stmt {
+    p: parser = parser { toks: lex.tokens(sql), sql: sql }
+    s: stmt = p.statement()
+    s.refs = p.refs
+    p.eatop(";")
+    if p.peek().kind != lex.T_END {
+        p.fail()
+    }
+    s.sql = sql
+    return s
+}
