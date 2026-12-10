@@ -544,9 +544,12 @@ pub fn on_server(command: str): str {
 
 // guarded gives a script for sh that runs command, with its errors in
 // its output, and stops it with all it started when the script's input
-// ends: that is how a stream is stopped, here or on a server.
+// ends: that is how a stream is stopped, here or on a server. The output
+// goes through a relay (cat, from a fifo) which is stopped too: a docker
+// from snap can't be sent signals (Permission denied), but it ends when
+// what it writes to has gone.
 pub fn guarded(command: str): str {
-    return "exec 3<&0 2>/dev/null; k() { for q in $(pgrep -P $1); do k $q; done; kill -TERM $1 2>/dev/null; }; { ${command} ; } 2>&1 & p=$!; { cat <&3 >/dev/null; k $p; } >/dev/null 2>&1 & w=$!; wait $p; rc=$?; k $w; exit $rc"
+    return "exec 3<&0 2>/dev/null; t() { for q in $(pgrep -P $1); do t $q; done; echo $1; }; d=$(mktemp -d) && mkfifo \"$d/o\" || exit 125; cat \"$d/o\" & r=$!; { ${command} ; } >\"$d/o\" 2>&1 & p=$!; { cat <&3 >/dev/null; kill -TERM $(t $p) $r; sleep 1; kill -KILL $(t $p); } >/dev/null 2>&1 & w=$!; wait $p; rc=$?; wait $r; kill $(t $w) 2>/dev/null; rm -rf \"$d\"; exit $rc"
 }
 
 // streaming starts a command on h, its output read into a stream as it
