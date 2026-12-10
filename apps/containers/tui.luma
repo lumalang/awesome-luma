@@ -263,6 +263,7 @@ pub obj theme {
     accent: style = style { fg: "cyan", bold: true }
     alert: style = style { fg: "red", bold: true }
     cursor: style = style { reverse: true }    // where typing goes
+    key: style = style { bold: true }          // a key in a line of keys
 }
 
 // color_code: the SGR parameters of a color, for the text (base 30) or
@@ -398,6 +399,36 @@ pub obj screen {
             lines[] = row
         }
         self.text(r, lines.join("\n"), st)
+    }
+
+    // keys draws a line of keys and what they do, as text gives them:
+    // "enter open  c copy  q quit", parts with two spaces between them,
+    // each a key (its first word) and what it does. The keys are in the
+    // theme's key style, what they do in its dim one, so the eye finds
+    // the keys. A part of one word is a key alone.
+    fn keys(r: rect, text: str) {
+        x: int = r.x + 1
+        right: int = r.x + r.w
+        text.split("  ").walk(part) {
+            p: str = part.trim()
+            if p == "" || x >= right {
+                skip
+            }
+            key: str = p
+            what: str = ""
+            sp: int = p.index(" ")
+            if sp > 0 {
+                key = p.part(0, sp)
+                what = " ${p.part(sp + 1, len(p))}"
+            }
+            self.text(rect { x: x, y: r.y, w: right - x, h: 1 }, key, self.theme.key)
+            x = x + key.width()
+            if what != "" && x < right {
+                self.text(rect { x: x, y: r.y, w: right - x, h: 1 }, what, self.theme.dim)
+                x = x + what.width()
+            }
+            x = x + 2
+        }
     }
 
     // box draws a border around r, with a title in its top line, and

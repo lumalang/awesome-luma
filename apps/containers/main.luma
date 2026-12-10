@@ -1071,9 +1071,12 @@ obj app: tui.app {
         if self.filtering {
             self.filter.draw(s, parts[3], " Filter: ")
         } else if self.filter.value != "" {
-            s.text(parts[3], " Filter: ${self.filter.value}  (esc clears)   enter logs  f files  s start/stop  r restart  b build again  d remove  q quit", s.theme.dim)
+            shown: str = " Filter: ${self.filter.value} "
+            s.text(parts[3], shown, s.theme.accent)
+            rest: tui.rect = tui.rect { x: parts[3].x + shown.width(), y: parts[3].y, w: larger(parts[3].w - shown.width(), 0), h: 1 }
+            s.keys(rest, "esc clears  enter logs  f files  s start/stop  r restart  b build again  d remove  q quit")
         } else {
-            s.text(parts[3], " enter logs  f files  s start/stop  r restart  b build again  d remove  a all/running  / filter  tab images  q quit", s.theme.dim)
+            s.keys(parts[3], "enter logs  f files  s start/stop  r restart  b build again  d remove  a all/running  / filter  tab images  q quit")
         }
     }
 
@@ -1228,7 +1231,7 @@ obj app: tui.app {
             }
             self.row(s, line, cells[i], widths, st)
         }
-        s.text(parts[3], " d remove  u remove the unused  F5 read again  tab containers  q quit", s.theme.dim)
+        s.keys(parts[3], "d remove  u remove the unused  F5 read again  tab containers  q quit")
     }
 
     fn view_logs(s: tui.screen, parts: [tui.rect]) {
@@ -1252,7 +1255,7 @@ obj app: tui.app {
         if self.finding {
             self.find.draw(s, parts[3], " Find: ")
         } else {
-            s.text(parts[3], " ↑↓ pgup pgdn scroll  end follow  f follow on/off  t times  / find  n next  esc back", s.theme.dim)
+            s.keys(parts[3], "↑↓/pgup/pgdn scroll  end follow  f follow on/off  t times  / find  n next  esc back")
         }
     }
 
@@ -1275,7 +1278,7 @@ obj app: tui.app {
             } else {
                 self.fv.draw(s, inside, self.ftext)
             }
-            s.text(parts[3], " ↑↓ pgup pgdn scroll  c copy it out  esc back", s.theme.dim)
+            s.keys(parts[3], "↑↓/pgup/pgdn scroll  c copy it out  esc back")
             if !self.fjob.done {
                 self.view_job(s, parts[2])
             }
@@ -1406,7 +1409,7 @@ obj app: tui.app {
                 s.text(lines[1], " In the container itself: gone when it is made anew (build again)", s.theme.dim)
             }
         }
-        s.text(foot, " enter open  backspace up  c copy out  g go to  F5 read again  tab changes, mounts  esc back", s.theme.dim)
+        s.keys(foot, "enter open  backspace up  c copy out  g go to  F5 read again  tab changes, mounts  esc back")
     }
 
     fn view_changes(s: tui.screen, inside: tui.rect, foot: tui.rect) {
@@ -1443,7 +1446,7 @@ obj app: tui.app {
             }
             s.text(line, "  ${word.rpad(8)} ${ch.path}", st)
         }
-        s.text(foot, " enter show it in its folder  F5 read again  tab mounts, files  esc back", s.theme.dim)
+        s.keys(foot, "enter show it in its folder  F5 read again  tab mounts, files  esc back")
     }
 
     fn view_mounts(s: tui.screen, inside: tui.rect, foot: tui.rect) {
@@ -1483,7 +1486,7 @@ obj app: tui.app {
             }
             self.row(s, line, cells[i], widths, st)
         }
-        s.text(foot, " enter open the folder  tab files, changes  esc back", s.theme.dim)
+        s.keys(foot, "enter open the folder  tab files, changes  esc back")
     }
 
     fn view_output(s: tui.screen, parts: [tui.rect]) {
@@ -1505,9 +1508,9 @@ obj app: tui.app {
             self.ov.draw(s, inside, self.out.lines.join("\n"))
         }
         if self.out.done {
-            s.text(parts[3], " ↑↓ pgup pgdn scroll  esc back", s.theme.dim)
+            s.keys(parts[3], "↑↓/pgup/pgdn scroll  esc back")
         } else {
-            s.text(parts[3], " ↑↓ pgup pgdn scroll  end follow  esc stops it", s.theme.dim)
+            s.keys(parts[3], "↑↓/pgup/pgdn scroll  end follow  esc stops it")
         }
     }
 }
