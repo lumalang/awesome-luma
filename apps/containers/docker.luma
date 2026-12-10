@@ -52,7 +52,11 @@ pub obj host {
         out: str = ""
         err: error = nil
         try err {
-            out = shell(command)
+            if env.os() == "windows" {
+                out = shell(cmd_line(command))
+            } else {
+                out = shell(command)
+            }
         }
         if err != nil {
             throw error(100, plain(err.message))
@@ -63,6 +67,15 @@ pub obj host {
     // remote: whether the commands run on a server
     fn remote(): bool {
         return self.conn != nil
+    }
+
+    // has_file: whether a file is there on the host; here, it is asked of
+    // the file itself, which works on Windows too
+    fn has_file(path: str): bool {
+        if !self.fake && self.conn == nil {
+            return file(path).exists()
+        }
+        return self.run("[ -f ${quoted(path)} ] && echo yes || echo no").trim() == "yes"
     }
 }
 
@@ -91,6 +104,86 @@ pub fn plain(msg: str): str {
 // quoted gives s as one word for the shell
 pub fn quoted(s: str): str {
     return "'${s.replace("'", "'\\''")}'"
+}
+
+// cmd_line gives a command written for sh, as this app writes them
+// (words, 'quoted' words, && || 2>&1), as a command line for cmd, which
+// runs commands on Windows: cmd doesn't take ' as quotes, so each word is
+// quoted as Windows programs read their arguments, and cmd's own special
+// characters get a ^ before them
+pub fn cmd_line(command: str): str {
+    out: [str] = []
+    word: str = ""
+    begun: bool = false     // a word begun begun (an empty '' is a word too)
+    plain_word: bool = true // no quotes or escapes in it: may be && || 2>&1
+    in_quotes: bool = false
+    escaped: bool = false
+    command.chars().walk(ch) {
+        if escaped {
+            word = "${word}${ch}"
+            escaped = false
+        } else if in_quotes {
+            if ch == "'" {
+                in_quotes = false
+            } else {
+                word = "${word}${ch}"
+            }
+        } else if ch == "'" {
+            in_quotes = true
+            begun = true
+            plain_word = false
+        } else if ch == "\\" {
+            escaped = true
+            begun = true
+            plain_word = false
+        } else if ch == " " {
+            if begun {
+                out[] = cmd_word(word, plain_word)
+            }
+            word = ""
+            begun = false
+            plain_word = true
+        } else {
+            word = "${word}${ch}"
+            begun = true
+        }
+    }
+    if begun {
+        out[] = cmd_word(word, plain_word)
+    }
+    return out.join(" ")
+}
+
+// cmd_word gives one word for cmd_line; && || 2>&1 | > as they are
+fn cmd_word(w: str, plain_word: bool): str {
+    if plain_word && (w == "&&" || w == "||" || w == "2>&1" || w == "|" || w == ">") {
+        return w
+    }
+    q: str = w
+    if w == "" || w.contains(" ") || w.contains("\t") || w.contains("\"") {
+        q = "\""
+        slashes: int = 0
+        w.chars().walk(ch) {
+            if ch == "\\" {
+                slashes = slashes + 1
+            } else if ch == "\"" {
+                q = "${q}${"".lpad(slashes * 2 + 1, "\\")}\""
+                slashes = 0
+            } else {
+                q = "${q}${"".lpad(slashes, "\\")}${ch}"
+                slashes = 0
+            }
+        }
+        q = "${q}${"".lpad(slashes * 2, "\\")}\""
+    }
+    out: str = ""
+    q.chars().walk(ch) {
+        if "()%!^\"<>&|".contains(ch) {
+            out = "${out}^"
+        }
+        out = "${out}${ch}"
+    }
+    return out
 }
 
 // A container, as docker ps gives it, with the labels Compose puts on
@@ -358,6 +451,7 @@ pub obj stream {
     p: ?process = nil      // the command here
     conn: ?ssh.conn = nil  // or on a server: its channel
     ch: int = -1
+    script: str = ""     // on Windows: the batch file it runs in, deleted at the end
 
     // end stops the command, and all it started: its input is closed,
     // and the script it runs in (guarded) stops it then. Killing only
@@ -427,10 +521,28 @@ pub fn streaming(h: host, command: str): stream {
         spawn(pump_ssh, st, c, st.ch)
         return st
     }
-    p: process = shell.start(["sh", "-c", guarded(command)])
+    p: process = start_here(st, command)
     st.p = p
     spawn(pump, st, p)
     return st
+}
+
+// start_here starts a command on this computer, its errors in its output.
+// On Windows it goes into a batch file for cmd (cmd's own command line
+// can't be given to shell.start); stopping it there stops only cmd.
+fn start_here(st: stream, command: str): process {
+    if env.os() != "windows" {
+        return shell.start(["sh", "-c", guarded(command)])
+    }
+    dir: str = env.get("TEMP")
+    if dir == "" {
+        dir = "."
+    }
+    path: str = "${dir}\\luma-containers-${datetime.now().format("hhmmssSSS")}.cmd"
+    // in a batch file % is written %%, ^% included
+    st.script = path
+    file(path).write("@echo off\r\n(${cmd_line(command).replace("%", "%%")}) 2>&1\r\n")
+    return shell.start(["cmd.exe", "/d", "/c", path])
 }
 
 // pump_ssh reads a command's output on a server, a line at a time; while
@@ -477,6 +589,12 @@ fn pump(st: stream, p: process) {
         st.lines[] = clean(line)
     }
     st.code = p.wait()
+    if st.script != "" {
+        err: error = nil
+        try err {
+            file(st.script).delete()
+        }
+    }
     st.done = true
 }
 
@@ -515,7 +633,7 @@ pub fn pull_command(c: container): str {
 pub fn missing(h: host, c: container): [str] {
     out: [str] = []
     c.compose_files().walk(f) {
-        if h.run("[ -f ${quoted(f)} ] && echo yes || echo no").trim() != "yes" {
+        if !h.has_file(f) {
             out[] = f
         }
     }
@@ -524,7 +642,7 @@ pub fn missing(h: host, c: container): [str] {
 
 // exists: whether a file is there on h
 pub fn exists(h: host, path: str): bool {
-    return h.run("[ -f ${quoted(path)} ] && echo yes || echo no").trim() == "yes"
+    return h.has_file(path)
 }
 
 // moved_to makes c's project come from another Compose file: the file
@@ -540,7 +658,7 @@ fn up(path: str): str {
     at: int = -1
     k: int = 0
     path.chars().walk(ch) {
-        if ch == "/" {
+        if ch == "/" || ch == "\\" {
             at = k
         }
         k = k + 1
