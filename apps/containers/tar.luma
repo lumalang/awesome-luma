@@ -1,0 +1,526 @@
+// tar: tar archives, read as they come and written. A tar archive is a
+// row of 512-byte blocks: for each file a block that says its name, size,
+// kind and times, then its bytes. docker cp gives files this way, and so
+// do backups and .tar files.
+//
+// Reading goes as the bytes come, so an archive larger than memory can be
+// gone through: add() gives the reader more bytes, next() says whether an
+// entry is ready ("entry"), more bytes are needed ("more"), or the
+// archive has ended ("end"). An entry's data is skipped unless take()
+// asks for it. list() reads an archive that is all in memory.
+//
+// It reads the formats in use: the old one, ustar, PAX (long names,
+// large files, exact times, as GNU tar, Go and Docker write them) and
+// GNU's long names. A writer makes ustar archives, with PAX for names
+// longer than ustar's.
+
+lock BLOCK: int = 512
+
+// An entry: a file, folder or link in an archive.
+pub obj entry {
+    name: str = ""   // its path in the archive, without a / at the end
+    kind: str = ""   // "file", "dir", "symlink", "link" (a hard link), or "other" (a device, a fifo)
+    size: int = 0    // its data's bytes (a file's)
+    mode: int = 0    // its permission bits: 0x1ED is rwxr-xr-x
+    time: int = 0    // when it last changed: a Unix time
+    link: str = ""   // a link's target
+    user: str = ""
+    group: str = ""
+
+    // perms gives its kind and permissions as ls shows them: drwxr-xr-x
+    fn perms(): str {
+        out: str = "-"
+        if self.kind == "dir" {
+            out = "d"
+        } else if self.kind == "symlink" {
+            out = "l"
+        } else if self.kind == "other" {
+            out = "?"
+        }
+        letters: [str] = ["r", "w", "x"]
+        (0..8).walk(k) {
+            bit: int = 1 << (8 - k)
+            if self.mode & bit != 0 {
+                out = "${out}${letters[k % 3]}"
+            } else {
+                out = "${out}-"
+            }
+        }
+        return out
+    }
+}
+
+// A reader goes through an archive as its bytes come.
+pub obj reader {
+    entry: entry = entry {}   // the entry next() said is ready
+    got: buffer = buffer()    // the entry's data asked for with take()
+    buf: buffer = buffer()
+    left: int = 0             // the entry's data not gone through yet
+    pad: int = 0              // the zero bytes after the data, to a whole block
+    keep: int = 0             // of left, how many go into got
+    pax: {str: str} = {}      // a PAX header's values, for the next entry
+    long_name: str = ""       // GNU's long name and link, for the next entry
+    long_link: str = ""
+    meta: str = ""            // the kind of the header whose data is being read: "x", "L", "K"
+    ended: bool = false
+
+    // add gives the reader more of the archive
+    fn add(bytes: str) {
+        if self.buf.position() > 1048576 {
+            rest: str = self.buf.read()
+            self.buf = buffer(rest)
+        }
+        self.buf.write(bytes)
+    }
+
+    // next goes to the next entry, past the data of the one before:
+    // "entry" (it is in entry), "more" (add more bytes, then ask again)
+    // or "end". Bytes that aren't a tar archive are error 100.
+    fn next(): str {
+        while true {
+            if self.ended {
+                return "end"
+            }
+            if !self.through() {
+                return "more"
+            }
+            if self.meta != "" {
+                self.ended_meta()
+            }
+            if self.buf.remaining() < BLOCK {
+                return "more"
+            }
+            block: str = self.buf.read(BLOCK)
+            b: buffer = buffer(block)
+            if zero(b) {
+                self.ended = true
+                return "end"
+            }
+            if !summed(b) {
+                throw error(100, "this isn't a tar archive (a header's checksum is wrong)")
+            }
+            e: entry = parse(b)
+            kind_flag: str = field(b, 156, 1)
+            size: int = e.size
+            self.left = size
+            self.pad = (BLOCK - size % BLOCK) % BLOCK
+            if kind_flag == "x" || kind_flag == "L" || kind_flag == "K" {
+                self.meta = kind_flag
+                self.keep = size
+                self.got = buffer()
+            } else if kind_flag == "g" {
+                self.keep = 0 // global PAX values: not used
+            } else {
+                if self.long_name != "" {
+                    e.name = trim_slash(self.long_name)
+                }
+                if self.long_link != "" {
+                    e.link = self.long_link
+                }
+                if has(self.pax, "path") {
+                    e.name = trim_slash(self.pax["path"])
+                }
+                if has(self.pax, "linkpath") {
+                    e.link = self.pax["linkpath"]
+                }
+                if has(self.pax, "size") {
+                    e.size = convert(self.pax["size"])
+                    self.left = e.size
+                    self.pad = (BLOCK - e.size % BLOCK) % BLOCK
+                }
+                if has(self.pax, "mtime") {
+                    e.time = convert(self.pax["mtime"].split(".")[0])
+                }
+                if has(self.pax, "uname") {
+                    e.user = self.pax["uname"]
+                }
+                if has(self.pax, "gname") {
+                    e.group = self.pax["gname"]
+                }
+                if e.kind != "file" {
+                    // only a file's data is its own; a hard link's size is 0
+                    if e.kind != "link" {
+                        e.size = 0
+                    }
+                }
+                self.pax = {}
+                self.long_name = ""
+                self.long_link = ""
+                self.keep = 0
+                self.got = buffer()
+                self.entry = e
+                return "entry"
+            }
+        }
+        return "end"
+    }
+
+    // take asks for the entry's data, at most max bytes of it, in got: as
+    // more bytes are added, done() says when it is all there
+    fn take(max: int) {
+        self.keep = max
+        if self.keep > self.left {
+            self.keep = self.left
+        }
+        self.through_kept()
+    }
+
+    // done: whether got has all the data take asked for
+    fn done(): bool {
+        self.through_kept()
+        return self.keep == 0
+    }
+
+    // through_kept moves the data asked for into got, as far as it has come
+    fn through_kept() {
+        n: int = self.keep
+        if n > self.buf.remaining() {
+            n = self.buf.remaining()
+        }
+        if n > 0 {
+            part: str = self.buf.read(n)
+            self.got.write(part)
+            self.keep = self.keep - n
+            self.left = self.left - n
+        }
+    }
+
+    // through goes past the rest of the entry's data and its padding,
+    // keeping what take asked for; false if more bytes are needed
+    fn through(): bool {
+        self.through_kept()
+        if self.keep > 0 {
+            return false
+        }
+        if self.left > 0 {
+            n: int = self.left
+            if n > self.buf.remaining() {
+                n = self.buf.remaining()
+            }
+            self.buf.skip(n)
+            self.left = self.left - n
+            if self.left > 0 {
+                return false
+            }
+        }
+        if self.pad > 0 {
+            if self.buf.remaining() < self.pad {
+                return false
+            }
+            self.buf.skip(self.pad)
+            self.pad = 0
+        }
+        return true
+    }
+
+    // ended_meta takes the values of a PAX or GNU header that was read
+    fn ended_meta() {
+        self.got.reset()
+        data: str = self.got.read()
+        if self.meta == "x" {
+            self.pax = pax_values(self.got)
+        } else if self.meta == "L" {
+            self.long_name = cut_nul(data)
+        } else if self.meta == "K" {
+            self.long_link = cut_nul(data)
+        }
+        self.meta = ""
+        self.got = buffer()
+    }
+}
+
+// list gives the entries of an archive that is all in memory
+pub fn list(data: str): [entry] {
+    r: reader = reader {}
+    r.add(data)
+    out: [entry] = []
+    while r.next() == "entry" {
+        out[] = r.entry
+    }
+    return out
+}
+
+// files gives the files of an archive that is all in memory, with their
+// data, by name
+pub fn files(data: str): {str: str} {
+    r: reader = reader {}
+    r.add(data)
+    out: {str: str} = {}
+    while r.next() == "entry" {
+        if r.entry.kind == "file" {
+            r.take(r.entry.size)
+            r.got.reset()
+            content: str = r.got.read()
+            out[r.entry.name] = content
+        }
+    }
+    return out
+}
+
+// A writer makes an archive in memory.
+pub obj writer {
+    out: buffer = buffer()
+    time: int = 0 // the time given to the entries: 0, or a Unix time
+
+    fn file(name: str, data: str, mode: int = 0x1A4) {
+        n: int = buffer(data).remaining()
+        self.header(name, "0", n, "", mode)
+        self.out.write(data)
+        self.out.write(zeros((BLOCK - n % BLOCK) % BLOCK))
+    }
+
+    fn dir(name: str, mode: int = 0x1ED) {
+        self.header("${trim_slash(name)}/", "5", 0, "", mode)
+    }
+
+    fn symlink(name: str, target: str) {
+        self.header(name, "2", 0, target, 0x1FF)
+    }
+
+    // done ends the archive and gives it
+    fn done(): str {
+        self.out.write(zeros(BLOCK * 2))
+        self.out.reset()
+        s: str = self.out.read()
+        return s
+    }
+
+    fn header(name: str, kind_flag: str, size: int, link: str, mode: int) {
+        if bytes_of(name) > 100 || bytes_of(link) > 100 {
+            values: str = pax_record("path", name)
+            if link != "" {
+                values = "${values}${pax_record("linkpath", link)}"
+            }
+            n: int = bytes_of(values)
+            self.out.write(header_block("PaxHeader", "x", n, "", 0x1A4, self.time))
+            self.out.write(values)
+            self.out.write(zeros((BLOCK - n % BLOCK) % BLOCK))
+        }
+        self.out.write(header_block(name, kind_flag, size, link, mode, self.time))
+    }
+}
+
+// The blocks ---------------------------------------------------------------
+
+// header_block makes a ustar header (a name or link too long is cut: a PAX
+// header before it says it whole)
+fn header_block(name: str, kind_flag: str, size: int, link: str, mode: int, when: int): buffer {
+    b: [byte] = []
+    (1..BLOCK).walk(k) {
+        b[] = 0
+    }
+    put(b, 0, name, 100)
+    put(b, 100, octal(mode, 7), 8)
+    put(b, 108, octal(0, 7), 8)
+    put(b, 116, octal(0, 7), 8)
+    put(b, 124, octal(size, 11), 12)
+    put(b, 136, octal(when, 11), 12)
+    put(b, 148, "        ", 8)
+    put(b, 156, kind_flag, 1)
+    put(b, 157, link, 100)
+    put(b, 257, "ustar", 6)
+    put(b, 263, "00", 2)
+    sum: int = 0
+    b.walk(x) {
+        xi: int = convert(x)
+        sum = sum + xi
+    }
+    put(b, 148, octal(sum, 6), 8)
+    b[155] = 32
+    return buffer(b)
+}
+
+// put writes text's bytes into b from at, at most n of them
+fn put(b: [byte], at: int, text: str, n: int) {
+    bytes: [byte] = convert(text)
+    bytes.walk(k, x) {
+        if k < n {
+            b[at + k] = x
+        }
+    }
+}
+
+fn octal(n: int, digits: int): str {
+    out: str = ""
+    v: int = n
+    while v > 0 {
+        out = "${v % 8}${out}"
+        v = v / 8
+    }
+    return out.lpad(digits, "0")
+}
+
+fn zeros(n: int): buffer {
+    b: buffer = buffer()
+    (1..n).walk(k) {
+        b.write(0)
+    }
+    return b
+}
+
+fn bytes_of(s: str): int {
+    return buffer(s).remaining()
+}
+
+// pax_record gives "len key=value\n", len counting itself
+fn pax_record(key: str, value: str): str {
+    rest: int = bytes_of(" ${key}=${value}\n")
+    n: int = rest + len("${rest}")
+    if len("${n}") > len("${rest}") {
+        n = n + 1
+    }
+    return "${n} ${key}=${value}\n"
+}
+
+// zero: whether a block is all zeros (the end of the archive)
+fn zero(b: buffer): bool {
+    b.reset()
+    all: [byte] = b.read(BLOCK)
+    nothing: bool = true
+    all.walk(x) {
+        if x != 0 {
+            nothing = false
+            stop
+        }
+    }
+    return nothing
+}
+
+// summed: whether a header's checksum is right (summed with the checksum
+// field as spaces; old programs summed signed bytes)
+fn summed(b: buffer): bool {
+    b.reset()
+    all: [byte] = b.read(BLOCK)
+    sum: int = 0
+    signed: int = 0
+    all.walk(k, x) {
+        v: int = convert(x)
+        if k >= 148 && k < 156 {
+            v = 32
+        }
+        sum = sum + v
+        if v > 127 {
+            signed = signed + v - 256
+        } else {
+            signed = signed + v
+        }
+    }
+    want: int = number(b, 148, 8)
+    return want == sum || want == signed
+}
+
+// parse reads a header block's entry
+fn parse(b: buffer): entry {
+    e: entry = entry {}
+    name: str = field(b, 0, 100)
+    if field(b, 257, 5) == "ustar" {
+        prefix: str = field(b, 345, 155)
+        if prefix != "" {
+            name = "${prefix}/${name}"
+        }
+        e.user = field(b, 265, 32)
+        e.group = field(b, 297, 32)
+    }
+    kind_flag: str = field(b, 156, 1)
+    e.kind = "other"
+    if kind_flag == "0" || kind_flag == "" || kind_flag == "7" {
+        e.kind = "file"
+        if name.ends("/") {
+            e.kind = "dir" // the old format's folders
+        }
+    } else if kind_flag == "5" {
+        e.kind = "dir"
+    } else if kind_flag == "2" {
+        e.kind = "symlink"
+    } else if kind_flag == "1" {
+        e.kind = "link"
+    }
+    e.name = trim_slash(name)
+    e.mode = number(b, 100, 8) & 0xFFF
+    e.size = number(b, 124, 12)
+    e.time = number(b, 136, 12)
+    e.link = field(b, 157, 100)
+    return e
+}
+
+// field gives a text field of a header, up to its first NUL
+fn field(b: buffer, at: int, n: int): str {
+    b.reset()
+    b.skip(at)
+    raw: str = b.read(n)
+    return cut_nul(raw)
+}
+
+// number reads a number field: octal digits, or base 256 when its first
+// byte's high bit is set (sizes past 8 GB)
+fn number(b: buffer, at: int, n: int): int {
+    b.reset()
+    b.skip(at)
+    all: [byte] = b.read(n)
+    if len(all) > 0 && all[0] & 0x80 != 0 {
+        first: int = convert(all[0])
+        v: int = first & 0x7F
+        all.part(1, len(all)).walk(x) {
+            xi: int = convert(x)
+            v = v * 256 + xi
+        }
+        return v
+    }
+    v: int = 0
+    all.walk(x) {
+        if x >= 48 && x <= 55 {
+            xi: int = convert(x)
+            v = v * 8 + xi - 48
+        } else if x == 0 || x == 32 {
+            if v > 0 {
+                stop
+            }
+        }
+    }
+    return v
+}
+
+fn cut_nul(s: str): str {
+    b: buffer = buffer(s)
+    b.write(0)
+    out: str = b.until(0)
+    return out
+}
+
+fn trim_slash(name: str): str {
+    out: str = name
+    while out.ends("/") && len(out) > 1 {
+        out = out.part(0, len(out) - 1)
+    }
+    if out.starts("./") {
+        out = out.part(2, len(out))
+    }
+    return out
+}
+
+// pax_values reads PAX records, "len key=value\n" one after another
+fn pax_values(b: buffer): {str: str} {
+    out: {str: str} = {}
+    b.reset()
+    while b.remaining() > 0 {
+        size_text: str = b.until(32)
+        size: int = 0
+        err: error = nil
+        try err {
+            size = convert(size_text.trim())
+        }
+        rest: int = size - bytes_of(size_text) - 1
+        if err != nil || rest <= 0 || rest > b.remaining() {
+            stop
+        }
+        record: str = b.read(rest)
+        if record.ends("\n") {
+            record = record.part(0, len(record) - 1)
+        }
+        eq: int = record.index("=")
+        if eq > 0 {
+            out[record.part(0, eq)] = record.part(eq + 1, len(record))
+        }
+    }
+    return out
+}

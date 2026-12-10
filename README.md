@@ -211,6 +211,7 @@ models with [`gguf`](mods/gguf.luma). `luma get` fetches these for you.
 | Mod | What it does | Docs |
 |---|---|---|
 | [**table**](mods/table.luma) | Tables of data, like pandas. Read CSV, sort, group, join and sum. | [Docs](https://luma-lang.com/docs/data/table/) |
+| [**tar**](mods/tar.luma) | Reading `.tar` archives as they come (`docker cp`, backups), and writing them. | [Docs](https://luma-lang.com/docs/data/tar/) |
 | [**zip**](mods/zip.luma) | Reading and writing `.zip` archives. | [Docs](https://luma-lang.com/docs/data/zip/) |
 
 #### Network

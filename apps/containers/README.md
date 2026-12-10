@@ -1,12 +1,12 @@
 # Luma Containers: Docker in the terminal
 
-See a server's containers, running and stopped, grouped by Compose project. Start, stop, restart and remove them, and read their logs and follow them as new lines come. **Build a container again** from its Compose files, with the output shown as it comes. On a second tab, see the images: which containers use them, and remove the ones no container needs.
+See a server's containers, running and stopped, grouped by Compose project. Start, stop, restart and remove them, and read their logs and follow them as new lines come. **Build a container again** from its Compose files, with the output shown as it comes. **Look at a container's files**, stopped and distroless ones too, and see what it changed since it was made from its image. On a second tab, see the images: which containers use them, and remove the ones no container needs.
 
 It works on the server, or **from your own computer over SSH**, with nothing installed on the server but Docker.
 
 For each container made by Compose, it shows the Compose files and the folder it came from. Docker keeps these itself, as labels on the container, so nothing needs to be set up first.
 
-About 1,700 lines of Luma with the [tui](../../mods/tui.luma) and [ssh](../../mods/ssh.luma) mods. Interpreted or built, on Linux and macOS, and on Windows over SSH.
+About 2,700 lines of Luma with the [tui](../../mods/tui.luma), [ssh](../../mods/ssh.luma) and [tar](../../mods/tar.luma) mods. Interpreted or built, on Linux and macOS, and on Windows, there or over SSH.
 
 ![Luma Containers: a shop's containers and others; the worker that ended with an error is chosen](screenshot.svg)
 
@@ -59,6 +59,7 @@ Then everything works as on the server: the list, logs that follow, build again 
 |---|---|
 | ↑ ↓ PgUp PgDn Home End | choose a container |
 | Enter, `l` | its log |
+| `f` | its files (see below) |
 | `s` | start it, or stop it if it runs |
 | `r` | restart it |
 | `b` | build it again (see below) |
@@ -86,6 +87,30 @@ Then everything works as on the server: the list, logs that follow, build again 
 
 A log opens with its last 500 lines. While it follows, the lines that came since are added every second, up to 5,000 lines. It shows what the container wrote to both its output and its errors, without color codes.
 
+## Files
+
+`f` opens a container's files: its folders, what it changed, and its mounts, on three tabs (Tab goes from one to the next).
+
+**Files** shows a folder at a time, with the size, the time of the last change, the permissions and the owner. Enter opens a folder or shows a file. A link is followed, to a folder too, and Backspace goes up. `g` goes to any path. A text file shows up to its first MB, and a binary one its first 4 kB in hex. Under the list, a line says where the chosen file really is: in the container itself, so gone when it is built again, or in a volume or a folder of the host, so kept.
+
+A running container's folders are listed by `ls` in the container, which is quick. A stopped container, or one without `ls` (distroless images, `FROM scratch`), is read with `docker cp`, which needs nothing in the container: its folders are copied out as a tar archive, and only the names are kept. A folder with a lot under it takes a while that way. The line under the list counts what came, and Esc gives up. Files are always shown with `docker cp`.
+
+**Changes** lists the files the container added, changed and deleted since it was made from its image (`docker container diff`): where the extra space went, what a program wrote where it shouldn't, or what was changed by hand. Enter shows one in its folder. What is in mounts isn't counted.
+
+**Mounts** lists the volumes and the host's folders the container uses, and where they are. Enter opens one.
+
+| Key | In the files |
+|---|---|
+| ↑ ↓ PgUp PgDn Home End | choose |
+| Enter, → | open a folder, show a file (in Changes: show it in its folder; in Mounts: open it) |
+| Backspace, ← | the folder above |
+| `g` | go to a path |
+| F5, Ctrl+R | read it again |
+| Tab | Files, Changes, Mounts |
+| Esc, `q` | back (while reading: give up) |
+
+Nothing in the container is changed: the files are only read.
+
 ## Build again
 
 `b` on a container that Compose made runs Compose for its service, with the same project name, folder and files the container was made with:
@@ -106,8 +131,8 @@ A container that Compose didn't make has no Compose files to build from, and the
 
 | File | What's in it |
 |---|---|
-| `docker.luma` | the `docker` command, without the screen. A `host` runs the commands, and a fake one gives set answers for the tests. `containers` reads `docker ps` in a JSON form of its own, with Compose's labels. Also `start_it`, `stop_it`, `restart_it`, `remove_it`, and `logs`, `logs_since` and `newer` for following. `streaming` runs a command whose output is read in the background as it comes (a `spawn`). `build_command`, `fresh_command` and `pull_command` make the Compose commands. `images` lists the images with the containers made from each. |
-| `main.luma` | the app: the containers, the images, the log, a command's output, and the questions. An action waits for the next tick, so the screen can show "Stopping web…" while Docker works. At the end, `--server` and the SSH login. |
+| `docker.luma` | the `docker` command, without the screen. A `host` runs the commands, and a fake one gives set answers for the tests. `containers` reads `docker ps` in a JSON form of its own, with Compose's labels. Also `start_it`, `stop_it`, `restart_it`, `remove_it`, and `logs`, `logs_since` and `newer` for following. `streaming` runs a command whose output is read in the background as it comes (a `spawn`). `build_command`, `fresh_command` and `pull_command` make the Compose commands. `images` lists the images with the containers made from each. `listing` and `viewing` read a container's folders and files in the background (with `ls`, or `docker cp` and the tar mod), `changes` and `mounts` the rest of the Files view. |
+| `main.luma` | the app: the containers, the images, the log, the files, a command's output, and the questions. An action waits for the next tick, so the screen can show "Stopping web…" while Docker works. At the end, `--server` and the SSH login. |
 | `main_test.luma` | the tests: keys played to the app with a fake Docker (`luma test`) |
-| `tui.luma`, `ssh.luma` | the [tui](../../mods/tui.luma) and [ssh](../../mods/ssh.luma) mods |
+| `tui.luma`, `ssh.luma`, `tar.luma` | the [tui](../../mods/tui.luma), [ssh](../../mods/ssh.luma) and [tar](../../mods/tar.luma) mods |
 

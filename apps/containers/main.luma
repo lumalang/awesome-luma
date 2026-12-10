@@ -56,12 +56,38 @@ obj app: tui.app {
     ov: tui.view = tui.view {}
     out_follow: bool = true
 
+    // a container's files: its folders, what it changed, its mounts
+    files: bool = false
+    fc: docker.container = docker.container {}
+    ftab: int = 0                    // 0 files, 1 changes, 2 mounts
+    fpath: str = "/"
+    fitems: [docker.item] = []
+    fpick: tui.list = tui.list {}
+    fhow: str = ""                   // how the folder was read: ls or tar
+    fwant: str = ""                  // the name to choose once the folder is read
+    fjob: docker.job = docker.job { done: true }
+    fchanges: [docker.change] = []
+    cpick: tui.list = tui.list {}
+    fmounts: [docker.mount] = []
+    mpick: tui.list = tui.list {}
+    fasking: bool = false            // g: a path is asked for
+    fask: tui.ask = tui.ask {}
+    fview: bool = false              // a file is shown
+    ftext: str = ""
+    fv: tui.view = tui.view {}
+    fview_path: str = ""
+    fview_size: int = 0
+    fview_binary: bool = false
+
     fn tick_seconds(): float {
         if self.pending != "" || !self.started {
             return 0.01
         }
         if self.output && !self.out.done {
             return 0.1
+        }
+        if self.files && !self.fjob.done {
+            return 0.05
         }
         return 1.0
     }
@@ -80,6 +106,10 @@ obj app: tui.app {
             if self.out.done && self.message == "" {
                 self.ended()
             }
+            return true
+        }
+        if self.files {
+            self.files_tick()
             return true
         }
         if self.logs {
@@ -254,6 +284,9 @@ obj app: tui.app {
         if self.output {
             return self.output_key(k)
         }
+        if self.files {
+            return self.files_key(k)
+        }
         if self.logs {
             return self.log_key(k)
         }
@@ -314,6 +347,8 @@ obj app: tui.app {
         }
         if k == "enter" || k == "l" {
             self.open_logs(c)
+        } else if k == "f" {
+            self.open_files(c)
         } else if k == "s" {
             if c.running() {
                 self.later("stop", c, "Stopping")
@@ -638,12 +673,242 @@ obj app: tui.app {
         self.say("\"${self.find.value}\" isn't in the log.", true)
     }
 
+    // files ------------------------------------------------------------
+
+    fn open_files(c: docker.container) {
+        self.files = true
+        self.fc = c
+        self.ftab = 0
+        self.fview = false
+        self.fasking = false
+        self.fchanges = []
+        self.fmounts = []
+        self.say("", false)
+        err: error = nil
+        try err {
+            self.fmounts = docker.mounts(self.h, c)
+        }
+        self.go_to("/", "")
+    }
+
+    // go_to reads a folder; want is the name to choose in it
+    fn go_to(path: str, want: str) {
+        docker.give_up(self.fjob)
+        self.fpath = path
+        self.fwant = want
+        self.fitems = []
+        self.fpick = tui.list {}
+        self.fjob = docker.listing(self.h, self.fc, path)
+        self.files_tick()
+    }
+
+    fn open_file(path: str) {
+        docker.give_up(self.fjob)
+        self.fjob = docker.viewing(self.h, self.fc, path)
+        self.files_tick()
+    }
+
+    // up goes to the folder above, with the one it was in chosen
+    fn up() {
+        if self.fpath == "/" {
+            return
+        }
+        parts: [str] = self.fpath.split("/")
+        self.go_to(docker.parent(self.fpath), parts[len(parts) - 1])
+    }
+
+    // files_tick takes what a job read, once it is done
+    fn files_tick() {
+        j: docker.job = self.fjob
+        if !j.done || j.what == "" {
+            return
+        }
+        self.fjob = docker.job { done: true }
+        if j.given_up {
+            return
+        }
+        if j.error != "" {
+            self.say(j.error, true)
+            return
+        }
+        if j.what == "list" {
+            self.fitems = j.items
+            self.fhow = j.how
+            self.fpick = tui.list {}
+            if self.fpath != "/" && len(j.items) > 0 {
+                self.fpick.at = 1 // past ..
+            }
+            if self.fwant != "" {
+                self.frows().walk(k, it) {
+                    if it.name == self.fwant {
+                        self.fpick.at = k
+                    }
+                }
+                self.fwant = ""
+            }
+            self.say("", false)
+        } else if j.is_dir {
+            self.go_to(j.path, "")
+        } else {
+            self.fview = true
+            self.fview_path = j.path
+            self.fview_size = j.size
+            self.fview_binary = j.binary
+            self.fv = tui.view {}
+            if j.binary {
+                self.ftext = hex_dump(j.text, 4096)
+            } else {
+                self.ftext = j.text.replace("\r", "").replace("\t", "    ")
+            }
+            self.say("", false)
+        }
+    }
+
+    // frows gives the rows of the folder: .. first, but in /
+    fn frows(): [docker.item] {
+        out: [docker.item] = []
+        if self.fpath != "/" {
+            out[] = docker.item { name: "..", kind: "dir" }
+        }
+        self.fitems.walk(it) {
+            out[] = it
+        }
+        return out
+    }
+
+    fn files_key(k: str): bool {
+        if !self.fjob.done {
+            if k == "escape" || k == "q" {
+                docker.give_up(self.fjob)
+                self.fjob = docker.job { done: true }
+                self.say("Given up.", true)
+            }
+            return true
+        }
+        if self.fasking {
+            a: str = self.fask.key(k)
+            if a == "escape" {
+                self.fasking = false
+            } else if a == "enter" {
+                self.fasking = false
+                p: str = self.fask.line.value.trim()
+                if p != "" {
+                    if !p.starts("/") {
+                        p = docker.joined(self.fpath, p)
+                    }
+                    self.open_file(docker.resolved("/", p))
+                }
+            }
+            return true
+        }
+        if self.fview {
+            if k == "escape" || k == "q" || k == "backspace" || k == "left" {
+                self.fview = false
+                self.say("", false)
+            } else {
+                self.fv.key(k)
+            }
+            return true
+        }
+        if k == "escape" || k == "q" {
+            self.files = false
+            self.say("", false)
+            self.reread()
+            return true
+        }
+        if k == "tab" {
+            self.ftab = (self.ftab + 1) % 3
+            self.say("", false)
+            if self.ftab == 1 && len(self.fchanges) == 0 {
+                self.read_changes()
+            }
+            return true
+        }
+        if k == "g" {
+            self.fask = tui.ask {}
+            self.fask.line.set(self.fpath)
+            self.fasking = true
+            return true
+        }
+        if self.ftab == 1 {
+            return self.changes_key(k)
+        }
+        if self.ftab == 2 {
+            return self.mounts_key(k)
+        }
+        rows: [docker.item] = self.frows()
+        if self.fpick.key(k, len(rows)) {
+            return true
+        }
+        if k == "backspace" || k == "left" {
+            self.up()
+        } else if k == "f5" || k == "ctrl+r" {
+            self.go_to(self.fpath, "")
+        } else if (k == "enter" || k == "right") && self.fpick.at < len(rows) {
+            it: docker.item = rows[self.fpick.at]
+            if it.name == ".." {
+                self.up()
+            } else if it.kind == "dir" {
+                self.go_to(docker.joined(self.fpath, it.name), "")
+            } else if it.kind == "other" {
+                self.say("${it.name} is a device or a pipe: it has no contents to show.", true)
+            } else {
+                // a file, or a link: viewing follows it, to a folder too
+                self.open_file(docker.joined(self.fpath, it.name))
+            }
+        }
+        return true
+    }
+
+    fn read_changes() {
+        err: error = nil
+        try err {
+            self.fchanges = docker.changes(self.h, self.fc)
+        }
+        if err != nil {
+            self.say(err.message, true)
+        }
+        self.cpick = tui.list {}
+    }
+
+    fn changes_key(k: str): bool {
+        if self.cpick.key(k, len(self.fchanges)) {
+            return true
+        }
+        if k == "f5" || k == "ctrl+r" {
+            self.read_changes()
+        } else if k == "enter" && self.cpick.at < len(self.fchanges) {
+            ch: docker.change = self.fchanges[self.cpick.at]
+            if ch.kind == "D" {
+                self.say("${ch.path} was deleted: it is only in the image.", true)
+                return true
+            }
+            self.ftab = 0
+            parts: [str] = ch.path.split("/")
+            self.go_to(docker.parent(ch.path), parts[len(parts) - 1])
+        }
+        return true
+    }
+
+    fn mounts_key(k: str): bool {
+        if self.mpick.key(k, len(self.fmounts)) {
+            return true
+        }
+        if k == "enter" && self.mpick.at < len(self.fmounts) {
+            self.ftab = 0
+            self.go_to(self.fmounts[self.mpick.at].Destination, "")
+        }
+        return true
+    }
+
     // the screen -------------------------------------------------------
 
     fn view(s: tui.screen) {
         parts: [tui.rect] = s.area().rows([1, 0, 1, 1])
         if self.output {
             self.view_output(s, parts)
+        } else if self.files {
+            self.view_files(s, parts)
         } else if self.logs {
             self.view_logs(s, parts)
         } else if self.tab == 1 {
@@ -718,9 +983,9 @@ obj app: tui.app {
         if self.filtering {
             self.filter.draw(s, parts[3], " Filter: ")
         } else if self.filter.value != "" {
-            s.text(parts[3], " Filter: ${self.filter.value}  (esc clears)   enter logs  s start/stop  r restart  b build again  d remove  q quit", s.theme.dim)
+            s.text(parts[3], " Filter: ${self.filter.value}  (esc clears)   enter logs  f files  s start/stop  r restart  b build again  d remove  q quit", s.theme.dim)
         } else {
-            s.text(parts[3], " enter logs  s start/stop  r restart  b build again  d remove  a all/running  / filter  tab images  q quit", s.theme.dim)
+            s.text(parts[3], " enter logs  f files  s start/stop  r restart  b build again  d remove  a all/running  / filter  tab images  q quit", s.theme.dim)
         }
     }
 
@@ -903,6 +1168,210 @@ obj app: tui.app {
         }
     }
 
+
+    fn view_files(s: tui.screen, parts: [tui.rect]) {
+        c: docker.container = self.fc
+        s.fill(parts[0], " ", s.theme.title)
+        if self.fview {
+            what: str = docker.size_text(self.fview_size)
+            if self.fview_size > 1048576 {
+                what = "${what}, the first 1 MB shown"
+            }
+            if self.fview_binary {
+                what = "${what}, binary: the first 4 kB in hex"
+            }
+            s.text(parts[0], " Files · ${c.name} · ${self.fview_path} · ${what}", s.theme.title)
+            inside: tui.rect = s.box(parts[1], self.fview_path)
+            if self.ftext == "" {
+                s.text(inside, "The file is empty.", s.theme.dim)
+            } else {
+                self.fv.draw(s, inside, self.ftext)
+            }
+            s.text(parts[3], " ↑↓ pgup pgdn scroll  esc back", s.theme.dim)
+            return
+        }
+        how: str = ""
+        if self.fhow == "tar" && self.ftab == 0 {
+            how = " · copied out with docker cp"
+        }
+        state: str = "running"
+        if !c.running() {
+            state = "stopped"
+        }
+        s.text(parts[0], " Files · ${c.name} (${state})${how}", s.theme.title)
+        names: [str] = ["Files", "Changes", "Mounts (${len(self.fmounts)})"]
+        title: str = ""
+        names.walk(k, n) {
+            if k > 0 {
+                title = "${title} · "
+            }
+            if k == self.ftab {
+                title = "${title}[${n}]"
+            } else {
+                title = "${title}${n}"
+            }
+        }
+        inside: tui.rect = s.box(parts[1], "${title} (tab)")
+        if self.ftab == 1 {
+            self.view_changes(s, inside, parts[3])
+        } else if self.ftab == 2 {
+            self.view_mounts(s, inside, parts[3])
+        } else {
+            self.view_folder(s, inside, parts[3])
+        }
+        if !self.fjob.done {
+            j: docker.job = self.fjob
+            got: str = ""
+            if j.read > 0 {
+                got = " · ${docker.size_text(j.read)}"
+            }
+            s.fill(parts[2], " ", s.theme.accent)
+            s.text(parts[2], " Reading ${j.path}…${got}  (esc gives up)", s.theme.accent)
+        }
+        if self.fasking {
+            self.fask.draw(s, "Go to a folder or file:")
+        }
+    }
+
+    fn view_folder(s: tui.screen, inside: tui.rect, foot: tui.rect) {
+        rows: [tui.rect] = inside.rows([1, 1, 0, 2])
+        s.text(rows[0], " ${self.fpath}", s.theme.accent)
+        items: [docker.item] = self.frows()
+        cells: [[str]] = []
+        items.walk(it) {
+            size: str = ""
+            if it.kind == "file" {
+                size = docker.size_text(it.size)
+            }
+            name: str = it.name
+            if it.kind == "dir" && name != ".." {
+                name = "${name}/"
+            } else if it.kind == "symlink" {
+                name = "${name} → ${it.link}"
+            }
+            cells[] = [name, size, it.when, it.perms, it.owner]
+        }
+        header: [str] = ["Name", "Size", "Changed", "Permissions", "Owner"]
+        widths: [int] = self.widths(header, cells, [50, 10, 18, 11, 12])
+        self.row(s, rows[1], header, widths, s.theme.title)
+        body: tui.rect = rows[2]
+        if len(self.fitems) == 0 && self.fjob.done {
+            s.text(tui.rect { x: body.x, y: body.y + len(items), w: body.w, h: 1 }, "  The folder is empty.", s.theme.dim)
+        }
+        self.fpick.page = larger(body.h, 1)
+        self.fpick.fit(len(items))
+        (0..body.h - 1).walk(k) {
+            i: int = self.fpick.top + k
+            if i >= len(items) {
+                stop
+            }
+            line: tui.rect = tui.rect { x: body.x, y: body.y + k, w: body.w, h: 1 }
+            it: docker.item = items[i]
+            st: tui.style = s.theme.normal
+            if it.kind == "dir" {
+                st = tui.style { fg: "bright blue", bold: true }
+            } else if it.kind == "symlink" {
+                st = tui.style { fg: "cyan" }
+            }
+            if i == self.fpick.at {
+                st = s.theme.selected
+                s.fill(line, " ", st)
+            }
+            self.row(s, line, cells[i], widths, st)
+        }
+        // under the list: where the chosen one is, and whether it is in a mount
+        if self.fpick.at < len(items) && items[self.fpick.at].name != ".." {
+            it: docker.item = items[self.fpick.at]
+            path: str = docker.joined(self.fpath, it.name)
+            lines: [tui.rect] = rows[3].rows([1, 1])
+            s.text(lines[0], " ${path}", s.theme.dim)
+            m: ?docker.mount = docker.mounted(self.fmounts, path)
+            if m != nil {
+                s.text(lines[1], " ${mount_text(m)}: kept when the container is made anew", s.theme.accent)
+            } else {
+                s.text(lines[1], " In the container itself: gone when it is made anew (build again)", s.theme.dim)
+            }
+        }
+        s.text(foot, " enter open  backspace up  g go to  F5 read again  tab changes, mounts  esc back", s.theme.dim)
+    }
+
+    fn view_changes(s: tui.screen, inside: tui.rect, foot: tui.rect) {
+        rows: [tui.rect] = inside.rows([1, 0])
+        added: int = len(self.fchanges.filter(fn(x) => x.kind == "A"))
+        changed: int = len(self.fchanges.filter(fn(x) => x.kind == "C"))
+        deleted: int = len(self.fchanges.filter(fn(x) => x.kind == "D"))
+        s.text(rows[0], " Since it was made from ${self.fc.image}: ${added} added, ${changed} changed, ${deleted} deleted", s.theme.accent)
+        body: tui.rect = rows[1]
+        if len(self.fchanges) == 0 {
+            s.text(body, "  Nothing changed: its files are as in the image (mounts aren't counted).", s.theme.dim)
+        }
+        self.cpick.page = larger(body.h, 1)
+        self.cpick.fit(len(self.fchanges))
+        (0..body.h - 1).walk(k) {
+            i: int = self.cpick.top + k
+            if i >= len(self.fchanges) {
+                stop
+            }
+            line: tui.rect = tui.rect { x: body.x, y: body.y + k, w: body.w, h: 1 }
+            ch: docker.change = self.fchanges[i]
+            word: str = "changed"
+            st: tui.style = tui.style { fg: "bright yellow" }
+            if ch.kind == "A" {
+                word = "added"
+                st = tui.style { fg: "green" }
+            } else if ch.kind == "D" {
+                word = "deleted"
+                st = tui.style { fg: "red" }
+            }
+            if i == self.cpick.at {
+                st = s.theme.selected
+                s.fill(line, " ", st)
+            }
+            s.text(line, "  ${word.rpad(8)} ${ch.path}", st)
+        }
+        s.text(foot, " enter show it in its folder  F5 read again  tab mounts, files  esc back", s.theme.dim)
+    }
+
+    fn view_mounts(s: tui.screen, inside: tui.rect, foot: tui.rect) {
+        rows: [tui.rect] = inside.rows([1, 1, 0])
+        s.text(rows[0], " Folders kept outside the container: a volume of Docker's, or a folder of the host", s.theme.accent)
+        cells: [[str]] = []
+        self.fmounts.walk(m) {
+            rw: str = "read-write"
+            if !m.RW {
+                rw = "read-only"
+            }
+            from: str = m.Source
+            if m.Type == "volume" && m.Name != "" {
+                from = "${m.Name} (${m.Source})"
+            }
+            cells[] = [m.Destination, m.Type, from, rw]
+        }
+        header: [str] = ["In the container", "Type", "From", "Access"]
+        widths: [int] = self.widths(header, cells, [40, 8, 70, 10])
+        self.row(s, rows[1], header, widths, s.theme.title)
+        body: tui.rect = rows[2]
+        if len(self.fmounts) == 0 {
+            s.text(body, "  None: all its files are in the container, and gone when it is made anew.", s.theme.dim)
+        }
+        self.mpick.page = larger(body.h, 1)
+        self.mpick.fit(len(self.fmounts))
+        (0..body.h - 1).walk(k) {
+            i: int = self.mpick.top + k
+            if i >= len(self.fmounts) {
+                stop
+            }
+            line: tui.rect = tui.rect { x: body.x, y: body.y + k, w: body.w, h: 1 }
+            st: tui.style = s.theme.normal
+            if i == self.mpick.at {
+                st = s.theme.selected
+                s.fill(line, " ", st)
+            }
+            self.row(s, line, cells[i], widths, st)
+        }
+        s.text(foot, " enter open the folder  tab files, changes  esc back", s.theme.dim)
+    }
+
     fn view_output(s: tui.screen, parts: [tui.rect]) {
         s.fill(parts[0], " ", s.theme.title)
         how: str = "running"
@@ -928,6 +1397,60 @@ obj app: tui.app {
         }
     }
 }
+
+// mount_text says where a mount's files are
+fn mount_text(m: docker.mount): str {
+    if m.Type == "volume" {
+        return "In the volume ${m.Name}"
+    }
+    if m.Type == "bind" {
+        return "In ${m.Source} of the host"
+    }
+    return "In a ${m.Type} mount"
+}
+
+// hex_dump shows the first n bytes as hex, 16 on a line, with the
+// letters beside them
+fn hex_dump(data: str, n: int): str {
+    b: buffer = buffer(data)
+    lines: [str] = []
+    at: int = 0
+    while b.remaining() > 0 && at < n {
+        k: int = 16
+        if k > b.remaining() {
+            k = b.remaining()
+        }
+        row: [byte] = b.read(k)
+        hex: str = ""
+        letters: str = ""
+        row.walk(x) {
+            xi: int = convert(x)
+            hex = "${hex}${hex_of(xi, 2)} "
+            if xi >= 32 && xi < 127 {
+                one: str = convert([x])
+                letters = "${letters}${one}"
+            } else {
+                letters = "${letters}."
+            }
+        }
+        lines[] = "${hex_of(at, 8)}  ${hex.rpad(48)} ${letters}"
+        at = at + 16
+    }
+    return lines.join("\n")
+}
+
+// hex_of writes n in hex, with zeros to digits
+fn hex_of(n: int, digits: int): str {
+    hexdigits: str = "0123456789abcdef"
+    out: str = ""
+    v: int = n
+    while v > 0 {
+        out = "${hexdigits.part(v % 16, v % 16 + 1)}${out}"
+        v = v / 16
+    }
+    return out.lpad(digits, "0")
+}
+
 
 // buttons are the answers to build again
 fn buttons(): [str] {

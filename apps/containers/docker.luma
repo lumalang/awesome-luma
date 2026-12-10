@@ -2,6 +2,7 @@
 // through a host, which runs it: on this computer, or on a server over
 // SSH. A fake host gives set answers, for the tests.
 import "ssh"
+import "tar"
 
 // A host runs docker commands. fake: answers come from answers, by the
 // longest key that the command starts with; an answer that starts with
@@ -452,6 +453,8 @@ pub obj stream {
     conn: ?ssh.conn = nil  // or on a server: its channel
     ch: int = -1
     script: str = ""     // on Windows: the batch file it runs in, deleted at the end
+    fake: bool = false     // a fake host's: its answer is in rest
+    rest: str = ""
 
     // end stops the command, and all it started: its input is closed,
     // and the script it runs in (guarded) stops it then. Killing only
@@ -472,6 +475,64 @@ pub obj stream {
             }
         }
     }
+
+    // chunk gives the next bytes of its output as they come (its errors
+    // are in it too); "" at its end
+    fn chunk(): str {
+        if self.fake {
+            out: str = self.rest
+            self.rest = ""
+            return out
+        }
+        out: str = ""
+        err: error = nil
+        try err {
+            c: ?ssh.conn = self.conn
+            p: ?process = self.p
+            if c != nil {
+                out = c.more(self.ch)
+            } else if p != nil {
+                piece: str = p.some(65536)
+                out = piece
+            }
+        }
+        return out
+    }
+
+    // finish stops it if it still runs, waits for it to end, and gives
+    // its exit code
+    fn finish(): int {
+        if self.fake {
+            return self.code
+        }
+        err: error = nil
+        try err {
+            c: ?ssh.conn = self.conn
+            p: ?process = self.p
+            if c != nil {
+                c.eof(self.ch)
+                while c.more(self.ch) != "" {
+                }
+                self.code = c.wait_end(self.ch)
+            } else if p != nil {
+                if env.os() == "windows" {
+                    p.kill()
+                } else {
+                    p.close()
+                }
+                self.code = p.wait()
+            }
+        }
+        if self.script != "" {
+            e: error = nil
+            try e {
+                file(self.script).delete()
+            }
+            self.script = ""
+        }
+        self.done = true
+        return self.code
+    }
 }
 
 // on_server gives a command for a server: an SSH session's PATH is
@@ -491,6 +552,29 @@ pub fn guarded(command: str): str {
 // streaming starts a command on h, its output read into a stream as it
 // comes; a fake host gives its answer at once (a "!" answer: exit 1)
 pub fn streaming(h: host, command: str): stream {
+    st: stream = opened(h, command)
+    if st.fake {
+        if st.rest != "" {
+            st.lines = st.rest.split("\n")
+        }
+        st.rest = ""
+        st.done = true
+        return st
+    }
+    c: ?ssh.conn = st.conn
+    p: ?process = st.p
+    if c != nil {
+        spawn(pump_ssh, st, c, st.ch)
+    } else if p != nil {
+        spawn(pump, st, p)
+    }
+    return st
+}
+
+// opened starts a command on h, and gives it without reading it: its
+// output comes with chunk(), its exit code with finish(). A fake host's
+// answer comes at once (a "!" answer: exit 1).
+pub fn opened(h: host, command: str): stream {
     h.ran[] = command
     st: stream = stream { command: command }
     if h.fake {
@@ -508,22 +592,18 @@ pub fn streaming(h: host, command: str): stream {
             a = a.part(1, len(a))
             st.code = 1
         }
-        if a != "" {
-            st.lines = a.split("\n")
-        }
-        st.done = true
+        st.fake = true
+        st.rest = a
         return st
     }
     c: ?ssh.conn = h.conn
     if c != nil {
         st.conn = c
         st.ch = c.start("sh -c ${quoted(on_server(guarded(command)))}")
-        spawn(pump_ssh, st, c, st.ch)
         return st
     }
     p: process = start_here(st, command)
     st.p = p
-    spawn(pump, st, p)
     return st
 }
 
@@ -812,4 +892,429 @@ pub fn remember(path: str, project: str, compose_file: str) {
     }
     folder(up(path)).make()
     file(path).write(lines)
+}
+
+// Files in a container ----------------------------------------------------
+
+lock VIEW_MAX: int = 1048576 // the bytes of a file shown at most
+
+// An item: a file, folder or link in a container's folder.
+pub obj item {
+    name: str = ""
+    kind: str = ""   // "dir", "file", "symlink", "other"
+    size: int = 0
+    perms: str = ""  // drwxr-xr-x
+    owner: str = ""
+    when: str = ""   // as it is shown: "Dec 10 08:51", "2025-11-05 09:19"
+    link: str = ""   // a link's target
+}
+
+// A change: a file the container added (A), changed (C) or deleted (D)
+// since it was made from its image.
+pub obj change {
+    kind: str = ""
+    path: str = ""
+}
+
+// A mount: a folder of the container that is a volume or a folder of
+// the host, kept when the container is made anew.
+pub obj mount {
+    Type: str = ""
+    Name: str = ""
+    Source: str = ""
+    Destination: str = ""
+    RW: bool = true
+}
+
+// A job reads a folder or a file of a container in the background: the
+// screen stays live, and a large one can be given up.
+pub obj job {
+    what: str = ""          // "list" or "view"
+    path: str = ""          // the folder or file asked for
+    items: [item] = []      // a folder's
+    text: str = ""          // a file's, as much as is shown
+    size: int = 0           // the file's whole size
+    binary: bool = false
+    is_dir: bool = false    // the file asked for is a folder (or a link to one)
+    how: str = ""           // "ls" (listed in the container) or "tar" (copied out)
+    read: int = 0           // bytes copied so far
+    error: str = ""
+    done: bool = false
+    given_up: bool = false
+    st: stream = stream {}
+}
+
+// joined gives a path in a folder
+pub fn joined(dir: str, name: str): str {
+    if dir.ends("/") {
+        return "${dir}${name}"
+    }
+    return "${dir}/${name}"
+}
+
+// parent gives a path's folder ("/" for "/" and its children)
+pub fn parent(path: str): str {
+    at: int = -1
+    k: int = 0
+    path.chars().walk(ch) {
+        if ch == "/" && k < len(path) - 1 {
+            at = k
+        }
+        k = k + 1
+    }
+    if at <= 0 {
+        return "/"
+    }
+    return path.part(0, at)
+}
+
+// resolved gives where a link in a folder points, as a path without . or ..
+pub fn resolved(dir: str, target: str): str {
+    whole: str = target
+    if !target.starts("/") {
+        whole = joined(dir, target)
+    }
+    parts: [str] = []
+    whole.split("/").walk(x) {
+        if x == ".." {
+            if len(parts) > 0 {
+                parts = parts.part(0, len(parts) - 1)
+            }
+        } else if x != "" && x != "." {
+            parts[] = x
+        }
+    }
+    return "/${parts.join("/")}"
+}
+
+// listing starts reading a folder of c: with ls in the container when it
+// runs and has ls, else copied out with docker cp (which needs nothing in
+// the container, and works on stopped ones too)
+pub fn listing(h: host, c: container, path: str): job {
+    j: job = job { what: "list", path: path }
+    spawn(list_it, h, c, j)
+    return j
+}
+
+// viewing starts reading a file of c, copied out with docker cp
+pub fn viewing(h: host, c: container, path: str): job {
+    j: job = job { what: "view", path: path, how: "tar" }
+    spawn(view_it, h, c, j)
+    return j
+}
+
+fn list_it(h: host, c: container, j: job) {
+    if c.running() {
+        out: str = ""
+        err: error = nil
+        try err {
+            out = h.run("docker exec -e LC_ALL=C ${quoted(c.id)} ls -la ${quoted(dir_path(j.path))}")
+        }
+        if err == nil {
+            j.how = "ls"
+            j.items = ls_items(out)
+            j.done = true
+            return
+        }
+        if !no_ls(err.message) {
+            j.error = err.message.replace("ls: ", "")
+            j.done = true
+            return
+        }
+    }
+    j.how = "tar"
+    err: error = nil
+    try err {
+        j.st = opened(h, "docker cp ${quoted("${c.id}:${dir_path(j.path)}.")} -")
+        r: tar.reader = tar.reader {}
+        first: str = ""
+        while !j.given_up {
+            state: str = r.next()
+            if state == "end" {
+                stop
+            }
+            if state == "entry" {
+                e: tar.entry = r.entry
+                if e.name != "." && e.name != "" && !e.name.contains("/") {
+                    j.items[] = item_of(e)
+                }
+            } else {
+                piece: str = j.st.chunk()
+                if piece == "" {
+                    stop
+                }
+                if first == "" {
+                    first = piece
+                }
+                j.read = j.read + buffer(piece).remaining()
+                r.add(piece)
+            }
+        }
+        code: int = j.st.finish()
+        if !j.given_up && code != 0 && len(j.items) == 0 {
+            j.error = not_copied(first, code)
+        }
+    }
+    if err != nil {
+        j.st.finish()
+        if j.error == "" {
+            j.error = err.message
+        }
+    }
+    j.items = sorted(j.items)
+    j.done = true
+}
+
+fn view_it(h: host, c: container, j: job) {
+    path: str = j.path
+    hops: int = 0
+    err: error = nil
+    try err {
+        while hops < 8 && !j.given_up {
+            j.st = opened(h, "docker cp ${quoted("${c.id}:${path}")} -")
+            r: tar.reader = tar.reader {}
+            first: str = ""
+            state: str = r.next()
+            while state == "more" && !j.given_up {
+                piece: str = j.st.chunk()
+                if piece == "" {
+                    stop
+                }
+                if first == "" {
+                    first = piece
+                }
+                r.add(piece)
+                state = r.next()
+            }
+            if state != "entry" {
+                code: int = j.st.finish()
+                if !j.given_up {
+                    j.error = not_copied(first, code)
+                }
+                stop
+            }
+            e: tar.entry = r.entry
+            if e.kind == "symlink" {
+                j.st.finish()
+                path = resolved(parent(path), e.link)
+                hops = hops + 1
+            } else if e.kind == "dir" {
+                j.st.finish()
+                j.is_dir = true
+                j.path = path
+                stop
+            } else {
+                j.path = path
+                j.size = e.size
+                want: int = e.size
+                if want > VIEW_MAX {
+                    want = VIEW_MAX
+                }
+                r.take(want)
+                while !r.done() && !j.given_up {
+                    piece: str = j.st.chunk()
+                    if piece == "" {
+                        stop
+                    }
+                    j.read = j.read + buffer(piece).remaining()
+                    r.add(piece)
+                }
+                j.st.finish()
+                r.got.reset()
+                data: str = r.got.read()
+                j.binary = is_binary(r.got)
+                j.text = data
+                stop
+            }
+        }
+        if hops >= 8 {
+            j.error = "too many links one after another"
+        }
+    }
+    if err != nil {
+        j.st.finish()
+        j.error = err.message
+    }
+    j.done = true
+}
+
+// give_up stops a job that still reads
+pub fn give_up(j: job) {
+    j.given_up = true
+}
+
+fn dir_path(path: str): str {
+    if path.ends("/") {
+        return path
+    }
+    return "${path}/"
+}
+
+// no_ls: whether docker exec failed because the container has no ls
+fn no_ls(msg: str): bool {
+    // 127 and 126: the program isn't there, or can't run (its message
+    // goes where shell doesn't keep it)
+    return msg.contains("executable file not found") || msg.contains("exec: \"ls\"") || msg.contains("no such file or directory: unknown") || msg.contains("exit 127") || msg.contains("exit 126")
+}
+
+// not_copied says why docker cp gave no archive: its message, if it
+// wrote one
+fn not_copied(first: str, code: int): str {
+    text: str = first.trim()
+    if text.contains("\0") || text == "" {
+        return "docker cp failed (exit ${code})"
+    }
+    text = text.split("\n")[0].replace("Error response from daemon: ", "")
+    return plain(text)
+}
+
+fn is_binary(b: buffer): bool {
+    b.reset()
+    n: int = b.remaining()
+    if n > 8000 {
+        n = 8000
+    }
+    head: [byte] = b.read(n)
+    found: bool = false
+    head.walk(x) {
+        if x == 0 {
+            found = true
+            stop
+        }
+    }
+    return found
+}
+
+fn item_of(e: tar.entry): item {
+    dt: datetime = convert(e.time)
+    it: item = item { name: e.name, kind: e.kind, size: e.size, perms: e.perms(), link: e.link, owner: e.user, when: dt.format("YYYY-MM-DD hh:mm") }
+    if e.kind == "link" {
+        it.kind = "file"
+    }
+    if it.owner == "" {
+        it.owner = "-"
+    }
+    return it
+}
+
+// ls_items reads what ls -la wrote: one line for each, the name after
+// the date (8 fields before it, 9 for a device's "major, minor")
+pub fn ls_items(out: str): [item] {
+    items: [item] = []
+    out.split("\n").walk(line) {
+        l: str = line.replace("\r", "")
+        if l.starts("total ") || l.trim() == "" {
+            skip
+        }
+        words: [str] = l.split()
+        if len(words) < 9 {
+            skip
+        }
+        before: int = 8
+        if words[4].ends(",") {
+            before = 9
+        }
+        name: str = rest_after(l, before)
+        perms: str = words[0]
+        it: item = item { perms: perms, owner: words[2] }
+        it.kind = "other"
+        if perms.starts("d") {
+            it.kind = "dir"
+        } else if perms.starts("-") {
+            it.kind = "file"
+        } else if perms.starts("l") {
+            it.kind = "symlink"
+            at: int = name.index(" -> ")
+            if at >= 0 {
+                it.link = name.part(at + 4, len(name))
+                name = name.part(0, at)
+            }
+        }
+        if before == 8 {
+            err: error = nil
+            try err {
+                it.size = convert(words[4])
+            }
+        }
+        it.when = "${words[before - 3]} ${words[before - 2].lpad(2)} ${words[before - 1].lpad(5)}"
+        it.name = name
+        if name != "." && name != ".." {
+            items[] = it
+        }
+    }
+    return sorted(items)
+}
+
+// rest_after gives a line after its first n fields and the spaces after
+// them: a name keeps its own spaces
+fn rest_after(line: str, n: int): str {
+    fields: int = 0
+    in_word: bool = false
+    at: int = -1
+    k: int = 0
+    line.chars().walk(ch) {
+        if ch == " " || ch == "\t" {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            fields = fields + 1
+            if fields == n + 1 {
+                at = k
+                stop
+            }
+        }
+        k = k + 1
+    }
+    if at < 0 {
+        return ""
+    }
+    return line.part(at, len(line))
+}
+
+// sorted puts folders (and links) first, then the rest, each by name
+fn sorted(items: [item]): [item] {
+    dirs: [item] = items.filter(fn(x) => x.kind == "dir").sort(fn(a, b) => a.name.lower() < b.name.lower())
+    rest: [item] = items.filter(fn(x) => x.kind != "dir").sort(fn(a, b) => a.name.lower() < b.name.lower())
+    out: [item] = dirs
+    rest.walk(x) {
+        out[] = x
+    }
+    return out
+}
+
+// changes gives what c changed since it was made from its image
+pub fn changes(h: host, c: container): [change] {
+    out: [change] = []
+    h.run("docker container diff ${quoted(c.id)}").split("\n").walk(line) {
+        l: str = line.replace("\r", "")
+        if len(l) > 2 && l.part(1, 2) == " " {
+            out[] = change { kind: l.part(0, 1), path: l.part(2, len(l)) }
+        }
+    }
+    return out
+}
+
+// mounts gives c's volumes and folders of the host
+pub fn mounts(h: host, c: container): [mount] {
+    text: str = h.run("docker inspect --format ${quoted("{{json .Mounts}}")} ${quoted(c.id)}").trim()
+    if text == "" || text == "null" {
+        return []
+    }
+    j: json = convert(text)
+    ms: [mount] = convert(j)
+    return ms
+}
+
+// mounted gives the mount a path is in, or nil
+pub fn mounted(ms: [mount], path: str): ?mount {
+    found: ?mount = nil
+    best: int = -1
+    ms.walk(m) {
+        d: str = m.Destination
+        if (path == d || path.starts(dir_path(d))) && len(d) > best {
+            found = m
+            best = len(d)
+        }
+    }
+    return found
 }
