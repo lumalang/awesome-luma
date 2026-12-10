@@ -75,13 +75,13 @@ obj talk: tui.app {
         } else {
             s.text(parts[2], " The chat has ended: ctrl+c closes it.", s.theme.alert)
         }
-        help: str = " enter send  pageup/pagedown scroll  ctrl+c quit"
+        help: str = "enter send  pageup/pagedown scroll  ctrl+c quit"
         if !self.link.open {
-            help = " ctrl+c quit"
+            help = "ctrl+c quit"
         } else if self.back > 0 {
-            help = " scrolled up ${self.back} rows: pagedown or end goes back to the newest"
+            help = "(scrolled up ${self.back} rows)  pagedown/end back to the newest"
         }
-        s.text(parts[3], help, s.theme.dim)
+        s.keys(parts[3], help)
     }
 
     // rows gives the messages as rows of pieces, wrapped to width

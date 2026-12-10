@@ -326,13 +326,13 @@ obj browser: tui.app {
         names[] = "+ a new server…"
         self.chooser.draw(s, inside, names)
         self.view_message(s, parts[2])
-        help: str = " ↑↓ choose  enter connect  n new  e change  d forget  q quit"
+        help: str = "↑↓ choose  enter connect  n new  e change  d forget  q quit"
         if self.details {
-            help = " tab or ↑↓ the next field  ←→ TLS  enter on TLS: connect  esc cancel"
+            help = "tab/↑↓ the next field  ←→ TLS  enter connect (on TLS)  esc cancel"
         } else if self.asking {
-            help = " enter connect  esc cancel"
+            help = "enter connect  esc cancel"
         }
-        s.text(parts[3], help, s.theme.dim)
+        s.keys(parts[3], help)
         if self.details {
             self.view_form(s)
         } else if self.asking {
@@ -632,7 +632,7 @@ obj browser: tui.app {
             }
         }
         self.view_status(s, parts[2], it)
-        s.text(parts[3], self.help(), s.theme.dim)
+        s.keys(parts[3], self.help())
         if self.reading {
             self.view_row(s)
         }
@@ -766,42 +766,42 @@ obj browser: tui.app {
 
     fn help(): str {
         if self.review {
-            return " enter: run it  esc: don't"
+            return "enter run it  esc don't"
         }
         if self.changing {
-            return " Nothing changes before the SQL is shown, and you say so."
+            return "(Nothing changes before the SQL is shown, and you say so.)"
         }
         if self.reading {
-            return " ↑↓ scroll  e edit  esc back"
+            return "↑↓ scroll  e edit  esc back"
         }
         if self.job != "" {
-            return " esc stops it"
+            return "esc stops it"
         }
         if self.prompting || self.choosing {
-            return " enter: that  esc: never mind"
+            return "enter that  esc never mind"
         }
         if self.paging && self.page() == "SQL" {
-            return " enter run  ↑↓ the results  ctrl+p/ctrl+n earlier SQL  esc back"
+            return "enter run  ↑↓ the results  ctrl+p/ctrl+n earlier SQL  esc back"
         }
         if self.paging && self.page() == "Processes" {
-            return " ↑↓ choose  k stop its query  x end the connection  a sleeping too  esc back"
+            return "↑↓ choose  k stop its query  x end the connection  a sleeping too  esc back"
         }
         if self.paging && self.page() == "Users" {
-            return " ↑↓ choose  n new user  p password  g give rights  r take rights  d delete  esc back"
+            return "↑↓ choose  n new user  p password  g give rights  r take rights  d delete  esc back"
         }
         if self.paging && self.page() == "Status" {
-            return " read again every 2 seconds  tab: next page  esc back"
+            return "tab next page  esc back  (read again every 2 seconds)"
         }
         if self.paging && self.page() == "Rows" {
-            return " ↑↓←→  s sort  / search  [ ] pages  enter row  e edit  a add  space mark  d delete  esc back"
+            return "↑↓←→  s sort  / search  [/] pages  enter row  e edit  a add  space mark  d delete  esc back"
         }
         if self.paging {
-            return " ↑↓ scroll  tab: next page  esc: the tables"
+            return "↑↓ scroll  tab next page  esc the tables"
         }
         if self.base == "" {
-            return " enter open  n new  d drop  x export  i import  → pages  c connect  q quit"
+            return "enter open  n new  d drop  x export  i import  → pages  c connect  q quit"
         }
-        return " enter: the page  tab: next page  x export  i import  esc databases  q quit"
+        return "enter the page  tab next page  x export  i import  esc databases  q quit"
     }
 
     fn view_row(s: tui.screen) {
@@ -1696,7 +1696,7 @@ obj browser: tui.app {
         parts: [tui.rect] = inside.rows([1, 1, 1, 1])
         s.text(parts[0].cols([1, 0])[1], title, s.theme.normal)
         s.text(parts[1].cols([1, 0])[1], doing, s.theme.dim)
-        s.text(parts[3].cols([1, 0])[1], "esc stops it", s.theme.dim)
+        s.keys(parts[3], "esc stops it")
     }
 
     // view_review shows the SQL of a change, to run it or not
@@ -1720,7 +1720,7 @@ obj browser: tui.app {
         inside: tui.rect = s.box(r, title, s.theme.accent)
         parts: [tui.rect] = inside.rows([1, 0, 1, 1])
         self.rvw.draw(s, parts[1].cols([2, 0])[1], self.change.shown)
-        s.text(parts[3], "  enter: run it   esc: don't", s.theme.dim)
+        s.keys(parts[3], "enter run it  esc don't")
     }
 
     fn keeps_ctrl_c(): bool {

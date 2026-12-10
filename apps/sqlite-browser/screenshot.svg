@@ -334,14 +334,14 @@
 <text x="464" y="303" fill="#d7dae0" textLength="45" lengthAdjust="spacingAndGlyphs">283.0</text>
 <text x="23" y="341" fill="#d7dae0" textLength="9" lengthAdjust="spacingAndGlyphs" opacity="0.55">8</text>
 <text x="41" y="341" fill="#d7dae0" textLength="36" lengthAdjust="spacingAndGlyphs" opacity="0.55">rows</text>
-<text x="23" y="360" fill="#d7dae0" textLength="45" lengthAdjust="spacingAndGlyphs" opacity="0.55">enter</text>
+<text x="23" y="360" fill="#d7dae0" textLength="45" lengthAdjust="spacingAndGlyphs" font-weight="bold">enter</text>
 <text x="77" y="360" fill="#d7dae0" textLength="27" lengthAdjust="spacingAndGlyphs" opacity="0.55">run</text>
-<text x="122" y="360" fill="#d7dae0" textLength="18" lengthAdjust="spacingAndGlyphs" opacity="0.55">↑↓</text>
+<text x="122" y="360" fill="#d7dae0" textLength="18" lengthAdjust="spacingAndGlyphs" font-weight="bold">↑↓</text>
 <text x="149" y="360" fill="#d7dae0" textLength="27" lengthAdjust="spacingAndGlyphs" opacity="0.55">the</text>
 <text x="185" y="360" fill="#d7dae0" textLength="63" lengthAdjust="spacingAndGlyphs" opacity="0.55">results</text>
-<text x="266" y="360" fill="#d7dae0" textLength="117" lengthAdjust="spacingAndGlyphs" opacity="0.55">ctrl+p/ctrl+n</text>
+<text x="266" y="360" fill="#d7dae0" textLength="117" lengthAdjust="spacingAndGlyphs" font-weight="bold">ctrl+p/ctrl+n</text>
 <text x="392" y="360" fill="#d7dae0" textLength="63" lengthAdjust="spacingAndGlyphs" opacity="0.55">earlier</text>
 <text x="464" y="360" fill="#d7dae0" textLength="27" lengthAdjust="spacingAndGlyphs" opacity="0.55">SQL</text>
-<text x="509" y="360" fill="#d7dae0" textLength="27" lengthAdjust="spacingAndGlyphs" opacity="0.55">esc</text>
+<text x="509" y="360" fill="#d7dae0" textLength="27" lengthAdjust="spacingAndGlyphs" font-weight="bold">esc</text>
 <text x="545" y="360" fill="#d7dae0" textLength="36" lengthAdjust="spacingAndGlyphs" opacity="0.55">back</text>
 </g></svg>

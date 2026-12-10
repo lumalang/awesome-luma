@@ -211,11 +211,11 @@ pub obj form {
 
     fn help(): str {
         if self.lines {
-            return " esc or ctrl+s: back to the form"
+            return "esc/ctrl+s back to the form"
         }
-        keys: str = " ↑↓ column  ctrl+s save  ctrl+n NULL  ctrl+e text in lines  esc leave"
+        keys: str = "↑↓ column  ctrl+s save  ctrl+n NULL  ctrl+e text in lines  esc leave"
         if self.adding {
-            keys = " ↑↓ column  ctrl+s add it  ctrl+n NULL  ctrl+d default  ctrl+e lines  esc leave"
+            keys = "↑↓ column  ctrl+s add it  ctrl+n NULL  ctrl+d default  ctrl+e lines  esc leave"
         }
         return keys
     }
@@ -229,7 +229,7 @@ pub obj form {
             f: field = self.fields[self.at]
             s.text(parts[0], " ${f.col.name}  ${f.col.kind}", s.theme.dim)
             self.ed.draw(s, parts[1])
-            s.text(parts[2], self.help(), s.theme.dim)
+            s.keys(parts[2], self.help())
             return
         }
         parts: [tui.rect] = inside.rows([0, 1, 1])
@@ -277,7 +277,7 @@ pub obj form {
         if self.message != "" {
             s.text(parts[1], " ${self.message}", s.theme.alert)
         }
-        s.text(parts[2], self.help(), s.theme.dim)
+        s.keys(parts[2], self.help())
     }
 }
 

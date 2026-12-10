@@ -405,7 +405,8 @@ pub obj screen {
     // "enter open  c copy  q quit", parts with two spaces between them,
     // each a key (its first word) and what it does. The keys are in the
     // theme's key style, what they do in its dim one, so the eye finds
-    // the keys. A part of one word is a key alone.
+    // the keys. A part of one word is a key alone; a part in ( ) is a
+    // note, all dim.
     fn keys(r: rect, text: str) {
         x: int = r.x + 1
         right: int = r.x + r.w
@@ -417,12 +418,17 @@ pub obj screen {
             key: str = p
             what: str = ""
             sp: int = p.index(" ")
-            if sp > 0 {
+            if p.starts("(") {
+                key = ""
+                what = p
+            } else if sp > 0 {
                 key = p.part(0, sp)
                 what = " ${p.part(sp + 1, len(p))}"
             }
-            self.text(rect { x: x, y: r.y, w: right - x, h: 1 }, key, self.theme.key)
-            x = x + key.width()
+            if key != "" {
+                self.text(rect { x: x, y: r.y, w: right - x, h: 1 }, key, self.theme.key)
+                x = x + key.width()
+            }
             if what != "" && x < right {
                 self.text(rect { x: x, y: r.y, w: right - x, h: 1 }, what, self.theme.dim)
                 x = x + what.width()

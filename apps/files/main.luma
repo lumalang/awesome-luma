@@ -439,7 +439,7 @@ obj commander: tui.app {
         }
         s.text(parts[0], " ${files.tail(self.viewed, s.w - what.width() - 2)}${what}", s.theme.title)
         self.reader.draw(s, parts[1], self.text)
-        s.text(parts[2], " ↑↓ pageup pagedown home end  w wrap  esc, F3 or q back", s.theme.dim)
+        s.keys(parts[2], "↑↓/pageup/pagedown/home/end scroll  w wrap  esc/F3/q back")
     }
 
     // load reads what the viewer or the quick view shows, once for each
@@ -1061,7 +1061,7 @@ obj commander: tui.app {
             }
             s.text(parts[2], " ${self.message}", st)
         } else {
-            s.text(parts[2], " F2 save  Esc close  shift+arrows select  ctrl+c/x/v copy/cut/paste  ctrl+z undo", s.theme.dim)
+            s.keys(parts[2], "F2 save  esc close  shift+arrows select  ctrl+c/x/v copy/cut/paste  ctrl+z undo")
         }
         if self.ed_asking == "find" {
             self.finder.draw(s, "Find:")
