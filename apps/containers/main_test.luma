@@ -479,3 +479,39 @@ fn test_ls_items() {
     assert items[0].name == "a  b.txt"                // its own spaces kept
     assert items[0].when == "Dec 10 08:51"
 }
+
+fn test_copy_out() {
+    a: app = files_app()
+    a.h.answers["docker cp 'aaa111222333:/etc/app.conf' '"] = "Successfully copied 2.05kB to somewhere"
+    tui.play(a, ["", "down", "f"], 120, 20)
+    until_read(a)
+    tui.play(a, ["enter"], 120, 20)                  // etc
+    until_read(a)
+    s: tui.screen = tui.play(a, ["down", "c"], 120, 20)   // app.conf
+    assert a.fcopying
+    here: str = convert(folder.current())
+    assert a.fcopy.line.value == "${here}/app.conf"
+    assert screen_has(s, "Copy /etc/app.conf to (on this computer):")
+    tui.play(a, ["ctrl+u"], 120, 20)
+    "/nowhere-at-all/x".chars().walk(c) {
+        tui.play(a, [c], 120, 20)
+    }
+    tui.play(a, ["enter"], 120, 20)
+    assert a.alert
+    assert a.message == "/nowhere-at-all isn't there: the folder to copy into must be."
+    dest: str = "${here}/main_test.luma"                // there already
+    tui.play(a, ["c", "ctrl+u"], 120, 20)
+    dest.chars().walk(c) {
+        tui.play(a, [c], 120, 20)
+    }
+    tui.play(a, ["enter"], 120, 20)
+    assert a.message.contains("is there already")
+    tui.play(a, ["c", "ctrl+u"], 120, 20)
+    "conf-copy".chars().walk(c) {                    // a name: here
+        tui.play(a, [c], 120, 20)
+    }
+    tui.play(a, ["enter"], 120, 20)
+    until_read(a)
+    assert a.h.ran.has("docker cp 'aaa111222333:/etc/app.conf' '${here}/conf-copy'")
+    assert a.message == "Copied /etc/app.conf to ${here}/conf-copy: 2.05kB to somewhere"
+}

@@ -165,6 +165,16 @@ pub obj reader {
         self.through_kept()
     }
 
+    // drain gives what came into got since the last drain, and empties
+    // it: a large entry goes on to a file a piece at a time
+    fn drain(): str {
+        self.through_kept()
+        self.got.reset()
+        out: str = self.got.read()
+        self.got = buffer()
+        return out
+    }
+
     // done: whether got has all the data take asked for
     fn done(): bool {
         self.through_kept()
@@ -226,6 +236,162 @@ pub obj reader {
         }
         self.meta = ""
         self.got = buffer()
+    }
+}
+
+// An unpacker writes an archive into a folder as its bytes come: add
+// gives it more, ended says when the archive is through. Folders and
+// files are made, with their permission bits and times; a hard link is a
+// copy. Symbolic links and devices aren't made: they are in skipped. A
+// name from the root (/etc/hosts) goes into the folder too; one with ..
+// in it is error 100, before anything of it is written.
+pub obj unpacker {
+    to: str = "."      // the folder the archive goes into
+    rename: str = ""   // a new name for the archive's first folder or file ("": as it is)
+    files: int = 0     // files written
+    bytes: int = 0     // their bytes
+    skipped: [str] = []
+    ended: bool = false
+    r: reader = reader {}
+    h: ?handle = nil   // the file being written
+    path: str = ""
+    at: int = 0
+    e: entry = entry {}
+    dirs: [entry] = []  // folders, whose bits and times are set at the end
+
+    fn add(bytes: str) {
+        self.r.add(bytes)
+        while !self.ended {
+            if self.h != nil {
+                self.write_more()
+                if !self.r.done() {
+                    return
+                }
+                self.file_done()
+            }
+            state: str = self.r.next()
+            if state == "more" {
+                return
+            }
+            if state == "end" {
+                self.finish()
+                return
+            }
+            self.begin(self.r.entry)
+        }
+    }
+
+    // finish ends it: the last file closed, the folders' bits and times set
+    fn finish() {
+        if self.h != nil {
+            self.file_done()
+        }
+        self.dirs.walk(d) {
+            p: str = self.target(d.name)
+            err: error = nil
+            try err {
+                if d.mode != 0 {
+                    folder(p).mode(octal(d.mode & 0x1FF, 3))
+                }
+            }
+        }
+        self.dirs = []
+        self.ended = true
+    }
+
+    // give_up stops it, closing the file being written (left as far as it came)
+    fn give_up() {
+        h: ?handle = self.h
+        if h != nil {
+            h.close()
+            self.h = nil
+        }
+        self.ended = true
+    }
+
+    fn begin(e: entry) {
+        p: str = self.target(e.name)
+        if e.kind == "dir" {
+            folder(p).make()
+            self.dirs[] = e
+        } else if e.kind == "file" {
+            folder(p).folder().make()
+            f: file = file(p)
+            f.write("")
+            self.h = f.open()
+            self.path = p
+            self.at = 0
+            self.e = e
+            self.r.take(e.size)
+        } else if e.kind == "link" {
+            from: str = self.target(e.link)
+            if file(from).exists() {
+                folder(p).folder().make()
+                file(from).copy(file(p))
+                self.files = self.files + 1
+            } else {
+                self.skipped[] = e.name
+            }
+        } else {
+            self.skipped[] = e.name
+        }
+    }
+
+    fn write_more() {
+        piece: str = self.r.drain()
+        n: int = buffer(piece).remaining()
+        h: ?handle = self.h
+        if n > 0 && h != nil {
+            h.write(self.at, piece)
+            self.at = self.at + n
+            self.bytes = self.bytes + n
+        }
+    }
+
+    fn file_done() {
+        self.write_more()
+        h: ?handle = self.h
+        if h != nil {
+            h.close()
+        }
+        self.h = nil
+        f: file = file(self.path)
+        err: error = nil
+        try err {
+            if self.e.mode != 0 {
+                f.mode(octal(self.e.mode & 0x1FF, 3))
+            }
+            if self.e.time > 0 {
+                when: datetime = convert(self.e.time)
+                f.modified(when)
+            }
+        }
+        self.files = self.files + 1
+    }
+
+    // target gives where an entry's name goes in the folder
+    fn target(name: str): str {
+        // a name from the root goes into the folder too, as GNU tar does;
+        // on Windows \\ and C: would lead out of it
+        parts: [str] = []
+        if env.os() == "windows" && (name.contains("\\") || name.contains(":")) {
+            throw error(100, "${name} would go outside the folder: not unpacked")
+        }
+        name.split("/").walk(x) {
+            if x == ".." {
+                throw error(100, "${name} would go outside the folder: not unpacked")
+            }
+            if x != "" && x != "." {
+                parts[] = x
+            }
+        }
+        if self.rename != "" && len(parts) > 0 {
+            parts[0] = self.rename
+        }
+        if len(parts) == 0 {
+            return self.to
+        }
+        return "${self.to}/${parts.join("/")}"
     }
 }
 

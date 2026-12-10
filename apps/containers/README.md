@@ -1,6 +1,6 @@
 # Luma Containers: Docker in the terminal
 
-See a server's containers, running and stopped, grouped by Compose project. Start, stop, restart and remove them, and read their logs and follow them as new lines come. **Build a container again** from its Compose files, with the output shown as it comes. **Look at a container's files**, stopped and distroless ones too, and see what it changed since it was made from its image. On a second tab, see the images: which containers use them, and remove the ones no container needs.
+See a server's containers, running and stopped, grouped by Compose project. Start, stop, restart and remove them, and read their logs and follow them as new lines come. **Build a container again** from its Compose files, with the output shown as it comes. **Look at a container's files** and copy them out, stopped and distroless ones too, and see what it changed since it was made from its image. On a second tab, see the images: which containers use them, and remove the ones no container needs.
 
 It works on the server, or **from your own computer over SSH**, with nothing installed on the server but Docker.
 
@@ -99,17 +99,20 @@ A running container's folders are listed by `ls` in the container, which is quic
 
 **Mounts** lists the volumes and the host's folders the container uses, and where they are. Enter opens one.
 
+**Copy out:** `c` copies the chosen file or folder, or the file shown, to this computer. It asks where, starting from the folder the app was started in, and won't write over what is there. Here, `docker cp` copies it, with its links and permissions. With `--server`, it comes over SSH to *your* computer, not the server's disk: its archive is unpacked as it comes, files and folders with their permissions and times. Links aren't made then, and the message says how many were left out. The line under the list counts what came, and Esc gives up (what came so far stays).
+
 | Key | In the files |
 |---|---|
 | ↑ ↓ PgUp PgDn Home End | choose |
 | Enter, → | open a folder, show a file (in Changes: show it in its folder; in Mounts: open it) |
 | Backspace, ← | the folder above |
+| `c` | copy the chosen file or folder (or the file shown) out, to this computer |
 | `g` | go to a path |
 | F5, Ctrl+R | read it again |
 | Tab | Files, Changes, Mounts |
 | Esc, `q` | back (while reading: give up) |
 
-Nothing in the container is changed: the files are only read.
+Nothing in the container is changed: the files are only read, and copied out.
 
 ## Build again
 
@@ -131,7 +134,7 @@ A container that Compose didn't make has no Compose files to build from, and the
 
 | File | What's in it |
 |---|---|
-| `docker.luma` | the `docker` command, without the screen. A `host` runs the commands, and a fake one gives set answers for the tests. `containers` reads `docker ps` in a JSON form of its own, with Compose's labels. Also `start_it`, `stop_it`, `restart_it`, `remove_it`, and `logs`, `logs_since` and `newer` for following. `streaming` runs a command whose output is read in the background as it comes (a `spawn`). `build_command`, `fresh_command` and `pull_command` make the Compose commands. `images` lists the images with the containers made from each. `listing` and `viewing` read a container's folders and files in the background (with `ls`, or `docker cp` and the tar mod), `changes` and `mounts` the rest of the Files view. |
+| `docker.luma` | the `docker` command, without the screen. A `host` runs the commands, and a fake one gives set answers for the tests. `containers` reads `docker ps` in a JSON form of its own, with Compose's labels. Also `start_it`, `stop_it`, `restart_it`, `remove_it`, and `logs`, `logs_since` and `newer` for following. `streaming` runs a command whose output is read in the background as it comes (a `spawn`). `build_command`, `fresh_command` and `pull_command` make the Compose commands. `images` lists the images with the containers made from each. `listing` and `viewing` read a container's folders and files in the background (with `ls`, or `docker cp` and the tar mod), `changes` and `mounts` the rest of the Files view, and `copying` copies out (`docker cp`, or over SSH with the tar mod's unpacker). |
 | `main.luma` | the app: the containers, the images, the log, the files, a command's output, and the questions. An action waits for the next tick, so the screen can show "Stopping web…" while Docker works. At the end, `--server` and the SSH login. |
 | `main_test.luma` | the tests: keys played to the app with a fake Docker (`luma test`) |
 | `tui.luma`, `ssh.luma`, `tar.luma` | the [tui](../../mods/tui.luma), [ssh](../../mods/ssh.luma) and [tar](../../mods/tar.luma) mods |

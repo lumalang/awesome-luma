@@ -942,6 +942,10 @@ pub obj job {
     done: bool = false
     given_up: bool = false
     st: stream = stream {}
+    dest: str = ""          // copy: where to
+    files: int = 0          // copy: files written
+    skipped: int = 0        // copy: links and devices not made
+    said: str = ""          // copy: what docker cp said
 }
 
 // joined gives a path in a folder
@@ -1136,6 +1140,111 @@ fn view_it(h: host, c: container, j: job) {
         j.error = err.message
     }
     j.done = true
+}
+
+// copying starts copying a file or folder of c to dest, on this
+// computer: here, docker cp writes it; from a server, its archive comes
+// over SSH and is unpacked here
+pub fn copying(h: host, c: container, path: str, dest: str): job {
+    j: job = job { what: "copy", path: path, dest: dest }
+    spawn(copy_it, h, c, j)
+    return j
+}
+
+fn copy_it(h: host, c: container, j: job) {
+    err: error = nil
+    try err {
+        if h.remote() {
+            copy_over(h, c, j)
+        } else {
+            j.how = "docker cp"
+            j.st = opened(h, "docker cp ${quoted("${c.id}:${j.path}")} ${quoted(j.dest)}")
+            out: str = ""
+            while !j.given_up {
+                piece: str = j.st.chunk()
+                if piece == "" {
+                    stop
+                }
+                out = "${out}${piece}"
+            }
+            code: int = j.st.finish()
+            j.said = out.trim().split("\n")[0]
+            if !j.given_up && code != 0 {
+                j.error = not_copied(out, code)
+            }
+        }
+    }
+    if err != nil {
+        j.st.finish()
+        j.error = err.message
+    }
+    j.done = true
+}
+
+// copy_over brings a file or folder from a server's container, unpacked
+// here as its archive comes
+fn copy_over(h: host, c: container, j: job) {
+    j.how = "over SSH"
+    at: int = -1
+    j.dest.chars().walk(k, ch) {
+        if ch == "/" || ch == "\\" {
+            at = k
+        }
+    }
+    u: tar.unpacker = tar.unpacker { to: ".", rename: j.dest }
+    if at >= 0 {
+        u = tar.unpacker { to: j.dest.part(0, larger_of(at, 1)), rename: j.dest.part(at + 1, len(j.dest)) }
+    }
+    if j.path == "/" {
+        u = tar.unpacker { to: j.dest } // the archive's names start at the root
+    }
+    j.st = opened(h, "docker cp ${quoted("${c.id}:${j.path}")} -")
+    first: str = ""
+    while !j.given_up && !u.ended {
+        piece: str = j.st.chunk()
+        if piece == "" {
+            stop
+        }
+        if first == "" {
+            first = piece
+        }
+        j.read = j.read + buffer(piece).remaining()
+        bad: error = nil
+        try bad {
+            u.add(piece)
+        }
+        if bad != nil {
+            u.give_up()
+            code: int = j.st.finish()
+            if bad.message.contains("isn't a tar archive") {
+                j.error = not_copied(first, code)
+            } else {
+                j.error = bad.message
+            }
+            return
+        }
+    }
+    code: int = j.st.finish()
+    if j.given_up {
+        u.give_up()
+        return
+    }
+    if !u.ended {
+        if u.files == 0 && code != 0 {
+            j.error = not_copied(first, code)
+            return
+        }
+        u.finish()
+    }
+    j.files = u.files
+    j.skipped = len(u.skipped)
+}
+
+fn larger_of(a: int, b: int): int {
+    if a > b {
+        return a
+    }
+    return b
 }
 
 // give_up stops a job that still reads

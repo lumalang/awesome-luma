@@ -78,6 +78,9 @@ obj app: tui.app {
     fview_path: str = ""
     fview_size: int = 0
     fview_binary: bool = false
+    fcopying: bool = false           // c: where to copy to is asked
+    fcopy: tui.ask = tui.ask {}
+    fcopy_src: str = ""
 
     fn tick_seconds(): float {
         if self.pending != "" || !self.started {
@@ -731,6 +734,10 @@ obj app: tui.app {
             self.say(j.error, true)
             return
         }
+        if j.what == "copy" {
+            self.copied(j)
+            return
+        }
         if j.what == "list" {
             self.fitems = j.items
             self.fhow = j.how
@@ -779,9 +786,24 @@ obj app: tui.app {
     fn files_key(k: str): bool {
         if !self.fjob.done {
             if k == "escape" || k == "q" {
-                docker.give_up(self.fjob)
+                j: docker.job = self.fjob
+                docker.give_up(j)
                 self.fjob = docker.job { done: true }
-                self.say("Given up.", true)
+                if j.what == "copy" {
+                    self.say("Given up: what was copied so far is in ${j.dest}.", true)
+                } else {
+                    self.say("Given up.", true)
+                }
+            }
+            return true
+        }
+        if self.fcopying {
+            a: str = self.fcopy.key(k)
+            if a == "escape" {
+                self.fcopying = false
+            } else if a == "enter" {
+                self.fcopying = false
+                self.copy_to(self.fcopy.line.value.trim())
             }
             return true
         }
@@ -805,6 +827,8 @@ obj app: tui.app {
             if k == "escape" || k == "q" || k == "backspace" || k == "left" {
                 self.fview = false
                 self.say("", false)
+            } else if k == "c" {
+                self.ask_copy(self.fview_path)
             } else {
                 self.fv.key(k)
             }
@@ -842,6 +866,8 @@ obj app: tui.app {
         }
         if k == "backspace" || k == "left" {
             self.up()
+        } else if k == "c" && self.fpick.at < len(rows) && rows[self.fpick.at].name != ".." {
+            self.ask_copy(docker.joined(self.fpath, rows[self.fpick.at].name))
         } else if k == "f5" || k == "ctrl+r" {
             self.go_to(self.fpath, "")
         } else if (k == "enter" || k == "right") && self.fpick.at < len(rows) {
@@ -858,6 +884,68 @@ obj app: tui.app {
             }
         }
         return true
+    }
+
+    // copy out ---------------------------------------------------------
+
+    // ask_copy asks where on this computer a file or folder goes
+    fn ask_copy(path: str) {
+        name: str = path.split("/")[len(path.split("/")) - 1]
+        if path == "/" || name == "" {
+            name = "${self.fc.name}-files"
+        }
+        self.fcopy_src = path
+        self.fcopy = tui.ask {}
+        here: str = convert(folder.current())
+        self.fcopy.line.set(docker.joined(here, name))
+        self.fcopying = true
+    }
+
+    fn copy_to(dest: str) {
+        if dest == "" {
+            return
+        }
+        to: str = dest.replace("\\", "/")
+        if !to.starts("/") && !(len(to) > 1 && to.part(1, 2) == ":") {
+            here: str = convert(folder.current())
+            to = docker.joined(here, to)
+        }
+        while to.ends("/") && len(to) > 1 {
+            to = to.part(0, len(to) - 1)
+        }
+        if file(to).exists() || folder(to).exists() {
+            self.say("${to} is there already: give another name, or move it away first.", true)
+            return
+        }
+        up: folder = folder(to).folder()
+        if !up.exists() {
+            up_path: str = convert(up)
+            self.say("${up_path} isn't there: the folder to copy into must be.", true)
+            return
+        }
+        self.fjob = docker.copying(self.h, self.fc, self.fcopy_src, to)
+        self.files_tick()
+    }
+
+    // copied says how a copy went
+    fn copied(j: docker.job) {
+        if j.how == "docker cp" {
+            said: str = ""
+            if j.said != "" {
+                said = ": ${j.said.replace("Successfully copied ", "")}"
+            }
+            self.say("Copied ${j.path} to ${j.dest}${said}", false)
+            return
+        }
+        what: str = "${j.files} files"
+        if j.files == 1 {
+            what = "1 file"
+        }
+        more: str = ""
+        if j.skipped > 0 {
+            more = "; ${j.skipped} links or devices not copied"
+        }
+        self.say("Copied ${j.path} to ${j.dest} (${what}, ${docker.size_text(j.read)} came${more}).", false)
     }
 
     fn read_changes() {
@@ -1187,7 +1275,13 @@ obj app: tui.app {
             } else {
                 self.fv.draw(s, inside, self.ftext)
             }
-            s.text(parts[3], " ↑↓ pgup pgdn scroll  esc back", s.theme.dim)
+            s.text(parts[3], " ↑↓ pgup pgdn scroll  c copy it out  esc back", s.theme.dim)
+            if !self.fjob.done {
+                self.view_job(s, parts[2])
+            }
+            if self.fcopying {
+                self.fcopy.draw(s, self.copy_question())
+            }
             return
         }
         how: str = ""
@@ -1220,17 +1314,37 @@ obj app: tui.app {
             self.view_folder(s, inside, parts[3])
         }
         if !self.fjob.done {
-            j: docker.job = self.fjob
-            got: str = ""
-            if j.read > 0 {
-                got = " · ${docker.size_text(j.read)}"
-            }
-            s.fill(parts[2], " ", s.theme.accent)
-            s.text(parts[2], " Reading ${j.path}…${got}  (esc gives up)", s.theme.accent)
+            self.view_job(s, parts[2])
         }
         if self.fasking {
             self.fask.draw(s, "Go to a folder or file:")
         }
+        if self.fcopying {
+            self.fcopy.draw(s, self.copy_question())
+        }
+    }
+
+    fn copy_question(): str {
+        here: str = "on this computer"
+        if self.h.remote() {
+            here = "on this computer, not on ${self.h.name}"
+        }
+        return "Copy ${self.fcopy_src} to (${here}):"
+    }
+
+    // view_job says what a job does while it runs
+    fn view_job(s: tui.screen, r: tui.rect) {
+        j: docker.job = self.fjob
+        got: str = ""
+        if j.read > 0 {
+            got = " · ${docker.size_text(j.read)}"
+        }
+        doing: str = "Reading ${j.path}"
+        if j.what == "copy" {
+            doing = "Copying ${j.path} to ${j.dest}"
+        }
+        s.fill(r, " ", s.theme.accent)
+        s.text(r, " ${doing}…${got}  (esc gives up)", s.theme.accent)
     }
 
     fn view_folder(s: tui.screen, inside: tui.rect, foot: tui.rect) {
@@ -1292,7 +1406,7 @@ obj app: tui.app {
                 s.text(lines[1], " In the container itself: gone when it is made anew (build again)", s.theme.dim)
             }
         }
-        s.text(foot, " enter open  backspace up  g go to  F5 read again  tab changes, mounts  esc back", s.theme.dim)
+        s.text(foot, " enter open  backspace up  c copy out  g go to  F5 read again  tab changes, mounts  esc back", s.theme.dim)
     }
 
     fn view_changes(s: tui.screen, inside: tui.rect, foot: tui.rect) {
